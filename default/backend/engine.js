@@ -5156,7 +5156,7 @@ function validateSetup(config, settings) {
     if (e)
       errors.push(e);
   }
-  step = 2;
+  step = 1;
   if (config.eventTime) {
     const e = validateEventTime(config.eventTime);
     if (e)
@@ -5169,7 +5169,7 @@ function validateSetup(config, settings) {
     if (config.extraFields.some((f) => f.name === config.tags.field))
       errors.push(`"${config.tags.field}" is both an extra field and the tags field. Use one or the other.`);
   }
-  step = 3;
+  step = 2;
   if (config.alert?.send) {
     const e = validateSendTarget({ ...config.alert.send, tee: false });
     if (e)

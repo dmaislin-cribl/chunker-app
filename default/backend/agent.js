@@ -2608,7 +2608,7 @@ function parseExportStats(rows) {
     }
     return void 0;
   };
-  let sum = 0;
+  let sum2 = 0;
   let dropped;
   let seen = false;
   let deltas = false;
@@ -2620,7 +2620,7 @@ function parseExportStats(rows) {
       continue;
     seen = true;
     if (delta !== void 0) {
-      sum += delta;
+      sum2 += delta;
       deltas = true;
     } else if (/complete|stopped/i.test(String(r.status ?? "")))
       totals += total;
@@ -2629,7 +2629,7 @@ function parseExportStats(rows) {
       dropped = Math.max(dropped ?? 0, d);
   }
   if (seen)
-    return { sent: deltas ? sum : totals, dropped };
+    return { sent: deltas ? sum2 : totals, dropped };
   for (const r of rows) {
     const sent = num3(r, /^(events_?sent|events_?out|sent|events_?written|written)$/i);
     if (sent === void 0)
@@ -2776,6 +2776,7 @@ function touchesOutputs(s) {
   return !!s.routerId || !!s.lakeOutputs?.length;
 }
 var PASSTHRU = "passthru";
+var LAKE_STAGING_SECONDS = 300;
 function lakeDestinationsOf(r) {
   const ids = [...(r.lakeOutputs ?? []).map((l) => lakeOutputId(l.datasetId)), ...r.lakeDestinations ?? []];
   return [...new Set(ids)].filter((id) => r.outputs.includes(id));
@@ -2919,6 +2920,7 @@ function describeStreamChanges(p) {
 var LAKE_ARRIVAL_MIN_SECONDS = 300;
 var LAKE_ARRIVAL_MAX_SECONDS = 3600;
 var ARRIVAL_SETTLE_MS = 10 * 6e4;
+var ARRIVAL_TRIES = 3;
 function stagedLakeOutputs(config) {
   return [...new Set(routedTargets(config).flatMap((t2) => t2.send.routing ? lakeDestinationsOf(t2.send.routing) : []))];
 }
@@ -2944,6 +2946,26 @@ function arrivalDelayText(config) {
   const ids = stagedLakeOutputs(config);
   const which = ids.length === 1 ? `the Lake Destination ${ids[0]}` : `the Lake Destinations ${ids.join(", ")}`;
   return `Checking that the events arrived in Lake adds at least ${waitText(w)} after the last send, often a few minutes more: Stream stages events for ${which} and writes each file to Lake only when it closes (Max file open time, ${LAKE_ARRIVAL_MIN_SECONDS} seconds by default; the app waits longer if a Destination keeps files open longer). Then it counts the run's events in each dataset once a minute until they are all there, for up to ${ARRIVAL_SETTLE_MS / 6e4} minutes. The run itself finishes as usual, but its Validation verdict stays Not fully verified, and the app holds its Stream cleanup, until then.`;
+}
+function lastSentAt(run) {
+  if (run.config.delivery === "direct") {
+    const at = leafChunks(run.chunks).map((c) => c.completedAt ?? 0);
+    return at.length ? Math.max(...at) || void 0 : void 0;
+  }
+  const batches = (run.cache?.deliveries ?? []).map((b) => b.completedAt ?? 0);
+  const last = batches.length ? Math.max(...batches) : 0;
+  if (last)
+    return last;
+  return run.cache?.send === "completed" ? run.finishedAt : void 0;
+}
+function targetDone(t2) {
+  if (t2.stable)
+    return true;
+  if (!t2.dataset)
+    return !!t2.error;
+  if (t2.found !== void 0 && t2.expected !== void 0 && t2.found >= t2.expected)
+    return true;
+  return !!t2.error && !t2.jobId && (t2.tries ?? 0) >= ARRIVAL_TRIES;
 }
 function targetResult(t2) {
   if (t2.found === void 0 || t2.expected === void 0)
@@ -3162,6 +3184,23 @@ function validateDestinations(dests) {
   });
   return out;
 }
+function deliveryProgress(dests, batches = []) {
+  return dests.map((dest) => {
+    const mine = batches.filter((b) => b.dest === dest.id);
+    return {
+      dest,
+      total: mine.length,
+      completed: mine.filter((b) => b.status === "completed").length,
+      failed: mine.filter((b) => b.status === "failed").length,
+      running: mine.filter((b) => b.status === "running").length,
+      events: mine.reduce((n2, b) => n2 + (b.events ?? 0), 0),
+      dropped: mine.reduce((n2, b) => n2 + (b.dropped ?? 0), 0),
+      partial: mine.reduce((n2, b) => n2 + (b.oldTags?.length ?? 0), 0),
+      partialTags: mine.flatMap((b) => b.oldTags ?? []),
+      errors: [...new Set(mine.map((b) => b.error).filter((e) => !!e))]
+    };
+  });
+}
 
 // shared/notify.ts
 function alertEvents(alert) {
@@ -3183,6 +3222,14 @@ function progressCadence(alert) {
     jobs: clampInt(alert?.progressEveryJobs, PROGRESS_JOBS_RANGE, PROGRESS_EVERY_JOBS),
     minutes: clampInt(alert?.progressEveryMinutes, PROGRESS_MINUTES_RANGE, PROGRESS_EVERY_MINUTES)
   };
+}
+function alertWhenText(alert, lakeCache) {
+  const short2 = { failure: "if it fails", progress: "progress digests while it runs", cache_ready: "when the cache is complete", success: lakeCache ? "when delivered" : "when it succeeds" };
+  const ev = alertEvents(alert);
+  const both = ev.includes("failure") && ev.includes("success");
+  const parts = both ? [...ev.includes("progress") ? [short2.progress] : [], ...ev.includes("cache_ready") ? [short2.cache_ready] : [], lakeCache ? "when delivered or if it fails" : "when it finishes"] : ev.map((e) => short2[e]);
+  const t2 = parts.join(", ");
+  return t2 ? t2[0].toUpperCase() + t2.slice(1) : "No alert";
 }
 var ALERTS_LAKE = "default";
 var ALERTS_RETENTION_DAYS = 30;
@@ -3510,6 +3557,18 @@ var CONFIRM_AFTER_MS = 2 * 6e4;
 var CONFIRM_RETRY_MS = 2 * 6e4;
 var CONFIRM_GIVE_UP_MS = 12 * 6e4;
 var DISABLED_LOOKBACK_S = 24 * 3600;
+function confirmSummary(c) {
+  if (c.state === "pending" || c.state === "running")
+    return { state: "checking", text: `Queued for ${c.targets.map((t2) => t2.id).join(", ")}; checking Cribl's log` };
+  if (c.state === "unknown")
+    return { state: "unknown", text: `Queued for ${c.targets.map((t2) => t2.id).join(", ")}` };
+  const sent = (c.sent ?? []).map((x) => x.id);
+  if (c.state === "sent")
+    return { state: "sent", text: `Cribl sent it to ${sent.join(", ")}` };
+  const off = c.disabled ?? [];
+  const never = c.targets.map((t2) => t2.id).filter((id) => !sent.includes(id) && !off.includes(id));
+  return { state: "problem", text: [off.length ? `${off.join(", ")} turned off in Cribl` : "", never.length ? `not sent to ${never.join(", ")}` : "", sent.length ? `sent to ${sent.join(", ")}` : ""].filter(Boolean).join("; ") };
+}
 
 // shared/schema.ts
 function splitStages(query) {
@@ -3739,6 +3798,7 @@ function notifyHint(e) {
 }
 
 // shared/countCheck.ts
+var CHECK_TRIES = 3;
 function describeCheck(cc) {
   const n2 = (x) => (x ?? 0).toLocaleString();
   const bad = cc.mismatched?.length ?? 0;
@@ -3752,6 +3812,9 @@ function describeCheck(cc) {
   if (cc.extra)
     parts.push("Extra events usually mean a retried attempt was delivered twice.");
   return parts.join(" ");
+}
+function chunksToCount(chunks) {
+  return chunks.filter((c) => c.status === "completed" && c.check?.source === void 0 && !(c.check?.error && (c.check.tries ?? 0) >= CHECK_TRIES));
 }
 var LATE_RECOUNT_MAX_MINUTES = 7 * 24 * 60;
 function describeLate(lc) {
@@ -3796,7 +3859,7 @@ function validateRun(run) {
     state: notDone.length ? run.status === "running" ? "unknown" : "fail" : "pass",
     detail: notDone.length ? `${n(notDone.length)} of ${n(leaves.length)} not completed.` : `All ${n(leaves.length)} completed.`
   });
-  const counted = leaves.filter((c) => c.eventCount !== void 0 || c.sentCount !== void 0);
+  const counted2 = leaves.filter((c) => c.eventCount !== void 0 || c.sentCount !== void 0);
   const truncated = leaves.filter((c) => c.maybeTruncated);
   const minimum = leaves.filter((c) => c.countIsMinimum);
   const splits = run.chunks.filter((c) => c.status === "split").length;
@@ -3811,8 +3874,8 @@ function validateRun(run) {
     checks.push({
       id: "row-limit",
       label: "No chunk reached the row limit",
-      state: truncated.length ? "fail" : counted.length < leaves.length ? "unknown" : "pass",
-      detail: truncated.length ? `${n(truncated.length)} ${truncated.length === 1 ? "chunk" : "chunks"} returned ${n(run.config.rowLimit)} events or more and may be incomplete. Re-run with a smaller chunk size${run.config.delivery === "direct" || run.config.delivery === "export" ? "" : " or turn on auto-split"}.` : counted.length < leaves.length ? `Cribl did not report a count for ${n(leaves.length - counted.length)} ${leaves.length - counted.length === 1 ? "chunk" : "chunks"}.` : `All counts are under ${n(run.config.rowLimit)}${splits ? ` (${n(splits)} ${splits === 1 ? "chunk was" : "chunks were"} split automatically)` : ""}.`
+      state: truncated.length ? "fail" : counted2.length < leaves.length ? "unknown" : "pass",
+      detail: truncated.length ? `${n(truncated.length)} ${truncated.length === 1 ? "chunk" : "chunks"} returned ${n(run.config.rowLimit)} events or more and may be incomplete. Re-run with a smaller chunk size${run.config.delivery === "direct" || run.config.delivery === "export" ? "" : " or turn on auto-split"}.` : counted2.length < leaves.length ? `Cribl did not report a count for ${n(leaves.length - counted2.length)} ${leaves.length - counted2.length === 1 ? "chunk" : "chunks"}.` : `All counts are under ${n(run.config.rowLimit)}${splits ? ` (${n(splits)} ${splits === 1 ? "chunk was" : "chunks were"} split automatically)` : ""}.`
     });
   if (run.config.sourceLimit) {
     const capped = leaves.filter((c) => c.sourceCapped);
@@ -3820,8 +3883,8 @@ function validateRun(run) {
     checks.push({
       id: "source-limit",
       label: "No chunk reached the data source's limit",
-      state: capped.length ? "fail" : counted.length < leaves.length ? "unknown" : "pass",
-      detail: capped.length ? `${n(capped.length)} ${capped.length === 1 ? "chunk" : "chunks"} returned ${lim} events, the API's limit per request, so the API probably cut ${capped.length === 1 ? "it" : "them"} off. ${retrySafe(run) ? "They are already at the minimum chunk size: narrow the query." : "Re-run them with smaller chunks (this delivery may send duplicates for the part already sent)."}` : counted.length < leaves.length ? `Not every chunk has a count yet.` : `Every chunk returned fewer than ${lim} events. Only what the query kept is counted, so a filter after the dataset can hide a cut-off call.`
+      state: capped.length ? "fail" : counted2.length < leaves.length ? "unknown" : "pass",
+      detail: capped.length ? `${n(capped.length)} ${capped.length === 1 ? "chunk" : "chunks"} returned ${lim} events, the API's limit per request, so the API probably cut ${capped.length === 1 ? "it" : "them"} off. ${retrySafe(run) ? "They are already at the minimum chunk size: narrow the query." : "Re-run them with smaller chunks (this delivery may send duplicates for the part already sent)."}` : counted2.length < leaves.length ? `Not every chunk has a count yet.` : `Every chunk returned fewer than ${lim} events. Only what the query kept is counted, so a filter after the dataset can hide a cut-off call.`
     });
   }
   if (run.config.delivery === "direct") {
@@ -3946,11 +4009,11 @@ function chunkVerdicts(run) {
 function runVerdict(run, checks = validateRun(run), chunks = chunkVerdicts(run)) {
   const verified = chunks.filter((c) => c.verdict === "verified").length;
   const base = { verified, total: chunks.length };
-  const counted = checks.filter((c) => !c.optional);
-  if (counted.some((c) => c.state === "fail") || chunks.some((c) => c.verdict === "review")) {
+  const counted2 = checks.filter((c) => !c.optional);
+  if (counted2.some((c) => c.state === "fail") || chunks.some((c) => c.verdict === "review")) {
     return { ...base, verdict: "review", title: "Some evidence needs review", text: "At least one check or chunk failed. See the checks and the chunks marked Needs review below." };
   }
-  const complete = !counted.some((c) => c.state === "unknown") && chunks.every((c) => c.verdict === "verified");
+  const complete = !counted2.some((c) => c.state === "unknown") && chunks.every((c) => c.verdict === "verified");
   if (run.config.delivery === "search") {
     return complete ? { ...base, verdict: "no-send", title: "Every window was searched", text: "This run has no send step, so only the time coverage, completion and row-limit checks apply. They all passed." } : { ...base, verdict: "unchecked", title: "Not fully verified", text: "Some evidence is not available yet. A run that is unfinished, or whose counts Cribl did not report, cannot be fully verified." };
   }
@@ -4218,7 +4281,7 @@ function validateSetup(config, settings) {
     if (e)
       errors.push(e);
   }
-  step = 2;
+  step = 1;
   if (config.eventTime) {
     const e = validateEventTime(config.eventTime);
     if (e)
@@ -4231,7 +4294,7 @@ function validateSetup(config, settings) {
     if (config.extraFields.some((f) => f.name === config.tags.field))
       errors.push(`"${config.tags.field}" is both an extra field and the tags field. Use one or the other.`);
   }
-  step = 3;
+  step = 2;
   if (config.alert?.send) {
     const e = validateSendTarget({ ...config.alert.send, tee: false });
     if (e)
@@ -5654,14 +5717,14 @@ var luhn = (digits) => {
   const d = digits.replace(/\D/g, "");
   if (d.length < 13 || d.length > 19)
     return false;
-  let sum = 0;
+  let sum2 = 0;
   for (let i = 0; i < d.length; i++) {
     let n2 = Number(d[d.length - 1 - i]);
     if (i % 2)
       n2 = n2 * 2 > 9 ? n2 * 2 - 9 : n2 * 2;
-    sum += n2;
+    sum2 += n2;
   }
-  return sum % 10 === 0;
+  return sum2 % 10 === 0;
 };
 var RULES = [
   { kind: "Private key", severity: "secret", re: /-----BEGIN [A-Z ]*PRIVATE KEY-----/ },
@@ -5760,8 +5823,8 @@ function suggestChunking(input) {
   const range = input.latest - input.earliest;
   if (!(range > 0))
     return void 0;
-  const counted = input.estimatedEvents !== void 0 && input.estimatedEvents > 0;
-  const rate = counted ? input.estimatedEvents / range : 0;
+  const counted2 = input.estimatedEvents !== void 0 && input.estimatedEvents > 0;
+  const rate = counted2 ? input.estimatedEvents / range : 0;
   const rowBound = input.rowBound ?? true;
   const peak = Math.max(1, input.peakFactor ?? 1);
   const cost = input.searchCost && input.searchCost > 0 ? input.searchCost * Math.max(1, input.writeFactor ?? 1) : void 0;
@@ -5769,12 +5832,12 @@ function suggestChunking(input) {
   const limits = [];
   const rowShare = input.rowShare ?? ROW_LIMIT_HEADROOM;
   const retryEvents = input.retryEvents ?? RETRY_EVENTS;
-  if (counted && rowBound && input.rowLimit > 0)
+  if (counted2 && rowBound && input.rowLimit > 0)
     limits.push({ by: "rows", seconds: input.rowLimit * rowShare / (rate * peak) });
   const srcLimit = input.sourceLimit && input.sourceLimit > 0 ? input.sourceLimit : 0;
-  if (counted && srcLimit)
+  if (counted2 && srcLimit)
     limits.push({ by: "source", seconds: srcLimit * rowShare / (rate * peak) });
-  if (counted && retryEvents > 0)
+  if (counted2 && retryEvents > 0)
     limits.push({ by: "retry", seconds: retryEvents / (rate * peak) });
   if (cost)
     limits.push({ by: "time", seconds: target / cost });
@@ -5836,10 +5899,10 @@ function suggestChunking(input) {
   const concurrency = longRun ? Math.max(1, Math.min(input.maxConcurrency, chunks)) : gentle;
   const totalSeconds = chunkSearchSeconds !== void 0 ? Math.ceil(chunks / concurrency) * chunkSearchSeconds : void 0;
   const replaySpeed = cost ? concurrency / cost : void 0;
-  const perChunk = counted ? Math.ceil(rate * pick.seconds) : void 0;
+  const perChunk = counted2 ? Math.ceil(rate * pick.seconds) : void 0;
   const label = sizeAdjective(pick);
   const parts = [];
-  if (counted)
+  if (counted2)
     parts.push(`About ${input.estimatedEvents.toLocaleString()} events match, so ${label} chunks average ${perChunk.toLocaleString()} events.`);
   else if (input.estimatedEvents === 0)
     parts.push(`No events matched, so ${label} chunks keep the run short.`);
@@ -6030,6 +6093,633 @@ function approachAdvice(input) {
   return out;
 }
 
+// shared/progress.ts
+var VERIFY_LIMIT_MS = 15 * 6e4;
+var VERIFY_TYPICAL_MS = 5 * 6e4;
+var EMAIL_EXTRA_MS = 5 * 6e4;
+function clock(ms3) {
+  const s = Math.max(0, Math.round(ms3 / 1e3));
+  if (s < 60)
+    return `${s} s`;
+  if (s >= 3600)
+    return `${Math.floor(s / 3600)} h ${Math.round(s % 3600 / 60)} min`;
+  return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, "0")}`;
+}
+function counted(kind, done, total, startedAt, now, what) {
+  const elapsed = startedAt ? now - startedAt : 0;
+  const leftMs = done > 0 && done < total && elapsed > 0 ? elapsed / done * (total - done) : void 0;
+  const eta = leftMs !== void 0 ? `about ${clock(leftMs)} left` : done < total ? `${clock(elapsed)} so far, estimating time left` : "";
+  return {
+    kind,
+    percent: total ? Math.round(done / total * 100) : void 0,
+    text: [`${done.toLocaleString("en-US")} of ${total.toLocaleString("en-US")} ${what}`, eta].filter(Boolean).join(" \xB7 "),
+    leftMs
+  };
+}
+function stagedLakeDestinations(run) {
+  return routedTargets(run.config).flatMap((t2) => t2.send.routing ? lakeDestinationsOf(t2.send.routing) : []);
+}
+function lakeArrival(run, now) {
+  const ac = run.arrivalCheck;
+  if (!ac || ac.state !== "pending" && ac.state !== "running")
+    return void 0;
+  const ids = [...new Set(ac.targets.map((t2) => t2.outputId))].join(", ");
+  if (ac.state === "pending") {
+    const total = ac.dueAt - ac.sentAt;
+    const leftMs = Math.max(0, ac.dueAt - now);
+    return {
+      kind: "lake-arrival",
+      percent: total > 0 ? Math.min(100, Math.round((total - leftMs) / total * 100)) : void 0,
+      text: `Stream is staging events for ${ids}: the app counts them in Lake in about ${clock(leftMs)} (it waits ${waitText(ac.waitSeconds)} after the last send, then counts once a minute)`,
+      leftMs
+    };
+  }
+  const done = ac.targets.filter(targetDone).length;
+  const left = ac.giveUpAt ? Math.max(0, ac.giveUpAt - now) : void 0;
+  return {
+    kind: "lake-arrival",
+    percent: ac.targets.length ? Math.round(done / ac.targets.length * 100) : void 0,
+    text: `Counting the run's events in Lake: ${done} of ${ac.targets.length} ${ac.targets.length === 1 ? "dataset" : "datasets"} complete${ac.nextAt && ac.nextAt > now ? ` \xB7 next count in ${clock(ac.nextAt - now)}` : ""}${left !== void 0 ? ` \xB7 stops waiting in ${clock(left)}` : ""}`,
+    leftMs: left
+  };
+}
+function lakeStaging(run, now) {
+  const ids = stagedLakeDestinations(run);
+  const sent = lastSentAt(run);
+  if (!ids.length || !sent)
+    return void 0;
+  const total = LAKE_STAGING_SECONDS * 1e3;
+  const leftMs = sent + total - now;
+  if (leftMs <= 0 || leftMs > total)
+    return void 0;
+  return {
+    kind: "lake-staging",
+    percent: Math.round((total - leftMs) / total * 100),
+    text: `Stream is staging events for ${ids.join(", ")}: files close in about ${clock(leftMs)}, then the data is searchable in Lake`,
+    leftMs
+  };
+}
+function alertWait(run, now) {
+  const a = run.alerted;
+  if (!a?.notified?.length)
+    return void 0;
+  const fireAt = alertFireAt(a.at);
+  const email = (run.config.alert?.notify ?? []).some((t2) => t2.type === "smtp" && a.notified.includes(t2.id));
+  const end = fireAt + (email ? EMAIL_EXTRA_MS : 6e4);
+  if (now >= end)
+    return void 0;
+  const span = Math.max(ALERT_LEAD_MS, fireAt - a.at);
+  if (now < fireAt) {
+    return {
+      kind: "alert",
+      percent: span > 0 ? Math.round((now - a.at) / span * 100) : void 0,
+      text: `Cribl sends the alert in about ${clock(fireAt - now)}${email ? "; email can take a few minutes more" : ""}`,
+      leftMs: fireAt - now
+    };
+  }
+  return { kind: "alert", text: email ? "Cribl has sent the alert; email can take a few minutes to arrive (check Spam if it doesn't)" : "Cribl has sent the alert" };
+}
+function waitProgress(run, now) {
+  const leaves = leafChunks(run.chunks);
+  if (run.countCheck?.state === "running") {
+    const toCount = leaves.filter((c2) => c2.status === "completed");
+    const left = chunksToCount(leaves).length;
+    return counted("count-check", toCount.length - left, toCount.length, run.countCheck.startedAt, now, "chunks counted at the source");
+  }
+  if (run.lateCheck?.state === "running") {
+    const done = leaves.filter((c2) => c2.late?.source !== void 0 || c2.late?.error && !c2.late.jobId).length;
+    return counted("late-check", done, leaves.length, run.lateCheck.startedAt, now, "chunks recounted");
+  }
+  const c = run.cache;
+  if (c?.verify === "running" && c.verifyStartedAt) {
+    const elapsed = now - c.verifyStartedAt;
+    const next = c.verifyNextAt && c.verifyNextAt > now ? ` \xB7 next count in ${clock(c.verifyNextAt - now)}` : " \xB7 counting now";
+    return {
+      kind: "cache-verify",
+      percent: Math.min(95, Math.round(elapsed / VERIFY_TYPICAL_MS * 100)),
+      text: `Waiting for Lake to make every event searchable: ${clock(elapsed)} so far (usually under ${VERIFY_TYPICAL_MS / 6e4} min, at most ${VERIFY_LIMIT_MS / 6e4})${c.verifyCount !== void 0 ? `, ${c.verifyCount.toLocaleString("en-US")} counted` : ""}${next}`
+    };
+  }
+  return lakeArrival(run, now) ?? lakeStaging(run, now) ?? alertWait(run, now);
+}
+
+// shared/runStages.ts
+var hhmm = (ms3) => new Date(ms3).toISOString().slice(11, 16) + " UTC";
+var TERMINAL2 = /* @__PURE__ */ new Set(["completed", "completed_with_errors", "failed", "canceled"]);
+var plural2 = (n2, one, many = `${one}s`) => `${n2.toLocaleString("en-US")} ${n2 === 1 ? one : many}`;
+function runStages(run, steps) {
+  const cfg = run.config;
+  const out = [];
+  const ended = TERMINAL2.has(run.status);
+  const halted = run.status === "failed" || run.status === "canceled";
+  const started = !!run.startedAt || run.chunks.some((c) => c.status !== "pending");
+  const lake = cfg.delivery === "lake";
+  if (cfg.splunk?.restore) {
+    const r = run.restore;
+    const n2 = cfg.splunk.restore.indexes.length;
+    out.push({
+      id: "restore",
+      title: "Restore from DDAA",
+      step: "data",
+      state: r?.state === "ready" ? "done" : r?.state === "failed" ? "error" : r ? "waiting" : started ? "done" : halted ? "skipped" : "idle",
+      detail: r?.state === "ready" ? `Splunk restored the data${r.readyBy === "user" ? " (you chose Start copying now)" : r.readyBy === "status" ? " (Splunk reported it done)" : " (the count stopped growing)"}` : r?.state === "failed" ? `Restore failed: ${r.error ?? "see Activity"}` : r ? `Waiting for Splunk to restore ${n2 ? plural2(n2, "index", "indexes") : "the data"} from DDAA, checked ${plural2(r.checks, "time")}${r.nextAt ? `; next check ${hhmm(r.nextAt)}` : ""}` : "Asks Splunk to restore the archived data from DDAA, then waits for it",
+      plan: "restores the archived data from DDAA and waits until Splunk has it"
+    });
+  }
+  if (run.approval) {
+    out.push({
+      id: "approval",
+      title: "Approval",
+      step: "plan",
+      state: "done",
+      detail: `Approved${run.approval.by ? ` by ${run.approval.by}` : ""} at ${hhmm(run.approval.at)}: ${run.approval.reasons.join("; ")}`,
+      plan: "was approved"
+    });
+  }
+  const planned = plannedSetups(run.id, cfg);
+  if (planned.length || run.streamSetup?.length) {
+    const setups = run.streamSetup ?? [];
+    const broken = setups.find((s) => s.broken);
+    const awaiting = setups.find((s) => s.awaiting);
+    const failed = setups.find((s) => s.state === "failed");
+    const ready = setups.length > 0 && setups.every((s) => s.state === "ready");
+    const watched = setups.map((s) => s.watchAt).filter((x) => !!x);
+    const n2 = setups.length || planned.length;
+    const what = n2 === 1 ? "the Route" : `${n2} Routes`;
+    out.push({
+      id: "route",
+      title: "Stream Route",
+      step: "deliver",
+      needsPerson: !!awaiting,
+      state: broken ? "error" : failed ? "error" : awaiting ? "waiting" : ready ? "done" : started && !setups.length ? "done" : halted ? "skipped" : started ? "active" : "idle",
+      detail: broken ? `${broken.broken} The run paused; nothing was lost. Resume sets it up again.` : failed ? `Could not set up ${what}: ${failed.error ?? "see Activity"}` : awaiting ? `${what} ${n2 === 1 ? "is" : "are"} written; waiting for you to ${awaiting.awaiting === "deploy" ? "deploy" : "commit and deploy"} in Stream (or Commit and deploy on this page)` : ready ? `${what} in place${watched.length && !ended ? `; checked every 5 minutes, next at ${hhmm(Math.min(...watched))}` : ""}` : `Adds ${what} in Stream for this run, then commits and deploys`,
+      plan: `adds ${what} in Stream for this run`
+    });
+  }
+  out.push({ id: "search", title: "Search the chunks", step: "run", state: steps.run.state, detail: steps.run.detail, plan: "runs the searches, chunk by chunk" });
+  out.push({ id: "check", title: lake ? "Fill and check the cache" : "Validate", step: "check", state: steps.check.state, detail: steps.check.detail, plan: lake ? "checks the Lake cache holds every event" : "checks every chunk's count" });
+  if (lake && !cfg.lake?.autoSend) {
+    const send = run.cache?.send;
+    out.push({
+      id: "hold",
+      title: "Wait for Deliver",
+      step: "deliver",
+      needsPerson: true,
+      state: run.status === "waiting_to_send" && !run.cache?.sendRequested ? "waiting" : send && send !== "pending" ? "done" : run.cache?.sendRequested ? "done" : halted ? "skipped" : "idle",
+      detail: run.status === "waiting_to_send" && !run.cache?.sendRequested ? "The cache is checked. Nothing is sent until you choose Deliver." : send && send !== "pending" ? "You chose Deliver" : "Holds the checked cache until you choose Deliver",
+      plan: "holds the checked cache and waits for you to choose Deliver"
+    });
+  }
+  if (cfg.delivery !== "search") {
+    out.push({ id: "deliver", title: "Deliver", step: "deliver", state: steps.deliver.state, detail: steps.deliver.detail, plan: lake ? "delivers the cache to its destinations" : cfg.delivery === "direct" ? "sends each chunk to Stream as it finishes" : "writes each chunk to the dataset as it finishes" });
+  }
+  if (arrivalApplies(cfg) || run.arrivalCheck) {
+    const a = run.arrivalCheck;
+    const res = arrivalState(a);
+    out.push({
+      id: "arrival",
+      title: "Lake arrival check",
+      step: "check",
+      state: !a ? halted ? "skipped" : "idle" : a.state === "completed" ? res === "fail" ? "error" : res === "warn" ? "warning" : "done" : a.state === "running" ? "active" : a.state === "failed" ? "error" : a.state === "skipped" ? "skipped" : "waiting",
+      detail: !a ? "Counts the events in Lake once Stream has written its files" : a.state === "completed" ? res === "pass" ? "Lake holds every event that was sent" : res === "fail" ? "Lake holds fewer events than were sent: see Validation" : a.note ?? "Counted; see Validation" : a.state === "running" ? "Counting the events in Lake until the totals settle" : a.state === "pending" ? `Waits for Stream to close its files, then counts at ${hhmm(a.dueAt)}` : a.note ?? "Not counted",
+      plan: "waits for Stream to write its Lake files, then counts what arrived"
+    });
+  }
+  if ((cfg.lateRecountMinutes ?? 0) > 0) {
+    const l = run.lateCheck;
+    const grew = l?.grew?.length ?? 0;
+    out.push({
+      id: "late",
+      title: "Late recount",
+      step: "check",
+      state: !l ? halted ? "skipped" : "idle" : l.state === "completed" ? grew ? "warning" : "done" : l.state === "running" ? "active" : l.state === "failed" ? "error" : l.state === "skipped" ? "skipped" : "waiting",
+      detail: !l ? `Counts every chunk again ${cfg.lateRecountMinutes} minutes after the run ends` : l.state === "completed" ? grew ? `${plural2(grew, "window")} gained ${(l.lateEvents ?? 0).toLocaleString("en-US")} late events` : "No window gained events" : l.state === "running" ? `Recounting: ${(l.checked ?? 0).toLocaleString("en-US")} chunks so far` : l.state === "pending" ? `Recounts at ${hhmm(l.dueAt)}` : "Not recounted",
+      plan: `counts every chunk again ${cfg.lateRecountMinutes} minutes later, for data that arrived late`
+    });
+  }
+  if (cfg.alert) {
+    out.push({ id: "notify", title: "Notify", step: "notify", state: steps.notify.state, detail: steps.notify.detail, plan: "sends the alert" });
+  }
+  const routeCleanup = (run.streamSetup ?? []).filter((s) => s.written && !s.shared);
+  const plannedCleanup = routedTargets(cfg).some(({ send }) => send.routing?.mode === "route" && !send.routing.reuse && send.routing.cleanup !== "keep");
+  const cacheCleanup = lake && cfg.lake?.deleteAfterSend;
+  if (routeCleanup.length || plannedCleanup || cacheCleanup) {
+    const states = [...routeCleanup.map((s) => s.cleanup), ...cacheCleanup && run.cache ? [run.cache.cleanup] : []];
+    const uncommitted = routeCleanup.some((s) => s.cleanupUncommitted && !s.cleanupLiveAt);
+    const what = [routeCleanup.length || plannedCleanup ? "the run's Route" : "", cacheCleanup ? "the temporary cache" : ""].filter(Boolean).join(" and ");
+    out.push({
+      id: "cleanup",
+      title: "Clean up",
+      step: "deliver",
+      needsPerson: uncommitted,
+      state: uncommitted ? "waiting" : states.includes("failed") ? "warning" : states.includes("running") ? "active" : states.length && states.every((s) => s === "completed" || s === "skipped") ? "done" : "idle",
+      detail: uncommitted ? "Cleanup changed Stream: commit and deploy there (or Commit and deploy on this page) to finish it" : states.includes("failed") ? `Could not clean up ${what}: Clean up now tries again` : states.length && states.every((s) => s === "completed" || s === "skipped") ? `Removed ${what}` : `Removes ${what} when the run ends`,
+      plan: `removes ${what}`
+    });
+  }
+  return out;
+}
+function runStatusLine(run, stages, now, etaMs) {
+  const leaves = leafChunks(run.chunks);
+  const failed = leaves.filter((c) => c.status === "failed").length;
+  const ended = TERMINAL2.has(run.status);
+  const by = (id) => stages.find((s) => s.id === id);
+  const targets = (run.config.alert?.notify ?? []).map((t2) => t2.id);
+  let needsYou;
+  const route = by("route");
+  if (run.handedOff && !ended && run.engine === "browser")
+    needsYou = { tone: "warning", title: "Keep this browser tab open", text: `The server-side engine couldn't run this (${run.handedOff.reason}), so this browser runs it. Closing the tab pauses the work until it is open again.` };
+  else if (route?.state === "error")
+    needsYou = { tone: "danger", title: "Stream needs fixing", text: route.detail };
+  else if (route?.state === "waiting")
+    needsYou = { tone: "warning", title: "Commit and deploy in Stream", text: route.detail };
+  else if (by("hold")?.state === "waiting")
+    needsYou = { tone: "warning", title: "Choose Deliver", text: `The cache is filled and checked. Nothing is sent until you choose Deliver.` };
+  else if (by("restore")?.state === "error")
+    needsYou = { tone: "danger", title: "The DDAA restore failed", text: by("restore").detail };
+  else if (run.status === "paused")
+    needsYou = { tone: "warning", title: "Paused", text: "No new chunks start until you choose Resume. Nothing is lost." };
+  else if (run.status === "failed")
+    needsYou = { tone: "danger", title: "The run stopped", text: `${run.log.filter((l) => l.level === "error").at(-1)?.message ?? "See Activity for why."} Retry carries on from where it stopped.` };
+  else if (by("cleanup")?.state === "waiting")
+    needsYou = { tone: "warning", title: "Finish the cleanup in Stream", text: by("cleanup").detail };
+  else if (run.status === "completed_with_errors" && failed)
+    needsYou = { tone: "warning", title: `${plural2(failed, "chunk")} failed`, text: "Everything else finished. Validation lists them; Rerun runs just those again." };
+  else if (run.alerted?.confirm && confirmSummary(run.alerted.confirm).state === "problem")
+    needsYou = { tone: "warning", title: "The alert didn't reach everyone", text: `${confirmSummary(run.alerted.confirm).text}. Send alert can send it again, to the same or other targets.` };
+  else if (by("arrival")?.state === "error")
+    needsYou = { tone: "danger", title: "Lake is missing events", text: by("arrival").detail };
+  else if (by("check")?.state === "warning")
+    needsYou = { tone: "warning", title: "Check the counts", text: by("check").detail };
+  else if (by("late")?.state === "warning")
+    needsYou = { tone: "warning", title: "Late data arrived", text: `${by("late").detail}. A new run over those windows picks them up.` };
+  const current = stages.find((s) => s.state === "active" || s.state === "waiting");
+  let nowText;
+  if (run.startAt && run.startAt > now && !run.startedAt)
+    nowText = `Starts at ${hhmm(run.startAt)}.`;
+  else if (current)
+    nowText = `${current.title}: ${current.detail}.`;
+  else if (ended)
+    nowText = run.status === "completed" ? `Finished${run.finishedAt ? ` at ${hhmm(run.finishedAt)}` : ""}. ${stages.some((s) => s.state === "warning" || s.state === "error") ? "Every stage ran, with something to check." : "Every stage is done."}` : run.status === "canceled" ? "Stopped." : run.status === "failed" ? "Stopped with an error." : `Finished${run.finishedAt ? ` at ${hhmm(run.finishedAt)}` : ""}, with errors.`;
+  else
+    nowText = "Getting ready.";
+  nowText = nowText.replace(/\.\.$/, ".");
+  const running = run.status === "running";
+  if (running && !needsYou)
+    nowText += failed ? ` ${plural2(failed, "chunk")} failed so far; the rest carry on.` : " Healthy: no chunk has failed.";
+  if (running && etaMs !== void 0 && current?.id === "search")
+    nowText += ` About ${fmtLeft(etaMs)} left.`;
+  let next;
+  const idx = current ? stages.indexOf(current) : -1;
+  const later = stages.slice(idx + 1).filter((s) => s.state === "idle" || s.state === "waiting");
+  if (!ended || later.length) {
+    if (later.length) {
+      const first = later[0];
+      const person = later.find((s) => s.needsPerson);
+      next = `Then it ${first.plan}${later.length > 1 ? `, and ${later.length === 2 ? `then ${later[1].plan}` : `${plural2(later.length - 1, "more stage")} after that`}` : ""}.`;
+      next += person ? person === first ? " That is where it needs you." : ` It needs you once more, when it ${person.plan}.` : " Nothing needs you before it finishes.";
+    } else if (!ended)
+      next = "Then it finishes.";
+    if (targets.length && !run.alerted && !ended)
+      next = `${next ?? ""} When it finishes, it tells ${targets.join(", ")}.`.trim();
+  }
+  return { now: nowText, next, needsYou, healthy: !needsYou && !failed && run.status !== "failed" };
+}
+function fmtLeft(ms3) {
+  const m = Math.max(1, Math.round(ms3 / 6e4));
+  if (m < 90)
+    return `${m} ${m === 1 ? "minute" : "minutes"}`;
+  const h = ms3 / 36e5;
+  return h < 48 ? `${h < 10 ? h.toFixed(1).replace(/\.0$/, "") : Math.round(h)} hours` : `${Math.round(h / 24)} days`;
+}
+function handledForYou(run) {
+  const out = [];
+  const leaves = leafChunks(run.chunks);
+  const retried = leaves.filter((c) => (c.tries ?? c.attempts) > 1);
+  if (retried.length) {
+    const ok2 = retried.filter((c) => c.status === "completed").length;
+    const still = retried.filter((c) => c.status === "running" || c.status === "launching" || c.status === "pending").length;
+    out.push({ kind: "retry", text: `${plural2(retried.length, "chunk")} failed and ${retried.length === 1 ? "was" : "were"} retried: ${ok2.toLocaleString("en-US")} finished${still ? `, ${still.toLocaleString("en-US")} still going` : ""}.` });
+  }
+  const split = run.chunks.filter((c) => c.status === "split").length;
+  if (split)
+    out.push({ kind: "split", text: `${plural2(split, "chunk")} reached a limit and ${split === 1 ? "was" : "were"} split in half, then run again.` });
+  const stalls = run.chunks.reduce((n2, c) => n2 + (c.stalls ?? 0), 0);
+  if (stalls)
+    out.push({ kind: "stall", text: `${plural2(stalls, "search", "searches")} stopped making progress and ${stalls === 1 ? "was" : "were"} restarted.` });
+  if (run.throttle)
+    out.push({ kind: "throttle", text: `Cribl was busy, so it lowered to ${run.throttle.limit} searches at a time; it raises it again as launches succeed.` });
+  if (run.load && run.status === "running")
+    out.push({ kind: "queue", text: "Some searches are waiting in Cribl's search queue; they start as soon as Cribl has room." });
+  if (run.flow && Object.keys(run.flow.rates).length > 1)
+    out.push({ kind: "tune", text: `Tried ${Object.keys(run.flow.rates).length} speeds and settled on ${run.flow.limit} searches at a time, the fastest.` });
+  const watched = (run.streamSetup ?? []).filter((s) => s.state === "ready" && s.watchAt && !s.broken);
+  if (watched.length && run.status === "running")
+    out.push({ kind: "route", text: `Checks every 5 minutes that ${watched.length === 1 ? "its Route is" : "its Routes are"} still in Stream; ${watched.length === 1 ? "it is" : "they are"}. If one goes, the run pauses and alerts.` });
+  if (run.restore?.state === "ready" && run.restore.readyBy !== "user")
+    out.push({ kind: "restore", text: `Saw the DDAA restore finish and started copying${run.restore.readyAt ? ` at ${new Date(run.restore.readyAt).toISOString().slice(11, 16)} UTC` : ""}.` });
+  if (run.countCheck?.state === "completed" && !run.countCheck.mismatched?.length && !run.countCheck.missing)
+    out.push({ kind: "counts", text: "Counted the source again for every chunk: everything matches." });
+  if (run.cache?.verify === "completed")
+    out.push({ kind: "counts", text: "Counted the Lake cache until its total settled: it holds every event." });
+  if (run.arrivalCheck?.state === "completed" && arrivalState(run.arrivalCheck) === "pass")
+    out.push({ kind: "arrival", text: "Counted the events in Lake after Stream wrote its files: all there." });
+  if (run.alerted?.confirm?.state === "sent")
+    out.push({ kind: "alert", text: "Read Cribl's log to confirm the alert was sent." });
+  return out;
+}
+
+// shared/flowModel.ts
+function methodOf(config) {
+  if (config.delivery === "export")
+    return config.export?.kind === "search" ? "export-search" : "export-lake";
+  return config.delivery;
+}
+var MAX_CELLS = 72;
+var MAX_SOURCES = 4;
+var MAX_DESTS = 4;
+var clamp = (x) => Math.min(1, Math.max(0, x));
+function flowSources(cfg) {
+  if (cfg.splunk && !cfg.vendor) {
+    if (cfg.splunk.api === "xsiam")
+      return { sources: ["Cortex XSIAM"], note: "one XQL query", detail: "Cortex XSIAM, with your XQL query" };
+    const idx = [...new Set([...cfg.splunk.spl.matchAll(/\bindex\s*=\s*(?:"([^"]+)"|'([^']+)'|([^\s()|"']+))/gi)].map((m) => m[1] ?? m[2] ?? m[3]))];
+    const r = cfg.splunk.restore;
+    const note = r ? "DDAA restore, then one SPL search" : "one Splunk search (SPL)";
+    const first = r ? " (restored from DDAA first)" : "";
+    return idx.length ? { sources: idx.map((i) => `index=${i}`), note, detail: `Splunk: ${idx.join(", ")}${first}` } : { sources: ["Splunk search"], note, detail: `Splunk, with your SPL${first}` };
+  }
+  if (cfg.vendor) {
+    const r = resolve(cfg.vendor);
+    const name = r.vendor?.name ?? "Your tool";
+    return { sources: [name, ...r.stream ? [r.stream.label] : []], note: r.stream?.query ? `one ${r.stream.query.label}` : "everything in each window", detail: `${name}${r.stream ? `: ${r.stream.label}` : ""}` };
+  }
+  return { sources: datasetsInQuery(cfg.query), note: "" };
+}
+var short = (s, n2 = 20) => s.length > n2 ? `${s.slice(0, n2 - 1)}\u2026` : s;
+function notifyPhrase(t2) {
+  const id = short(t2.id, 24);
+  if (t2.id === SYSTEM_MESSAGES_TARGET || t2.type === "bulletin_message")
+    return "a message in the Cribl bell (System Messages)";
+  switch (t2.type) {
+    case "smtp": {
+      const to = normalizeRecipients(t2.to).split(",").filter(Boolean);
+      const who = !to.length ? "(no recipient yet)" : `${short(to[0], 32)}${to.length > 1 ? ` +${to.length - 1}` : ""}`;
+      return `email ${who} via ${id}`;
+    }
+    case "slack":
+      return `a Slack message via ${id}`;
+    case "pager_duty":
+      return `a PagerDuty incident via ${id}`;
+    case "webhook":
+      return `a webhook call via ${id}`;
+    case "sns":
+      return `an Amazon SNS message via ${id}`;
+    default:
+      return `target ${id}`;
+  }
+}
+var NOTIFY_LINE_MAX = 130;
+function fitNotifyLine(prefix, parts, max = NOTIFY_LINE_MAX) {
+  let line2 = prefix;
+  for (let i = 0; i < parts.length; i++) {
+    const rest = parts.length - i - 1;
+    const next = `${line2}${i ? "; " : " "}${parts[i]}`;
+    const tail = rest ? `; +${rest} more` : "";
+    if (i && `${next}${tail}`.length > max)
+      return `${line2}; +${parts.length - i} more`;
+    line2 = next;
+  }
+  return line2;
+}
+function chunkCells(chunks) {
+  const per = Math.max(1, Math.ceil(chunks.length / MAX_CELLS));
+  const cells = [];
+  for (let i = 0; i < chunks.length; i += per) {
+    const g = chunks.slice(i, i + per).map(cellOf);
+    cells.push(
+      g.includes("failed") ? "failed" : g.includes("retry") ? "retry" : g.includes("running") ? "running" : g.every((x) => x === "done") ? "done" : "pending"
+    );
+  }
+  return { cells, perCell: per };
+}
+function cellOf(c) {
+  if (c.status === "completed")
+    return "done";
+  if (c.status === "failed" || c.status === "canceled")
+    return "failed";
+  if (c.status === "running" || c.status === "launching")
+    return (c.attempts ?? 0) > 1 ? "retry" : "running";
+  return "pending";
+}
+function rowOf(c, fmt, gap = false) {
+  const cell2 = cellOf(c);
+  return { label: fmt(c.earliest), status: cell2 === "failed" ? "failed" : cell2, gap };
+}
+function exampleRows(chunks, fmt) {
+  if (chunks.length <= 4)
+    return chunks.map((c) => rowOf(c, fmt));
+  const active = chunks.filter((c) => c.status === "running" || c.status === "launching");
+  if (!active.length || chunks.every((c) => c.status === "completed"))
+    return [...chunks.slice(0, 3).map((c) => rowOf(c, fmt)), rowOf(chunks[chunks.length - 1], fmt, true)];
+  const first = chunks.indexOf(active[0]);
+  const pick = /* @__PURE__ */ new Set();
+  if (first > 0)
+    pick.add(first - 1);
+  for (const c of active)
+    if (pick.size < 4)
+      pick.add(chunks.indexOf(c));
+  for (let i = first + 1; pick.size < 4 && i < chunks.length; i++)
+    pick.add(i);
+  const idx = [...pick].sort((a, b) => a - b);
+  return idx.map((i, k) => rowOf(chunks[i], fmt, k > 0 && i - idx[k - 1] > 1));
+}
+function destLabel(d) {
+  if (d.kind === "stream")
+    return { label: streamLabel(d.send), kind: "stream" };
+  return { label: `${d.kind === "lake" ? "Lake" : "Lakehouse"}: ${d.export?.datasetId || "new dataset"}`, kind: d.kind };
+}
+var chunkEvents2 = (c) => c.eventCount ?? c.sentCount ?? c.writtenCount;
+var sum = (xs) => xs.reduce((n2, x) => n2 + (x ?? 0), 0);
+function modelFromRun(run, opts) {
+  const cfg = run.config;
+  const method = methodOf(cfg);
+  const leaves = [...leafChunks(run.chunks)].sort((a, b) => a.earliest - b.earliest);
+  const total = leaves.length;
+  const completed = leaves.filter((c) => c.status === "completed").length;
+  const failed = leaves.filter((c) => c.status === "failed" || c.status === "canceled").length;
+  const running = leaves.filter((c) => c.status === "running" || c.status === "launching").length;
+  const finishedChunks = completed + failed;
+  const runProgress = total ? finishedChunks / total : 0;
+  const ended = ["completed", "completed_with_errors", "failed", "canceled"].includes(run.status);
+  const started = !!run.startedAt || leaves.some((c) => c.status !== "pending");
+  const halted = run.status === "failed" || run.status === "canceled";
+  const events = sum(leaves.map(chunkEvents2));
+  const ds3 = datasetsInQuery(cfg.query);
+  const src = flowSources(cfg);
+  const shown = cfg.splunk || cfg.vendor ? src.sources : ds3;
+  const { cells, perCell } = chunkCells(leaves);
+  const runState = !started ? run.status === "paused" ? "waiting" : "idle" : finishedChunks === total ? failed ? "warning" : "done" : halted ? "error" : run.status === "paused" ? "waiting" : "active";
+  const runDetail = !started ? `${total.toLocaleString()} ${total === 1 ? "search" : "searches"}, ${cfg.concurrency} at a time` : `${finishedChunks.toLocaleString()} of ${total.toLocaleString()} done${running ? `, ${running} running` : ""}${failed ? `, ${failed} failed` : ""}${run.status === "paused" ? ", paused" : ""}`;
+  let check;
+  let checkStep;
+  const verifyState = (s) => s === "completed" ? "done" : s === "running" ? "active" : s === "failed" ? "error" : s === "skipped" ? "skipped" : "idle";
+  if (method === "lake") {
+    const written = sum(leaves.map((c) => c.writtenCount ?? c.eventCount));
+    const counted2 = run.cache?.verifyCount;
+    const st = verifyState(run.cache?.verify);
+    check = { kind: "cache", title: "Lake cache", source: written || void 0, delivered: counted2, matched: st === "done" ? true : void 0 };
+    checkStep = {
+      state: halted && st === "idle" ? "skipped" : st,
+      progress: st === "done" ? 1 : written && counted2 !== void 0 ? clamp(counted2 / written) : st === "active" ? 0.1 : 0,
+      detail: st === "done" ? `Cache holds ${(counted2 ?? 0).toLocaleString()} events, totals match` : st === "active" ? "Counting the cache until its total settles" : "Every chunk lands in a temporary Lake dataset"
+    };
+  } else if (cfg.verifyCounts || run.countCheck) {
+    const cc = run.countCheck;
+    const src2 = sum(leaves.map((c) => c.check?.source));
+    const st = verifyState(cc?.state);
+    const matched = cc?.state === "completed" ? !cc.mismatched?.length && !cc.missing && !cc.extra : void 0;
+    check = { kind: "verify", title: "Verify counts", source: src2 || void 0, delivered: events || void 0, matched };
+    checkStep = {
+      state: st === "done" && matched === false ? "warning" : st,
+      progress: cc?.checked !== void 0 && total ? clamp(cc.checked / total) : st === "done" ? 1 : 0,
+      detail: cc?.state === "completed" ? matched ? `All ${total.toLocaleString()} chunks match the source` : `${(cc.mismatched?.length ?? 0).toLocaleString()} chunks differ from the source` : cc?.state === "running" ? `Counted ${(cc.checked ?? 0).toLocaleString()} of ${total.toLocaleString()} chunks at the source` : "Counts the source again for every chunk"
+    };
+  } else if (cfg.delivery === "export" && cfg.export?.tag) {
+    const st = verifyState(run.cache?.verify);
+    check = { kind: "tags", title: "Tagged counts", delivered: run.cache?.verifyCount ?? (events || void 0), matched: st === "done" ? true : void 0 };
+    checkStep = {
+      state: halted && st === "idle" ? "skipped" : st,
+      progress: st === "done" ? 1 : st === "active" ? 0.5 : 0,
+      detail: st === "done" ? "Each chunk counted exactly in the dataset" : "sc_run and sc_try let it count each chunk exactly"
+    };
+  } else {
+    const dropped = sum(leaves.map((c) => c.droppedCount));
+    const truncated = leaves.filter((c) => c.maybeTruncated).length;
+    check = { kind: "chunk", title: "Chunk counts", delivered: events || void 0, progress: runProgress, issues: dropped + truncated };
+    checkStep = {
+      state: runState === "idle" ? "idle" : finishedChunks === total ? truncated || dropped ? "warning" : "done" : halted ? "error" : "active",
+      progress: runProgress,
+      detail: truncated ? `${truncated} chunks may be cut off at the row limit` : dropped ? `${dropped.toLocaleString()} events dropped by send` : "Every chunk counted as it finishes"
+    };
+  }
+  let destinations;
+  let deliverStep;
+  if (method === "lake") {
+    const dests = runDestinations(cfg);
+    const prog = deliveryProgress(dests, run.cache?.deliveries);
+    destinations = prog.map((p) => ({
+      ...destLabel(p.dest),
+      progress: p.total ? p.completed / p.total : 0,
+      state: p.failed ? "error" : p.total && p.completed === p.total ? "done" : p.running || p.total && run.cache?.send === "running" ? "active" : "idle"
+    }));
+    const batches = run.cache?.deliveries ?? [];
+    const doneB = batches.filter((b) => b.status === "completed").length;
+    const send = run.cache?.send;
+    deliverStep = {
+      state: run.status === "waiting_to_send" ? "waiting" : send === "completed" ? "done" : send === "failed" ? "error" : send === "running" ? "active" : halted ? "skipped" : "idle",
+      progress: batches.length ? doneB / batches.length : send === "completed" ? 1 : 0,
+      detail: run.status === "waiting_to_send" ? "Cache verified: waiting for you to choose Deliver" : batches.length ? `${doneB} of ${batches.length} delivery batches to ${dests.length} ${dests.length === 1 ? "destination" : "destinations"}` : `Delivered once to ${dests.length} ${dests.length === 1 ? "destination" : "destinations"}, after the check`
+    };
+  } else {
+    const d = method === "direct" ? { label: streamLabel(cfg.send), kind: "stream", progress: runProgress, state: runState } : method === "search" ? { label: "Search history", kind: "history", progress: runProgress, state: runState } : { label: `${method === "export-lake" ? "Lake" : "Lakehouse"}: ${cfg.export?.datasetId || "new dataset"}`, kind: method === "export-lake" ? "lake" : "search", progress: runProgress, state: runState };
+    destinations = [d];
+    const verb = method === "direct" ? "sent to Stream" : method === "search" ? "kept in Search" : "written to the dataset";
+    deliverStep = {
+      state: runState,
+      progress: runProgress,
+      detail: started ? `${events.toLocaleString()} events ${verb} as chunks finish` : `Each chunk's events are ${verb} as it finishes`
+    };
+  }
+  const alert = cfg.alert;
+  const notify = alert ? alert.notify?.length ? alert.notify.map((t2) => short(t2.id, 18)) : ["In the app"] : [];
+  const notifyStep = !alert ? { state: "skipped", detail: "No notification for this run" } : run.alerted ? run.alerted.confirm && !run.alerted.error ? notifyConfirmStep(run.alerted.confirm) : { state: run.alerted.error ? "warning" : "done", progress: 1, detail: run.alerted.error ? `Notification problem: ${short(run.alerted.error, 60)}` : `Notified ${notify.join(", ")}` } : { state: ended ? "active" : "idle", detail: `${alertWhenText(alert, !!cfg.lake)}: ${notify.join(", ")}` };
+  const notifyAll = (alert?.notify ?? []).filter((t2) => t2.id).map(notifyPhrase);
+  const when = `${alertWhenText(alert, !!cfg.lake)}, send`;
+  const notifyLine = !alert ? "Notify: off for this run (in-app status only)" : run.alerted?.error ? `Notification problem: ${short(run.alerted.error, 90)}` : run.alerted?.confirm && confirmSummary(run.alerted.confirm).state === "problem" ? `Notification problem: ${short(confirmSummary(run.alerted.confirm).text, 90)}` : !notifyAll.length ? `${alertWhenText(alert, !!cfg.lake)}: a banner on the Runs page only (no Cribl notification target chosen)` : fitNotifyLine(run.alerted ? "Sent" : when, notifyAll);
+  const steps = {
+    data: { state: started ? "done" : "idle", progress: started ? 1 : void 0, detail: src.detail ?? (ds3.length ? `${ds3.length === 1 ? ds3[0] : `${ds3.length} datasets`}${cfg.query.includes("|") ? ", with your query" : ""}` : "Your KQL query") },
+    plan: { state: started ? "done" : "idle", progress: started ? 1 : void 0, detail: `${total.toLocaleString()} ${total === 1 ? "chunk" : "chunks"} of ${cfg.chunkLabel}${perCell > 1 ? ` (each square is ${perCell})` : ""}` },
+    run: { state: runState, progress: runProgress, detail: runDetail },
+    check: checkStep,
+    deliver: deliverStep,
+    notify: notifyStep
+  };
+  const wait = waitProgress(run, opts.now ?? Date.now());
+  if (wait) {
+    const at = wait.kind === "alert" ? "notify" : wait.kind === "lake-staging" ? "deliver" : "check";
+    steps[at] = { ...steps[at], detail: wait.text, progress: wait.percent !== void 0 ? wait.percent / 100 : steps[at].progress, state: steps[at].state === "done" || steps[at].state === "idle" ? "active" : steps[at].state };
+  }
+  return {
+    method,
+    sources: shown.slice(0, MAX_SOURCES).map((s) => short(s)),
+    moreSources: Math.max(0, shown.length - MAX_SOURCES),
+    sourceNote: src.note || (shown.length > 1 ? "read together in one search" : "one KQL query"),
+    rangeLabel: opts.rangeLabel,
+    chunkLabel: cfg.chunkLabel,
+    chunks: total,
+    cells,
+    perCell,
+    rows: exampleRows(leaves, opts.fmtRow),
+    lanes: run.flow?.limit ?? run.throttle?.limit ?? cfg.concurrency,
+    check,
+    destinations: destinations.slice(0, MAX_DESTS).map((d) => ({ ...d, label: short(d.label, 24) })),
+    moreDestinations: Math.max(0, destinations.length - MAX_DESTS),
+    notify,
+    notifyLine,
+    notifyAll,
+    steps,
+    stages: runStages(run, steps),
+    events: started ? events : void 0,
+    status: run.status
+  };
+}
+var DEMO_START = Date.UTC(2026, 10, 1) / 1e3;
+var MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+function flowLabels(config) {
+  const utc = config.timeZone === "utc";
+  const parts = (sec) => {
+    const d = new Date(sec * 1e3);
+    return utc ? { y: d.getUTCFullYear(), mo: d.getUTCMonth(), day: d.getUTCDate(), h: d.getUTCHours(), mi: d.getUTCMinutes() } : { y: d.getFullYear(), mo: d.getMonth(), day: d.getDate(), h: d.getHours(), mi: d.getMinutes() };
+  };
+  const a = parts(config.earliest);
+  const b = parts(Math.max(config.earliest, config.latest - 1));
+  const years = a.y !== b.y;
+  const date = (p, withYear = years) => `${MONTHS[p.mo]} ${p.day}${withYear ? ` ${p.y}` : ""}`;
+  const time = (p) => `${String(p.h).padStart(2, "0")}:${String(p.mi).padStart(2, "0")}`;
+  const span = config.latest - config.earliest;
+  const spanText = span >= 2 * 86400 ? `${Math.round(span / 86400).toLocaleString()} days` : span >= 7200 ? `${Math.round(span / 3600)} hours` : `${Math.max(1, Math.round(span / 60))} minutes`;
+  return {
+    fmtRow: (sec) => {
+      const p = parts(sec);
+      return config.chunkSeconds % 86400 === 0 && p.h === 0 && p.mi === 0 ? date(p) : `${date(p)} ${time(p)}`;
+    },
+    rangeLabel: span >= 2 * 86400 ? `${date(a, years)} \u2013 ${date(b)}${years ? "" : `, ${spanText}`}` : `${date(a)}, ${spanText}`
+  };
+}
+function streamLabel(send) {
+  if (send?.group === "__url__")
+    return "Stream URL";
+  const g = `Stream: ${send?.group || "default"}`;
+  const r = send?.routing;
+  if (r?.mode !== "route" || !r.outputs.length)
+    return g;
+  return `${g} \u2192 ${r.outputs.length === 1 ? r.outputs[0] : `${r.outputs.length} dests`}`;
+}
+function notifyConfirmStep(c) {
+  const sum2 = confirmSummary(c);
+  if (sum2.state === "checking")
+    return { state: "active", detail: short(sum2.text, 70) };
+  return { state: sum2.state === "problem" ? "warning" : "done", progress: 1, detail: short(sum2.text, 70) };
+}
+
+// shared/runOutlook.ts
+function runOutlook(run, now) {
+  const stages = modelFromRun(run, { ...flowLabels(run.config), now }).stages;
+  const st = runStats2(run, now);
+  return { ...runStatusLine(run, stages, now, st.fraction < 1 ? st.etaMs : void 0), stages, handled: handledForYou(run) };
+}
+
 // shared/datasetKinds.ts
 var KIND_BY_TYPE = {
   cribl_search: "Lakehouse",
@@ -6132,10 +6822,10 @@ function recommendEngineSize(input) {
     if (spread && spread > 0) {
       const days = Math.max(spread, MIN_LOAD_SPREAD_SECONDS) / 86400;
       const perDay = runGb / days;
-      const short = spread < MIN_LOAD_SPREAD_SECONDS ? ` (short loads are averaged over ${MIN_LOAD_SPREAD_SECONDS / 3600} hours)` : "";
+      const short2 = spread < MIN_LOAD_SPREAD_SECONDS ? ` (short loads are averaged over ${MIN_LOAD_SPREAD_SECONDS / 3600} hours)` : "";
       const what = input.subject === "load" ? `Loading about ${gb(runGb)}` : `This run writes about ${gb(runGb)}`;
       reasons.push(
-        input.runSeconds ? `${what} in about ${fmtSpan(spread)}: ${gb(perDay)} a day while it ${input.subject === "load" ? "loads" : "runs"}${short}.` : `${what} covering ${fmtSpan(spread)} of data: ${gb(perDay)} a day at its original pace (faster runs need more)${short}.`
+        input.runSeconds ? `${what} in about ${fmtSpan(spread)}: ${gb(perDay)} a day while it ${input.subject === "load" ? "loads" : "runs"}${short2}.` : `${what} covering ${fmtSpan(spread)} of data: ${gb(perDay)} a day at its original pace (faster runs need more)${short2}.`
       );
       load = perDay + ongoing;
     }
@@ -6152,12 +6842,12 @@ function recommendEngineSize(input) {
 }
 function fmtSpan(sec) {
   const h = sec / 3600;
-  const plural2 = (n2, unit) => `${n2} ${unit}${n2 === 1 ? "" : "s"}`;
+  const plural3 = (n2, unit) => `${n2} ${unit}${n2 === 1 ? "" : "s"}`;
   if (h < 1)
-    return plural2(Math.max(1, Math.round(sec / 60)), "minute");
+    return plural3(Math.max(1, Math.round(sec / 60)), "minute");
   if (h < 48)
-    return plural2(Math.round(h), "hour");
-  return plural2(Math.round(h / 24), "day");
+    return plural3(Math.round(h), "hour");
+  return plural3(Math.round(h / 24), "day");
 }
 
 // shared/splunkSetup.ts
@@ -7659,7 +8349,7 @@ var AGENT_TOOLS = [
   {
     name: "get_run",
     title: "Run details and progress",
-    description: "One run: status, progress, estimated time left, failures grouped by cause, the latest log lines. report: true adds the full Markdown run report.",
+    description: "One run: status, what it is doing now, what it does next and whether it needs anyone (needsYou), every stage it goes through, what it handled by itself (retries, splits, slow-downs), progress, estimated time left, failures grouped by cause, the latest log lines. report: true adds the full Markdown run report.",
     readOnly: true,
     inputSchema: { type: "object", required: ["runId"], properties: { runId: { type: "string" }, report: { type: "boolean" } } },
     async run(ctx, args) {
@@ -7669,9 +8359,15 @@ var AGENT_TOOLS = [
       const now = nowMs(ctx);
       const st = runStats2(run, now);
       const mins = (ms3) => ms3 === void 0 ? void 0 : `${Math.round(ms3 / 6e4)} min`;
+      const o = runOutlook(run, now);
       return ok({
         runId: run.id,
         status: run.status,
+        now: o.now,
+        next: o.next,
+        needsYou: o.needsYou ? `${o.needsYou.title}: ${o.needsYou.text}` : void 0,
+        stages: o.stages.map((s) => `${s.title}: ${s.state}. ${s.detail}`),
+        handledByItself: o.handled.length ? o.handled.map((h) => h.text) : void 0,
         settings: configSummary(run.config),
         progress: { done: st.completed, running: st.running, pending: st.pending, failed: st.failed, canceled: st.canceled, total: st.total, percent: Math.round(st.fraction * 100), events: st.events },
         time: { elapsed: mins(st.elapsedMs), left: mins(st.etaMs), total: mins(st.totalMs) },
