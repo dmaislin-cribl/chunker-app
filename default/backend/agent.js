@@ -2480,7 +2480,8 @@ var CriblApi = class {
         engine: typeof d.engine === "string" ? d.engine : void 0,
         path: typeof d.path === "string" && d.path ? d.path : void 0,
         bucket: typeof d.bucket === "string" && d.bucket ? d.bucket : void 0,
-        enabledEndpoints: Array.isArray(d.enabledEndpoints) ? d.enabledEndpoints.map(String) : void 0
+        enabledEndpoints: Array.isArray(d.enabledEndpoints) ? d.enabledEndpoints.map(String) : void 0,
+        searchVersion: typeof d.searchVersion === "string" ? d.searchVersion : void 0
       };
     }).sort((a, b) => a.id.localeCompare(b.id));
   }
@@ -6479,18 +6480,8 @@ function notifyPhrase(t2) {
       return `target ${id}`;
   }
 }
-var NOTIFY_LINE_MAX = 130;
-function fitNotifyLine(prefix, parts, max = NOTIFY_LINE_MAX) {
-  let line2 = prefix;
-  for (let i = 0; i < parts.length; i++) {
-    const rest = parts.length - i - 1;
-    const next = `${line2}${i ? "; " : " "}${parts[i]}`;
-    const tail = rest ? `; +${rest} more` : "";
-    if (i && `${next}${tail}`.length > max)
-      return `${line2}; +${parts.length - i} more`;
-    line2 = next;
-  }
-  return line2;
+function notifyText(prefix, parts) {
+  return parts.length ? `${prefix} ${parts.join("; ")}` : prefix;
 }
 function chunkCells(chunks) {
   const per = Math.max(1, Math.ceil(chunks.length / MAX_CELLS));
@@ -6636,7 +6627,7 @@ function modelFromRun(run, opts) {
   const notifyStep = !alert ? { state: "skipped", detail: "No notification for this run" } : run.alerted ? run.alerted.confirm && !run.alerted.error ? notifyConfirmStep(run.alerted.confirm) : { state: run.alerted.error ? "warning" : "done", progress: 1, detail: run.alerted.error ? `Notification problem: ${short(run.alerted.error, 60)}` : `Notified ${notify.join(", ")}` } : { state: ended ? "active" : "idle", detail: `${alertWhenText(alert, !!cfg.lake)}: ${notify.join(", ")}` };
   const notifyAll = (alert?.notify ?? []).filter((t2) => t2.id).map(notifyPhrase);
   const when = `${alertWhenText(alert, !!cfg.lake)}, send`;
-  const notifyLine = !alert ? "Notify: off for this run (in-app status only)" : run.alerted?.error ? `Notification problem: ${short(run.alerted.error, 90)}` : run.alerted?.confirm && confirmSummary(run.alerted.confirm).state === "problem" ? `Notification problem: ${short(confirmSummary(run.alerted.confirm).text, 90)}` : !notifyAll.length ? `${alertWhenText(alert, !!cfg.lake)}: a banner on the Runs page only (no Cribl notification target chosen)` : fitNotifyLine(run.alerted ? "Sent" : when, notifyAll);
+  const notifyLine = !alert ? "Notify: off for this run (in-app status only)" : run.alerted?.error ? `Notification problem: ${run.alerted.error}` : run.alerted?.confirm && confirmSummary(run.alerted.confirm).state === "problem" ? `Notification problem: ${confirmSummary(run.alerted.confirm).text}` : !notifyAll.length ? `${alertWhenText(alert, !!cfg.lake)}: a banner on the Runs page only (no Cribl notification target chosen)` : notifyText(run.alerted ? "Sent" : when, notifyAll);
   const steps = {
     data: { state: started ? "done" : "idle", progress: started ? 1 : void 0, detail: src.detail ?? (ds3.length ? `${ds3.length === 1 ? ds3[0] : `${ds3.length} datasets`}${cfg.query.includes("|") ? ", with your query" : ""}` : "Your KQL query") },
     plan: { state: started ? "done" : "idle", progress: started ? 1 : void 0, detail: `${total.toLocaleString()} ${total === 1 ? "chunk" : "chunks"} of ${cfg.chunkLabel}${perCell > 1 ? ` (each square is ${perCell})` : ""}` },

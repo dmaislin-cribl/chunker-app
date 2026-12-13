@@ -2396,7 +2396,8 @@ var CriblApi = class {
         engine: typeof d.engine === "string" ? d.engine : void 0,
         path: typeof d.path === "string" && d.path ? d.path : void 0,
         bucket: typeof d.bucket === "string" && d.bucket ? d.bucket : void 0,
-        enabledEndpoints: Array.isArray(d.enabledEndpoints) ? d.enabledEndpoints.map(String) : void 0
+        enabledEndpoints: Array.isArray(d.enabledEndpoints) ? d.enabledEndpoints.map(String) : void 0,
+        searchVersion: typeof d.searchVersion === "string" ? d.searchVersion : void 0
       };
     }).sort((a, b) => a.id.localeCompare(b.id));
   }
@@ -3110,6 +3111,7 @@ var NOTIFY_TYPES = {
   bulletin_message: "System Messages"
 };
 var SYSTEM_MESSAGES_TARGET = "system_notifications";
+var SYSTEM_EMAIL_TARGET = "system_email";
 var ALERT_SUBJECT = "Search Splitter";
 function plain(s) {
   return s.replace(/\{\{|\}\}/g, "").replace(/[\r\n]+/g, " ").trim().slice(0, 120);
@@ -4544,7 +4546,7 @@ async function checkAlertSent(run, deps) {
   }
 }
 async function checkAlertTargets(run, deps) {
-  const notify = (run.config.alert?.notify ?? []).filter((t) => t.id !== "system_notifications");
+  const notify = (run.config.alert?.notify ?? []).filter((t) => t.id !== SYSTEM_MESSAGES_TARGET && t.id !== SYSTEM_EMAIL_TARGET);
   const now = deps.now();
   if (!notify.length) {
     run.targetCheck = { at: now, missing: [] };
