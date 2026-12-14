@@ -23,6 +23,100 @@ __export(engine_exports, {
 });
 module.exports = __toCommonJS(engine_exports);
 
+// shared/streamLoad.ts
+var GB_PER_DAY_PER_PROCESS = { arm: 480, x86: 200 };
+var GB = 1e9;
+var DAY = 86400;
+function capacityOf(workers) {
+  return workers.reduce((n3, w) => n3 + w.processes * (w.arm ? GB_PER_DAY_PER_PROCESS.arm : GB_PER_DAY_PER_PROCESS.x86), 0) * GB / DAY;
+}
+function streamGroupsOf(config) {
+  const out = [];
+  const add = (group, outputs = []) => {
+    if (!group || group === "__url__")
+      return;
+    const have = out.find((g) => g.group === group);
+    if (have)
+      have.outputs = [.../* @__PURE__ */ new Set([...have.outputs, ...outputs])];
+    else
+      out.push({ group, outputs: [...outputs] });
+  };
+  if (config.delivery === "direct")
+    add(config.send?.group, config.send?.routing?.mode === "route" ? config.send.routing.outputs : []);
+  if (config.delivery === "lake") {
+    for (const d of config.lake?.destinations ?? [])
+      if (d.kind === "stream")
+        add(d.send?.group, d.send?.routing?.mode === "route" ? d.send.routing.outputs : []);
+  }
+  return out;
+}
+var STREAM_CHECK_MS = 2 * 6e4;
+var STREAM_WINDOW_S = 300;
+var STREAM_RECOVER_MS = 6 * 6e4;
+function pressured(load, outputs, baseline = []) {
+  const watch = (o) => outputs.length ? outputs.includes(o.id) : !baseline.includes(o.id);
+  const names = load.outputs.filter((o) => watch(o) && (o.blocked > 0 || o.backpressure > 0 || o.health >= 2)).map((o) => o.id);
+  return { names, source: (load.source ?? 0) >= 1 };
+}
+async function trackStreamPressure(run, now, api, inFlight, canSpend) {
+  const groups = streamGroupsOf(run.config);
+  if (!groups.length || run.config.streamPressure === false) {
+    delete run.stream;
+    return [];
+  }
+  const w = run.stream ??= {};
+  if (w.unreadable || w.checkedAt !== void 0 && now - w.checkedAt < STREAM_CHECK_MS)
+    return [];
+  if (canSpend && !canSpend(groups.length * 2))
+    return [];
+  w.checkedAt = now;
+  const notes = [];
+  const hit = [];
+  const first = !w.baseline;
+  const baseline = [];
+  for (const g of groups) {
+    let load;
+    try {
+      load = await api.streamGroupLoad(g.group, STREAM_WINDOW_S);
+    } catch (e) {
+      w.unreadable = e instanceof Error ? e.message : String(e);
+      return [{ level: "info", message: `The app can't read Worker Group ${g.group}'s metrics (${w.unreadable}), so the run won't slow down when Stream backs up. Watch the group in Stream's Monitoring.` }];
+    }
+    if (first)
+      baseline.push(...load.outputs.filter((o) => o.blocked > 0 || o.health >= 2).map((o) => `${g.group}/${o.id}`));
+    const p = pressured(load, g.outputs, (w.baseline ?? baseline).filter((b) => b.startsWith(`${g.group}/`)).map((b) => b.slice(g.group.length + 1)));
+    if (p.names.length)
+      hit.push(`Destination ${p.names.join(", ")} in ${g.group}`);
+    if (p.source)
+      hit.push(`the Cribl HTTP Source in ${g.group}`);
+  }
+  if (first)
+    w.baseline = baseline;
+  const max = run.config.concurrency;
+  if (hit.length) {
+    w.pressureAt = now;
+    w.reason = hit.join(" and ");
+    const from = w.limit ?? Math.max(1, Math.min(max, inFlight || max));
+    const next = Math.max(1, from - (w.limit === void 0 && from < max ? 0 : 1));
+    if (w.limit === void 0 || next < w.limit) {
+      w.limit = next;
+      notes.push({ level: "warn", message: `Stream is backing up (${w.reason}), so the run is running at most ${next} ${next === 1 ? "search" : "searches"} at a time to keep live data flowing. It raises it again when Stream catches up.` });
+    }
+    return notes;
+  }
+  if (w.limit !== void 0 && (w.pressureAt === void 0 || now - w.pressureAt >= STREAM_RECOVER_MS)) {
+    w.pressureAt = now;
+    w.limit += 1;
+    if (w.limit >= max) {
+      delete w.limit;
+      delete w.reason;
+      notes.push({ level: "info", message: `Stream caught up; back to ${max} at a time.` });
+    } else
+      notes.push({ level: "info", message: `Stream is keeping up; raised to ${w.limit} at a time.` });
+  }
+  return notes;
+}
+
 // shared/ids.ts
 var APP_PREFIX = "search_splitter_";
 var ROUTE_PREFIX = APP_PREFIX;
@@ -1927,6 +2021,76 @@ var CriblApi = class {
       return toError(res);
     const items = (await res.json())?.items ?? [];
     return items.filter((g) => g.id && !g.isFleet && !g.isSearch && !g.onPrem).map((g) => ({ id: String(g.id), name: String(g.name || g.id) }));
+  }
+  // ---- Stream Replay: a Worker Group's size and load (shared/streamLoad.ts) ----------------------
+  /** A Worker Group's size: Cribl-managed or not, its connected Workers and their processes. */
+  async groupSize(group) {
+    const [gr, wr] = await Promise.all([this.call("/products/stream/groups"), this.call("/master/workers")]);
+    if (!gr.ok)
+      return toError(gr);
+    if (!wr.ok)
+      return toError(wr);
+    const g = ((await gr.json())?.items ?? []).find((x) => x.id === group);
+    if (!g)
+      return void 0;
+    const workers = ((await wr.json())?.items ?? []).filter((w) => w.group === group && !w.disconnected && w.status !== "shutting down").map((w) => ({
+      processes: Math.max(1, Number(w.workerProcesses ?? w.info?.cpus ?? 1)),
+      arm: /arm|aarch/i.test(String(w.info?.architecture ?? ""))
+    }));
+    return {
+      id: group,
+      managed: g.provisioned === true && !g.onPrem,
+      estimatedIngestRate: typeof g.estimatedIngestRate === "number" ? g.estimatedIngestRate : void 0,
+      workers: workers.length,
+      processes: workers.reduce((n3, w) => n3 + w.processes, 0),
+      arm: workers.length > 0 && workers.every((w) => w.arm),
+      capacity: capacityOf(workers)
+    };
+  }
+  /** A Worker Group's throughput and its Destinations' and Cribl HTTP Source's health over the last `seconds`. */
+  async streamGroupLoad(group, seconds) {
+    const latest = Math.floor(Date.now() / 1e3);
+    const q = (aggregations, splitBys) => this.call("/system/metrics/query", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      // earliest/latest must be epoch seconds: relative strings ("-5m") match nothing.
+      body: JSON.stringify({ where: `__worker_group==${JSON.stringify(group)}`, aggs: { aggregations, splitBys, timeWindowSeconds: seconds }, earliest: latest - seconds, latest })
+    });
+    const [tr, hr] = await Promise.all([
+      q(['sum("total.in_bytes").as("inBytes")', 'sum("total.out_bytes").as("outBytes")'], ["__worker_group"]),
+      q(['max("health.outputs").as("h")', 'sum("backpressure.outputs").as("bp")', 'sum("blocked.outputs").as("bl")', 'max("health.inputs").as("hi")'], ["__worker_group", "output", "input"])
+    ]);
+    if (!tr.ok)
+      return toError(tr);
+    if (!hr.ok)
+      return toError(hr);
+    const totals = (await tr.json())?.results ?? [];
+    const rows = (await hr.json())?.results ?? [];
+    const num2 = (v) => typeof v === "number" && Number.isFinite(v) ? v : 0;
+    const covered = (rs) => {
+      const s = Math.max(latest - seconds, Math.min(...rs.map((r) => num2(r.starttime))));
+      const e = Math.min(latest, Math.max(...rs.map((r) => num2(r.endtime))));
+      return Number.isFinite(s) && Number.isFinite(e) && e > s ? e - s : seconds;
+    };
+    const span = totals.length ? covered(totals) : seconds;
+    const inBytes = totals.reduce((n3, r) => n3 + num2(r.inBytes), 0);
+    const outBytes = totals.reduce((n3, r) => n3 + num2(r.outBytes), 0);
+    let source;
+    const outputs = /* @__PURE__ */ new Map();
+    for (const r of rows) {
+      if (typeof r.output === "string") {
+        const [type, ...rest] = r.output.split(":");
+        const id = rest.join(":") || type;
+        const o = outputs.get(id) ?? { id, type, health: 0, backpressure: 0, blocked: 0 };
+        o.health = Math.max(o.health, num2(r.h));
+        o.backpressure += num2(r.bp);
+        o.blocked += num2(r.bl);
+        outputs.set(id, o);
+      }
+      if (r.input === `cribl_http:${CRIBL_HTTP_ID}`)
+        source = Math.max(source ?? 0, num2(r.hi));
+    }
+    return { inRate: inBytes / span, outRate: outBytes / span, outputs: [...outputs.values()], source };
   }
   // ---- Stream: Cribl HTTP Source, Destinations, Routes, commit and deploy (shared/streamRouting.ts)
   gp(group, rest) {
@@ -4042,7 +4206,7 @@ async function launchChunks(run, deps) {
   const flow = tuneFlow(run, now0, pending);
   if (flow.message)
     log(run, now0, "info", flow.message);
-  const limit = Math.min(run.config.concurrency, run.throttle?.limit ?? Infinity, flow.limit);
+  const limit = Math.min(run.config.concurrency, run.throttle?.limit ?? Infinity, flow.limit, run.stream?.limit ?? Infinity);
   let slots = Math.max(0, limit - inFlight);
   if (!slots)
     return;
@@ -6804,6 +6968,8 @@ async function stepRun(input, deps) {
           log(run, deps.now(), note2.level, note2.message);
       } else
         delete run.load;
+      if (run.status === "running")
+        await watchStream(run, deps);
       if (run.config.adaptive)
         adaptChunks(run, now);
       if (run.engine === deps.engine && run.status === "running")
@@ -6834,9 +7000,10 @@ async function stepRun(input, deps) {
     if (cacheAlertDue(run))
       await raiseCacheAlert(run, deps);
     if (run.status === "waiting_to_send" && run.cache?.sendRequested) {
-      if (run.config.lake?.destinations?.length)
+      if (run.config.lake?.destinations?.length) {
+        await watchStream(run, deps);
         await deliverAll(run, deps);
-      else
+      } else
         await sendAndCleanup(run, deps);
     }
     if (TERMINAL.has(run.status))
@@ -6913,6 +7080,11 @@ async function cleanupAndFinish(run, deps, now) {
   }
   cache.sendRequested = false;
   setFinal(run, cache.sendDropped ? "completed_with_errors" : "completed", now);
+}
+async function watchStream(run, deps) {
+  const inFlight = run.chunks.filter((c) => c.status === "running" || c.status === "launching").length + (run.cache?.deliveries ?? []).filter((b) => b.status === "running").length;
+  for (const n3 of await trackStreamPressure(run, deps.now(), deps.api, inFlight, deps.canSpend))
+    log(run, deps.now(), n3.level, n3.message);
 }
 
 // shared/engine/counts.ts
@@ -7523,7 +7695,7 @@ async function deliverAll(run, deps) {
     b.completedAt = now;
   }
   let running = cache.deliveries.filter((b) => b.status === "running").length;
-  const limit = Math.max(1, Math.min(run.config.concurrency, run.throttle?.limit ?? Infinity));
+  const limit = Math.max(1, Math.min(run.config.concurrency, run.throttle?.limit ?? Infinity, run.stream?.limit ?? Infinity));
   const checked = /* @__PURE__ */ new Map();
   for (const b of cache.deliveries) {
     if (running >= limit)
@@ -8158,6 +8330,8 @@ function waitingReason(run, now) {
   const cleanup = (run.streamSetup ?? []).find((s) => s.cleanupUncommitted && s.cleanup === "completed");
   if (cleanup && run.status !== "running" && run.status !== "paused" && run.status !== "waiting_to_send")
     return `Cleanup: commit and deploy Worker Group ${cleanup.group} in Stream to make the cleanup live.`;
+  if (run.stream?.limit !== void 0 && run.stream.limit < run.config.concurrency)
+    return `Stream is backing up (${run.stream.reason ?? "a Destination"}): running ${run.stream.limit} of ${run.config.concurrency} parallel searches at a time until it catches up.`;
   if (run.throttle && run.throttle.limit < run.config.concurrency)
     return `Cribl Search is throttling: running ${run.throttle.limit} of ${run.config.concurrency} parallel searches at a time.`;
   if (run.status === "running" && run.heartbeat && now - run.heartbeat.at > 10 * 6e4)

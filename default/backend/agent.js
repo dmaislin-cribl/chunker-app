@@ -25,6 +25,51 @@ __export(agent_exports, {
 });
 module.exports = __toCommonJS(agent_exports);
 
+// shared/streamLoad.ts
+var GB_PER_DAY_PER_PROCESS = { arm: 480, x86: 200 };
+var GB = 1e9;
+var DAY = 86400;
+function capacityOf(workers) {
+  return workers.reduce((n2, w) => n2 + w.processes * (w.arm ? GB_PER_DAY_PER_PROCESS.arm : GB_PER_DAY_PER_PROCESS.x86), 0) * GB / DAY;
+}
+function fmtRate(bps) {
+  const day2 = bps * DAY;
+  const perDay = day2 >= 1e12 ? `${(day2 / 1e12).toFixed(1)} TB a day` : `${Math.round(day2 / GB).toLocaleString("en-US")} GB a day`;
+  const perSec = bps >= 1e6 ? `${Math.round(bps / 1e6).toLocaleString("en-US")} MB/s` : `${Math.max(1, Math.round(bps / 1e3)).toLocaleString("en-US")} KB/s`;
+  return `${perSec} (${perDay})`;
+}
+var FIT_TIGHT = 0.7;
+function streamFit(size, load, bytes, seconds, destinations, concurrency) {
+  const replay = bytes && seconds && seconds > 0 ? bytes * (1 + Math.max(1, destinations)) / seconds : 0;
+  if (!size || !size.capacity || !replay)
+    return { fit: "unknown", replay };
+  const busy = load ? load.inRate + load.outRate : 0;
+  const share = (busy + replay) / size.capacity;
+  const fit = share > 1 ? "over" : share > FIT_TIGHT ? "tight" : "fits";
+  if (fit === "fits")
+    return { fit, replay, share };
+  const room = Math.max(0, size.capacity * FIT_TIGHT - busy);
+  const suggested = Math.max(1, Math.min(concurrency - 1, Math.floor(room / (replay / Math.max(1, concurrency)))));
+  return { fit, replay, share, suggested: concurrency > 1 ? suggested : void 0 };
+}
+function fitText(group, size, f, concurrency) {
+  if (!size)
+    return `The app could not read Worker Group ${group}'s size, so it can't tell whether this replay fits.`;
+  if (!size.capacity)
+    return `Worker Group ${group} has no connected Workers right now, so nothing would be received.`;
+  if (f.fit === "unknown")
+    return `Worker Group ${group} handles about ${fmtRate(size.capacity)} in and out. Run Test query or Recommended chunks to compare this replay with it.`;
+  const pct = `${Math.round((f.share ?? 0) * 100)}%`;
+  if (f.fit === "fits")
+    return `This replay adds about ${fmtRate(f.replay)} in and out, ${pct} of what ${group} handles with today's load.`;
+  const slow = f.suggested ? ` ${f.suggested} at a time keeps it under ${Math.round(FIT_TIGHT * 100)}%.` : "";
+  if (f.fit === "tight")
+    return `This replay adds about ${fmtRate(f.replay)} in and out, ${pct} of what ${group} handles with today's load, so live data may slow while it runs.${slow}`;
+  return `At ${concurrency} at a time this replay needs about ${pct} of what ${group} handles with today's load. The run slows down when Stream backs up, so it takes longer than planned and live data in ${group} slows too.${slow}`;
+}
+var STREAM_CHECK_MS = 2 * 6e4;
+var STREAM_RECOVER_MS = 6 * 6e4;
+
 // shared/ids.ts
 var APP_PREFIX = "search_splitter_";
 var ROUTE_PREFIX = APP_PREFIX;
@@ -2011,6 +2056,76 @@ var CriblApi = class {
       return toError(res);
     const items = (await res.json())?.items ?? [];
     return items.filter((g) => g.id && !g.isFleet && !g.isSearch && !g.onPrem).map((g) => ({ id: String(g.id), name: String(g.name || g.id) }));
+  }
+  // ---- Stream Replay: a Worker Group's size and load (shared/streamLoad.ts) ----------------------
+  /** A Worker Group's size: Cribl-managed or not, its connected Workers and their processes. */
+  async groupSize(group) {
+    const [gr, wr] = await Promise.all([this.call("/products/stream/groups"), this.call("/master/workers")]);
+    if (!gr.ok)
+      return toError(gr);
+    if (!wr.ok)
+      return toError(wr);
+    const g = ((await gr.json())?.items ?? []).find((x) => x.id === group);
+    if (!g)
+      return void 0;
+    const workers = ((await wr.json())?.items ?? []).filter((w) => w.group === group && !w.disconnected && w.status !== "shutting down").map((w) => ({
+      processes: Math.max(1, Number(w.workerProcesses ?? w.info?.cpus ?? 1)),
+      arm: /arm|aarch/i.test(String(w.info?.architecture ?? ""))
+    }));
+    return {
+      id: group,
+      managed: g.provisioned === true && !g.onPrem,
+      estimatedIngestRate: typeof g.estimatedIngestRate === "number" ? g.estimatedIngestRate : void 0,
+      workers: workers.length,
+      processes: workers.reduce((n2, w) => n2 + w.processes, 0),
+      arm: workers.length > 0 && workers.every((w) => w.arm),
+      capacity: capacityOf(workers)
+    };
+  }
+  /** A Worker Group's throughput and its Destinations' and Cribl HTTP Source's health over the last `seconds`. */
+  async streamGroupLoad(group, seconds) {
+    const latest = Math.floor(Date.now() / 1e3);
+    const q = (aggregations, splitBys) => this.call("/system/metrics/query", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      // earliest/latest must be epoch seconds: relative strings ("-5m") match nothing.
+      body: JSON.stringify({ where: `__worker_group==${JSON.stringify(group)}`, aggs: { aggregations, splitBys, timeWindowSeconds: seconds }, earliest: latest - seconds, latest })
+    });
+    const [tr, hr] = await Promise.all([
+      q(['sum("total.in_bytes").as("inBytes")', 'sum("total.out_bytes").as("outBytes")'], ["__worker_group"]),
+      q(['max("health.outputs").as("h")', 'sum("backpressure.outputs").as("bp")', 'sum("blocked.outputs").as("bl")', 'max("health.inputs").as("hi")'], ["__worker_group", "output", "input"])
+    ]);
+    if (!tr.ok)
+      return toError(tr);
+    if (!hr.ok)
+      return toError(hr);
+    const totals = (await tr.json())?.results ?? [];
+    const rows = (await hr.json())?.results ?? [];
+    const num3 = (v) => typeof v === "number" && Number.isFinite(v) ? v : 0;
+    const covered = (rs) => {
+      const s = Math.max(latest - seconds, Math.min(...rs.map((r) => num3(r.starttime))));
+      const e = Math.min(latest, Math.max(...rs.map((r) => num3(r.endtime))));
+      return Number.isFinite(s) && Number.isFinite(e) && e > s ? e - s : seconds;
+    };
+    const span = totals.length ? covered(totals) : seconds;
+    const inBytes = totals.reduce((n2, r) => n2 + num3(r.inBytes), 0);
+    const outBytes = totals.reduce((n2, r) => n2 + num3(r.outBytes), 0);
+    let source;
+    const outputs = /* @__PURE__ */ new Map();
+    for (const r of rows) {
+      if (typeof r.output === "string") {
+        const [type, ...rest] = r.output.split(":");
+        const id = rest.join(":") || type;
+        const o = outputs.get(id) ?? { id, type, health: 0, backpressure: 0, blocked: 0 };
+        o.health = Math.max(o.health, num3(r.h));
+        o.backpressure += num3(r.bp);
+        o.blocked += num3(r.bl);
+        outputs.set(id, o);
+      }
+      if (r.input === `cribl_http:${CRIBL_HTTP_ID}`)
+        source = Math.max(source ?? 0, num3(r.hi));
+    }
+    return { inRate: inBytes / span, outRate: outBytes / span, outputs: [...outputs.values()], source };
   }
   // ---- Stream: Cribl HTTP Source, Destinations, Routes, commit and deploy (shared/streamRouting.ts)
   gp(group, rest) {
@@ -4220,12 +4335,12 @@ function startAdvice(p) {
 }
 async function searchCapacity(api, user) {
   try {
-    return capacityOf(await api.listUsageGroups(), user ? [user] : []);
+    return capacityOf2(await api.listUsageGroups(), user ? [user] : []);
   } catch {
     return void 0;
   }
 }
-function capacityOf(groups, ids) {
+function capacityOf2(groups, ids) {
   const mine = searchLimitOf(groupFor(groups, ids)?.rules);
   const system = searchLimitOf(groups.find((g) => g.id === SYSTEM_GROUP)?.rules);
   return mine !== void 0 && system !== void 0 ? Math.min(mine, system) : mine ?? system;
@@ -6414,6 +6529,8 @@ function handledForYou(run) {
     out.push({ kind: "stall", text: `${plural2(stalls, "search", "searches")} stopped making progress and ${stalls === 1 ? "was" : "were"} restarted.` });
   if (run.throttle)
     out.push({ kind: "throttle", text: `Cribl was busy, so it lowered to ${run.throttle.limit} searches at a time; it raises it again as launches succeed.` });
+  if (run.stream?.limit !== void 0)
+    out.push({ kind: "stream", text: `Stream was backing up (${run.stream.reason ?? "a Destination"}), so it lowered to ${run.stream.limit} searches at a time to keep live data flowing; it raises it again as Stream catches up.` });
   if (run.load && run.status === "running")
     out.push({ kind: "queue", text: "Some searches are waiting in Cribl's search queue; they start as soon as Cribl has room." });
   if (run.flow && Object.keys(run.flow.rates).length > 1)
@@ -6627,6 +6744,9 @@ function modelFromRun(run, opts) {
       detail: started ? `${events.toLocaleString()} events ${verb} as chunks finish` : `Each chunk's events are ${verb} as it finishes`
     };
   }
+  if (run.stream?.limit !== void 0 && !ended && deliverStep.state !== "error") {
+    deliverStep = { ...deliverStep, state: "warning", detail: `Stream is backing up: ${run.stream.limit} at a time until it catches up` };
+  }
   const alert = cfg.alert;
   const notify = alert ? alert.notify?.length ? alert.notify.map((t2) => short(t2.id, 18)) : ["In the app"] : [];
   const notifyStep = !alert ? { state: "skipped", detail: "No notification for this run" } : run.alerted ? run.alerted.confirm && !run.alerted.error ? notifyConfirmStep(run.alerted.confirm) : { state: run.alerted.error ? "warning" : "done", progress: 1, detail: run.alerted.error ? `Notification problem: ${short(run.alerted.error, 60)}` : `Notified ${notify.join(", ")}` } : { state: ended ? "active" : "idle", detail: `${alertWhenText(alert, !!cfg.lake)}: ${notify.join(", ")}` };
@@ -6657,7 +6777,7 @@ function modelFromRun(run, opts) {
     cells,
     perCell,
     rows: exampleRows(leaves, opts.fmtRow),
-    lanes: run.flow?.limit ?? run.throttle?.limit ?? cfg.concurrency,
+    lanes: Math.min(run.flow?.limit ?? run.throttle?.limit ?? cfg.concurrency, run.stream?.limit ?? Infinity),
     check,
     destinations: destinations.slice(0, MAX_DESTS).map((d) => ({ ...d, label: short(d.label, 24) })),
     moreDestinations: Math.max(0, destinations.length - MAX_DESTS),
@@ -7015,6 +7135,7 @@ function configFromSpec(spec, settings, opts) {
     adaptive: spec.adaptive ?? true,
     stallMinutes: (spec.stallMinutes ?? DEFAULT_STALL_MINUTES) || void 0,
     tuneConcurrency: (spec.tuneConcurrency ?? true) || void 0,
+    streamPressure: spec.streamPressure === false ? false : void 0,
     launchGapSeconds: (spec.launchGapSeconds ?? DEFAULT_LAUNCH_GAP_SECONDS) || void 0,
     alert,
     stageMessages: spec.stageMessages ?? true,
@@ -7650,6 +7771,7 @@ function configSummary(c) {
     adaptive: !!c.adaptive,
     stallMinutes: c.stallMinutes ?? 0,
     tuneConcurrency: !!c.tuneConcurrency,
+    ...c.delivery === "direct" || c.lake?.destinations?.some((d) => d.kind === "stream") ? { streamPressure: c.streamPressure !== false } : {},
     alertEvents: alertEvents(c.alert),
     ...alertEvents(c.alert).includes("progress") ? { progressEveryJobs: c.alert?.progressEveryJobs, progressEveryMinutes: c.alert?.progressEveryMinutes } : {},
     alertTargets: c.alert?.notify?.map((t2) => t2.id),
@@ -7755,6 +7877,7 @@ var SPEC_SCHEMA = {
     adaptive: { type: "boolean", description: "Split unstarted chunks that look too big. Default true." },
     stallMinutes: { type: "number", description: "Cancel and retry a running chunk whose search makes no progress for this many minutes (split it if it stalls twice). 0 = off. Default 15." },
     tuneConcurrency: { type: "boolean", description: "Start at about half of concurrency and add one chunk at a time while events per minute rise; step back when they stop (coordinator saturated). Default true." },
+    streamPressure: { type: "boolean", description: "Runs that send to Stream: read the Worker Group's metrics every 2 minutes and run one fewer search at a time while a Destination it sends to, or the Cribl HTTP Source, backs up; add one back after 6 minutes clear. Default true. Check room first with stream_capacity." },
     launchGapSeconds: { type: "number", description: "Start chunks at least this many seconds apart. Default 10." },
     extraFields: { type: "array", items: { type: "object", properties: { name: { type: "string" }, value: { type: "string" } } } },
     tags: { type: "array", items: { type: "string" }, description: "Tags written to ss_tags; tokens {YYmmddHH} {YYYYmmdd} {run}." },
@@ -8447,6 +8570,36 @@ var AGENT_TOOLS = [
     inputSchema: { type: "object", properties: {} },
     async run(ctx) {
       return ok(await ctx.api.workerGroups());
+    }
+  },
+  {
+    name: "stream_capacity",
+    title: "Check a Worker Group's capacity for a replay",
+    description: "Stream Replay: a Worker Group's size (Workers, Worker Processes, ARM or x86, Cribl-managed), its rule-of-thumb capacity (480 GB/day in+out per ARM process, 200 per x86), its load over the last 15 minutes, and its Destinations' health. Give bytes (what Stream receives, e.g. plan_run's streamBytes) and seconds (the run's duration) to get a fit: fits, tight (over 70%) or over (Stream is the bottleneck) with a suggested parallel searches at a time. Read-only; it never changes the group. Runs that send to Stream also slow down on their own while the group backs up (streamPressure, on unless false).",
+    readOnly: true,
+    inputSchema: {
+      type: "object",
+      required: ["group"],
+      properties: {
+        group: { type: "string", description: "Worker Group id (list_worker_groups)." },
+        bytes: { type: "number", description: "Bytes Stream would receive." },
+        seconds: { type: "number", description: "How long the run takes, start to finish." },
+        destinations: { type: "number", description: "Destinations each event goes to (default 1)." },
+        concurrency: { type: "number", description: "Parallel searches at a time (default 1)." }
+      }
+    },
+    async run(ctx, args) {
+      const group = str2(args.group) ?? "default";
+      const [size, load] = await Promise.all([ctx.api.groupSize(group), ctx.api.streamGroupLoad(group, 900).catch(() => void 0)]);
+      const concurrency = typeof args.concurrency === "number" && args.concurrency >= 1 ? Math.floor(args.concurrency) : 1;
+      const f = streamFit(size, load, typeof args.bytes === "number" ? args.bytes : void 0, typeof args.seconds === "number" ? args.seconds : void 0, typeof args.destinations === "number" ? args.destinations : 1, concurrency);
+      return ok({
+        size,
+        capacity: size?.capacity ? fmtRate(size.capacity) : void 0,
+        load: load ? { inOut: fmtRate(load.inRate + load.outRate), busyDestinations: load.outputs.filter((o) => o.blocked > 0 || o.backpressure > 0 || o.health >= 1).map((o) => o.id), sourceHealth: load.source } : void 0,
+        fit: f,
+        summary: fitText(group, size, f, concurrency)
+      });
     }
   },
   {
