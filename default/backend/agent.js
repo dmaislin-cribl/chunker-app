@@ -6208,7 +6208,7 @@ function waitProgress(run, now) {
 var hhmm = (ms3) => new Date(ms3).toISOString().slice(11, 16) + " UTC";
 var TERMINAL2 = /* @__PURE__ */ new Set(["completed", "completed_with_errors", "failed", "canceled"]);
 var plural2 = (n2, one, many = `${one}s`) => `${n2.toLocaleString("en-US")} ${n2 === 1 ? one : many}`;
-function runStages(run, steps) {
+function runStages(run, steps, validates = true) {
   const cfg = run.config;
   const out = [];
   const ended = TERMINAL2.has(run.status);
@@ -6257,8 +6257,10 @@ function runStages(run, steps) {
       plan: `adds ${what} in Stream for this run`
     });
   }
-  out.push({ id: "search", title: "Search the chunks", step: "run", state: steps.run.state, detail: steps.run.detail, plan: "runs the searches, chunk by chunk" });
-  out.push({ id: "check", title: lake ? "Fill and check the cache" : "Validate", step: "check", state: steps.check.state, detail: steps.check.detail, plan: lake ? "checks the Lake cache holds every event" : "checks every chunk's count" });
+  const searchWarns = !validates && steps.check.state === "warning";
+  out.push({ id: "search", title: "Search the chunks", step: "run", state: searchWarns && steps.run.state === "done" ? "warning" : steps.run.state, detail: searchWarns ? `${steps.run.detail}; ${steps.check.detail}` : steps.run.detail, plan: "runs the searches, chunk by chunk" });
+  if (validates)
+    out.push({ id: "check", title: lake ? "Fill and check the cache" : "Validate", step: "check", state: steps.check.state, detail: steps.check.detail, plan: lake ? "checks the Lake cache holds every event" : "checks every chunk's count" });
   if (lake && !cfg.lake?.autoSend) {
     const send = run.cache?.send;
     out.push({
@@ -6352,6 +6354,8 @@ function runStatusLine(run, stages, now, etaMs) {
     needsYou = { tone: "danger", title: "Lake is missing events", text: by("arrival").detail };
   else if (by("check")?.state === "warning")
     needsYou = { tone: "warning", title: "Check the counts", text: by("check").detail };
+  else if (!by("check") && by("search")?.state === "warning")
+    needsYou = { tone: "warning", title: "Check the counts", text: by("search").detail };
   else if (by("late")?.state === "warning")
     needsYou = { tone: "warning", title: "Late data arrived", text: `${by("late").detail}. A new run over those windows picks them up.` };
   const current = stages.find((s) => s.state === "active" || s.state === "waiting");
@@ -6431,6 +6435,7 @@ function handledForYou(run) {
 }
 
 // shared/flowModel.ts
+var FLOW_STEPS = ["data", "plan", "run", "check", "deliver", "notify"];
 function methodOf(config) {
   if (config.delivery === "export")
     return config.export?.kind === "search" ? "export-search" : "export-lake";
@@ -6660,7 +6665,8 @@ function modelFromRun(run, opts) {
     notifyLine,
     notifyAll,
     steps,
-    stages: runStages(run, steps),
+    boxes: check.kind === "chunk" ? FLOW_STEPS.filter((s) => s !== "check") : [...FLOW_STEPS],
+    stages: runStages(run, steps, check.kind !== "chunk"),
     events: started ? events : void 0,
     status: run.status
   };
