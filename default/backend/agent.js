@@ -3106,6 +3106,19 @@ var CriblApi = class {
     const item = Array.isArray(body?.items) ? body.items[0] : body;
     return item && typeof item === "object" ? item : void 0;
   }
+  /**
+   * The workspace's limit on app backend calls a minute per installation (Settings > Global > App
+   * Platform > Leader requests limit): GET /system/settings/conf → `apps.appBackendMaxCallbacksPerInstallation`
+   * (live 2026-12-15: 100). Undefined when it isn't there.
+   */
+  async appCallLimit() {
+    const res = await this.call("/system/settings/conf");
+    if (!res.ok)
+      return toError(res);
+    const body = await res.json();
+    const v = (body.items?.[0] ?? body).apps?.appBackendMaxCallbacksPerInstallation;
+    return typeof v === "number" && Number.isFinite(v) && v > 0 ? Math.floor(v) : void 0;
+  }
   /** The Leader's CPU count (GET /system/info), which percentage search limits are shares of. */
   async leaderCpus() {
     const res = await this.call("/system/info");
@@ -6129,6 +6142,7 @@ async function applyCommand(input, cmd, deps2) {
             run.flow.limit = run.config.concurrency;
           run.flow.rates = {};
           delete run.flow.holdUntil;
+          delete run.flow.prev;
         }
         const inFlight = run.chunks.filter((c) => c.status === "running" || c.status === "launching").length;
         parts.push(`${run.config.concurrency} at a time (was ${was})${inFlight > run.config.concurrency ? `; the ${inFlight} searches running now finish first, and new ones start only while fewer than ${run.config.concurrency} are running` : run.config.concurrency > was && run.status === "running" ? "; more searches start at the next step" : ""}`);
@@ -9885,6 +9899,7 @@ async function callTool(ctx, name, args, confirm = false) {
 
 // backend/env.ts
 var API_BASE = "/api/v1";
+var CALL_LIMIT_TTL_MS = 10 * 6e4;
 var APP_ID2 = "chunker";
 
 // backend/agent.ts

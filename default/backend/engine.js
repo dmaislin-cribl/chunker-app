@@ -19,7 +19,8 @@ var __toCommonJS = (mod) => __copyProps(__defProp({}, "__esModule", { value: tru
 // backend/engine.ts
 var engine_exports = {};
 __export(engine_exports, {
-  onRequest: () => onRequest
+  onRequest: () => onRequest,
+  resetCallLimit: () => resetCallLimit
 });
 module.exports = __toCommonJS(engine_exports);
 
@@ -2977,6 +2978,19 @@ var CriblApi = class {
     const item = Array.isArray(body?.items) ? body.items[0] : body;
     return item && typeof item === "object" ? item : void 0;
   }
+  /**
+   * The workspace's limit on app backend calls a minute per installation (Settings > Global > App
+   * Platform > Leader requests limit): GET /system/settings/conf → `apps.appBackendMaxCallbacksPerInstallation`
+   * (live 2026-12-15: 100). Undefined when it isn't there.
+   */
+  async appCallLimit() {
+    const res = await this.call("/system/settings/conf");
+    if (!res.ok)
+      return toError(res);
+    const body = await res.json();
+    const v = (body.items?.[0] ?? body).apps?.appBackendMaxCallbacksPerInstallation;
+    return typeof v === "number" && Number.isFinite(v) && v > 0 ? Math.floor(v) : void 0;
+  }
   /** The Leader's CPU count (GET /system/info), which percentage search limits are shares of. */
   async leaderCpus() {
     const res = await this.call("/system/info");
@@ -4099,6 +4113,7 @@ function flowWindowMs(run) {
   return Math.min(FLOW_MAX_WINDOW_MS, Math.max(FLOW_MIN_WINDOW_MS, avg * 1.5));
 }
 var flowStartLimit = (concurrency) => Math.max(1, Math.ceil(concurrency / 2));
+var flowStep = (limit) => Math.max(1, Math.round(limit / 4));
 function tuneFlow(run, now, pending) {
   const max = run.config.concurrency;
   if (!run.config.tuneConcurrency || max < 2) {
@@ -4108,7 +4123,7 @@ function tuneFlow(run, now, pending) {
   const moved = movedEvents(run);
   if (!run.flow) {
     run.flow = { limit: flowStartLimit(max), since: now, movedAtStart: moved, rates: {} };
-    return { limit: run.flow.limit, message: `Throughput tuning: starting at ${run.flow.limit} of up to ${max} parallel searches at a time, adding one while events per minute keep rising.` };
+    return { limit: run.flow.limit, message: `Throughput tuning: starting at ${run.flow.limit} of up to ${max} parallel searches at a time, adding more while events per minute keep rising.` };
   }
   const f = run.flow;
   if (f.limit > max)
@@ -4135,24 +4150,30 @@ function tuneFlow(run, now, pending) {
   if (f.holdUntil) {
     delete f.holdUntil;
     if (L < max) {
-      delete f.rates[L + 1];
-      f.limit = L + 1;
+      const next = Math.min(max, L + flowStep(L));
+      delete f.rates[next];
+      f.prev = L;
+      f.limit = next;
       return { limit: f.limit, message: `Throughput tuning: trying ${f.limit} parallel searches at a time again.` };
     }
     return { limit: L };
   }
-  const prev = f.rates[L - 1];
+  const below = f.prev !== void 0 && f.prev < L ? f.prev : L - 1;
+  const prev = f.rates[below];
   if (prev !== void 0 && rate < prev * (1 + FLOW_GAIN)) {
-    f.limit = L - 1;
+    f.limit = below;
+    delete f.prev;
     f.holdUntil = now + FLOW_HOLD_MS;
     return {
       limit: f.limit,
-      message: `Throughput tuning: ${L} parallel searches at a time delivered ${fmt(rate)} events a minute, no more than ${L - 1} (${fmt(prev)}), so Cribl Search looks saturated (often the coordinator that every export goes through). Running ${L - 1} at a time; trying more again in ${FLOW_HOLD_MS / 6e4} minutes.`
+      message: `Throughput tuning: ${L} parallel searches at a time delivered ${fmt(rate)} events a minute, no more than ${below} (${fmt(prev)}), so Cribl Search looks saturated (often the coordinator that every export goes through). Running ${below} at a time; trying more again in ${FLOW_HOLD_MS / 6e4} minutes.`
     };
   }
   if (L < max) {
-    f.limit = L + 1;
-    return { limit: f.limit, message: `Throughput tuning: ${L} at a time delivered ${fmt(rate)} events a minute${prev !== void 0 ? ` (${fmt(prev)} with ${L - 1})` : ""}; trying ${L + 1}.` };
+    const next = Math.min(max, L + flowStep(L));
+    f.prev = L;
+    f.limit = next;
+    return { limit: f.limit, message: `Throughput tuning: ${L} at a time delivered ${fmt(rate)} events a minute${prev !== void 0 ? ` (${fmt(prev)} with ${below})` : ""}; trying ${next}.` };
   }
   return { limit: L };
 }
@@ -8850,6 +8871,7 @@ async function applyCommand(input, cmd, deps) {
             run.flow.limit = run.config.concurrency;
           run.flow.rates = {};
           delete run.flow.holdUntil;
+          delete run.flow.prev;
         }
         const inFlight = run.chunks.filter((c) => c.status === "running" || c.status === "launching").length;
         parts.push(`${run.config.concurrency} at a time (was ${was})${inFlight > run.config.concurrency ? `; the ${inFlight} searches running now finish first, and new ones start only while fewer than ${run.config.concurrency} are running` : run.config.concurrency > was && run.status === "running" ? "; more searches start at the next step" : ""}`);
@@ -9392,6 +9414,15 @@ async function fireDueSchedules(store, opts) {
 // backend/env.ts
 var API_BASE = "/api/v1";
 var CALL_BUDGET_PER_TICK = 25;
+var CALL_BUDGET_MAX = 300;
+var CALL_BUDGET_SHARE = 0.45;
+var CALL_LIMIT_TTL_MS = 10 * 6e4;
+function callBudgetFor(limit) {
+  if (!limit || !Number.isFinite(limit) || limit <= 0)
+    return CALL_BUDGET_PER_TICK;
+  const share = Math.max(CALL_BUDGET_PER_TICK, Math.floor(limit * CALL_BUDGET_SHARE));
+  return Math.max(1, Math.min(CALL_BUDGET_MAX, share, limit - 5));
+}
 var TICK_WORK_MS = 5e4;
 var LEASE_TTL_MS = 9e4;
 var APP_ID = "chunker";
@@ -9400,6 +9431,21 @@ var ENGINE_VERSION = 2;
 // backend/engine.ts
 var json = (body, status = 200) => new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
 var sleep = (ms2) => new Promise((r) => setTimeout(r, ms2));
+var callLimit;
+var throttledUntil = 0;
+function resetCallLimit() {
+  callLimit = void 0;
+  throttledUntil = 0;
+}
+async function applyWorkspaceLimit(api, budget, now) {
+  if (now < throttledUntil)
+    return;
+  if (!callLimit || now < callLimit.at || now - callLimit.at >= CALL_LIMIT_TTL_MS) {
+    const value = await api.appCallLimit().catch(() => void 0);
+    callLimit = { value, at: now };
+  }
+  budget.limit = Math.max(budget.limit, callBudgetFor(callLimit.value));
+}
 async function onRequest(request, context) {
   if (request.method === "GET") {
     return json({ ok: true, app: APP_ID, engineVersion: ENGINE_VERSION, now: Date.now() });
@@ -9434,6 +9480,7 @@ async function onRequest(request, context) {
   if (!await store.acquireLease("backend", holder, LEASE_TTL_MS)) {
     return json({ ok: true, skipped: "another tick is running" }, 202);
   }
+  await applyWorkspaceLimit(api, budget, started);
   let passes = 0;
   let driven = 0;
   const errors = [];
@@ -9442,7 +9489,10 @@ async function onRequest(request, context) {
     const settings = await store.settings();
     const pollMs = Math.max(5, settings.backendPollSeconds) * 1e3;
     for (; ; ) {
-      const ids = await store.activeRunIds("backend");
+      const ids = await store.activeRunIds("backend").catch((e) => {
+        errors.push(`listing active runs: ${e instanceof Error ? e.message : String(e)}`);
+        return [];
+      });
       if (!ids.length)
         break;
       passes++;
@@ -9472,7 +9522,9 @@ async function onRequest(request, context) {
     await store.releaseLease("backend", holder, Date.now() - started < LEASE_TTL_MS - 1e4).catch(() => void 0);
   }
   await cleanup();
-  const tick = { passes, driven, calls: budget.used, ms: Date.now() - started, scheduled: fired.started.length };
+  if (Object.entries(stats.byClass).some(([cls, st]) => cls !== "search" && (st?.throttled ?? 0) > 0))
+    throttledUntil = Date.now() + CALL_LIMIT_TTL_MS;
+  const tick = { passes, driven, calls: budget.used, budget: budget.limit, ms: Date.now() - started, scheduled: fired.started.length };
   console.info("tick complete", { ...tick, errors: errors.length, api: stats.byClass });
   if (driven) {
     try {
@@ -9517,6 +9569,7 @@ async function jobAction(kind, ids, platformId) {
 }
 // Annotate the CommonJS export names for ESM import in node:
 0 && (module.exports = {
-  onRequest
+  onRequest,
+  resetCallLimit
 });
 //# sourceMappingURL=engine.js.map
