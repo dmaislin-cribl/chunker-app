@@ -23,6 +23,15 @@ __export(engine_exports, {
 });
 module.exports = __toCommonJS(engine_exports);
 
+// shared/searchCapacity.ts
+var CONCURRENCY_LIMIT = 1e3;
+function cpusOf(info) {
+  const item = info?.items?.[0];
+  const cpus = item?.cpus;
+  const n3 = Array.isArray(cpus) ? cpus.length : typeof cpus === "number" ? cpus : void 0;
+  return n3 && n3 > 0 ? n3 : void 0;
+}
+
 // shared/streamLoad.ts
 var GB_PER_DAY_PER_PROCESS = { arm: 480, x86: 200 };
 var GB = 1e9;
@@ -229,7 +238,7 @@ function collectErrorAdvice(message, ctx = {}) {
 }
 
 // shared/collect.ts
-var COLLECTOR_PREFIX = "search_splitter_";
+var COLLECTOR_PREFIX = "chunker_";
 function collectorId(source) {
   if (source.kind === "saved")
     return source.id;
@@ -260,7 +269,7 @@ function buildCollector(source, description) {
     removeFields: [],
     resumeOnBoot: false,
     schedule: {},
-    streamtags: ["search_splitter"],
+    streamtags: ["chunker"],
     workerAffinity: false,
     collector,
     input: { type: "collection", staleChannelFlushMs: 1e4, sendToRoutes: true, preprocess: { disabled: true }, throttleRatePerSec: "0", ...source.kind === "s3" && source.breakerRulesets?.length ? { breakerRulesets: source.breakerRulesets } : {} }
@@ -364,7 +373,9 @@ function validateCollectTarget(cfg) {
 }
 
 // shared/ids.ts
-var APP_PREFIX = "search_splitter_";
+var APP_PREFIX = "chunker_";
+var LEGACY_APP_PREFIXES = ["search_splitter_"];
+var APP_PREFIXES = [APP_PREFIX, ...LEGACY_APP_PREFIXES];
 var ROUTE_PREFIX = APP_PREFIX;
 var LAKE_OUTPUT_PREFIX = `${APP_PREFIX}lake_`;
 var ALERTS_DATASET = `${APP_PREFIX}alerts`;
@@ -374,9 +385,17 @@ var CRIBL_HTTP_ID = "in_cribl_http";
 function lakeOutputId(datasetId) {
   return `${LAKE_OUTPUT_PREFIX}${datasetId.replace(/[^A-Za-z0-9_]/g, "_")}`.slice(0, 120);
 }
-function isAppId(id) {
-  return typeof id === "string" && id.startsWith(APP_PREFIX) && id.length > APP_PREFIX.length;
+function appPrefixOf(id) {
+  return APP_PREFIXES.find((p) => id.startsWith(p) && id.length > p.length);
 }
+var stripAppPrefix = (id) => {
+  const p = appPrefixOf(id);
+  return p === void 0 ? void 0 : id.slice(p.length);
+};
+function isAppId(id) {
+  return typeof id === "string" && appPrefixOf(id) !== void 0;
+}
+var isAlertSearchId = (id) => stripAppPrefix(id)?.startsWith("alert_") === true;
 function assertAppId(id, what, action = "change") {
   if (!isAppId(id))
     throw new Error(`Refusing to ${action} ${what} ${String(id)}: the app only ${action}s its own (${APP_PREFIX}*).`);
@@ -1302,7 +1321,8 @@ var ENGINE_SIZES = ["3xsmall", "2xsmall", "xsmall", "small", "medium", "large", 
 var DEFAULT_SETTINGS = {
   engine: "auto",
   defaultConcurrency: 2,
-  maxConcurrency: 8,
+  // 1.3.57: no app limit by default; New run holds runs to what Cribl Search allows (shared/searchCapacity.ts).
+  maxConcurrency: 1e3,
   retries: 2,
   pollIntervalSeconds: 3,
   backendPollSeconds: 10,
@@ -1684,7 +1704,7 @@ function alertQuery(run, target2) {
   const done = leaves.filter((c) => c.status === "completed").length;
   const failed = leaves.filter((c) => c.status === "failed").length;
   const fields = [
-    `sourcetype=${kqlString("search_splitter:alert")}`,
+    `sourcetype=${kqlString("chunker:alert")}`,
     `run_id=${kqlString(run.id)}`,
     `run_name=${kqlString(run.config.name)}`,
     `status=${kqlString(run.status)}`,
@@ -1692,7 +1712,7 @@ function alertQuery(run, target2) {
     `chunks=${leaves.length}`,
     `chunks_completed=${done}`,
     `chunks_failed=${failed}`,
-    `message=${kqlString(`Search Splitter run "${run.config.name}" finished ${run.status.replaceAll("_", " ")}: ${done} of ${leaves.length} chunks completed${failed ? `, ${failed} failed` : ""}.`)}`
+    `message=${kqlString(`Chunker run "${run.config.name}" finished ${run.status.replaceAll("_", " ")}: ${done} of ${leaves.length} chunks completed${failed ? `, ${failed} failed` : ""}.`)}`
   ];
   return `print ${fields.join(", ")} | ${sendClause({ group: target2.group, url: target2.url, tee: false })}`;
 }
@@ -2583,7 +2603,7 @@ var CriblApi = class {
     if (!upd.ok)
       return toError(upd);
   }
-  /** Deletes one of the app's own Destinations (search_splitter_*). Missing counts as deleted. */
+  /** Deletes one of the app's own Destinations (chunker_*, or chunker_* from before the rename). Missing counts as deleted. */
   async deleteStreamOutput(group, id) {
     assertAppId(id, "Destination", "delete");
     const res = await this.call(this.gp(group, `/system/outputs/${encodeURIComponent(id)}`), { method: "DELETE" });
@@ -2786,8 +2806,8 @@ var CriblApi = class {
   }
   /** Deletes one of the app's own alert saved searches (refuses any other id). Gone already is fine. */
   async deleteSavedSearch(id) {
-    if (!id.startsWith(ALERT_SEARCH_PREFIX))
-      throw new Error(`Refusing to delete saved search ${id}: the app deletes only its own (${ALERT_SEARCH_PREFIX}\u2026).`);
+    if (!isAlertSearchId(id))
+      throw new Error(`Refusing to delete saved search ${id}: the app deletes only its own alert searches (${APP_PREFIX}alert_\u2026).`);
     const res = await this.call(`/m/${SEARCH_GROUP}/search/saved/${encodeURIComponent(id)}`, { method: "DELETE" });
     if (res.status === 404)
       return;
@@ -2912,6 +2932,22 @@ var CriblApi = class {
     }));
   }
   // ---- Lakehouse engines ------------------------------------------------------------------------
+  /** Cribl Search's limits, with dynamic concurrency's live cap (shared/searchCapacity.ts). */
+  async searchLimits() {
+    const res = await this.call(`/m/${SEARCH_GROUP}/system/search-limits`);
+    if (!res.ok)
+      return toError(res);
+    const body = await res.json();
+    const item = Array.isArray(body?.items) ? body.items[0] : body;
+    return item && typeof item === "object" ? item : void 0;
+  }
+  /** The Leader's CPU count (GET /system/info), which percentage search limits are shares of. */
+  async leaderCpus() {
+    const res = await this.call("/system/info");
+    if (!res.ok)
+      return toError(res);
+    return cpusOf(await res.json());
+  }
   /** Usage Groups visible to the caller (all of them for a Search Admin, else only their own). */
   async listUsageGroups() {
     const res = await this.call(`/m/${SEARCH_GROUP}/search/usage-groups`);
@@ -3022,8 +3058,8 @@ var CriblApi = class {
    * `update` is set (PATCH takes a partial provider). Only the app's own provider ids are written.
    */
   async saveHttpProvider(body, update) {
-    if (!body.id.startsWith("search_splitter_"))
-      throw new Error(`Refusing to write provider ${body.id}: the app only writes its own (search_splitter_*).`);
+    if (!body.id.startsWith(APP_PREFIX))
+      throw new Error(`Refusing to write provider ${body.id}: the app only writes its own (${APP_PREFIX}*).`);
     const path = `/m/${SEARCH_GROUP}/search/dataset-providers${update ? `/${encodeURIComponent(body.id)}` : ""}`;
     const res = await this.call(path, { method: update ? "PATCH" : "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
     if (!res.ok)
@@ -3031,8 +3067,8 @@ var CriblApi = class {
   }
   /** Creates a Generic HTTP API dataset on a provider. Returns false if it already exists. */
   async createHttpDataset(body) {
-    if (!body.id.startsWith("search_splitter_"))
-      throw new Error(`Refusing to create dataset ${body.id}: the app only creates its own (search_splitter_*).`);
+    if (!body.id.startsWith(APP_PREFIX))
+      throw new Error(`Refusing to create dataset ${body.id}: the app only creates its own (${APP_PREFIX}*).`);
     const res = await this.call(`/m/${SEARCH_GROUP}/search/datasets`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
     if (res.status === 409)
       return false;
@@ -3235,7 +3271,7 @@ function lastAlertTimes(markerKeys) {
 }
 function idleAlertSearches(savedIds, markerKeys, now) {
   const last = lastAlertTimes(markerKeys);
-  return savedIds.filter((id) => id.startsWith(ALERT_SEARCH_PREFIX) && (last.get(id) ?? 0) < now - ALERT_IDLE_MS);
+  return savedIds.filter((id) => isAlertSearchId(id) && (last.get(id) ?? 0) < now - ALERT_IDLE_MS);
 }
 var ALERT_CLEANUP_MIN_CALLS = 3;
 var isAlertCleanupMinute = (now) => Math.floor(now / 6e4) % ALERT_CLEANUP_EVERY_MIN === 0;
@@ -3243,7 +3279,7 @@ async function cleanupAlertSearches(api, kv, now, maxCalls = Infinity) {
   if (maxCalls < ALERT_CLEANUP_MIN_CALLS)
     return { deleted: [], errors: [] };
   let left = maxCalls - ALERT_CLEANUP_MIN_CALLS;
-  const [ids, keys, foreign] = await Promise.all([api.listSavedSearchIds(ALERT_SEARCH_PREFIX), kv.keys(ALERT_MARK_PREFIX), kv.keys(ALERT_FOREIGN_PREFIX)]);
+  const [ids, keys, foreign] = await Promise.all([api.listSavedSearchIds().then((ids2) => ids2.filter(isAlertSearchId)), kv.keys(ALERT_MARK_PREFIX), kv.keys(ALERT_FOREIGN_PREFIX)]);
   const theirs = new Set(foreign.map((k) => k.slice(ALERT_FOREIGN_PREFIX.length)));
   const idle = new Set(idleAlertSearches(ids, keys, now).filter((id) => !theirs.has(id)));
   const last = lastAlertTimes(keys);
@@ -3368,7 +3404,7 @@ function buildLakeOutput(datasetId) {
     onBackpressure: "block",
     systemFields: ["cribl_pipe"],
     streamtags: [],
-    description: `Added by the Search Splitter app: writes to Cribl Lake dataset ${datasetId}. Kept between runs; remove it in Stream when no Route uses it.`
+    description: `Added by the Chunker app: writes to Cribl Lake dataset ${datasetId}. Kept between runs; remove it in Stream when no Route uses it.`
   };
 }
 function touchesOutputs(s) {
@@ -3435,32 +3471,32 @@ function buildRoute(s, runName) {
   if (s.shared) {
     return {
       id: s.routeId,
-      name: `Search Splitter: reusable route to ${s.outputs.join(", ")}`.slice(0, 120),
+      name: `Chunker: reusable route to ${s.outputs.join(", ")}`.slice(0, 120),
       filter: routeFilter(s.marker),
       pipeline: pipelineOf(s),
       output: s.routerId ?? s.outputs[0],
       final: true,
       disabled: false,
-      description: `Added by the Search Splitter app as a reusable Route: every run that routes to ${s.outputs.join(", ")} in this group sends its events (${MARKER_FIELD}=${s.marker}) here${pipelineOf(s) === PASSTHRU ? " unchanged" : ` through Pipeline ${pipelineOf(s)}`}. Kept between runs; remove it in Stream when no longer needed.`
+      description: `Added by the Chunker app as a reusable Route: every run that routes to ${s.outputs.join(", ")} in this group sends its events (${MARKER_FIELD}=${s.marker}) here${pipelineOf(s) === PASSTHRU ? " unchanged" : ` through Pipeline ${pipelineOf(s)}`}. Kept between runs; remove it in Stream when no longer needed.`
     };
   }
   return {
     id: s.routeId,
-    name: `Search Splitter: ${runName}`.slice(0, 120),
+    name: `Chunker: ${runName}`.slice(0, 120),
     filter: routeFilter(s.marker),
     pipeline: pipelineOf(s),
     output: s.routerId ?? s.outputs[0],
     final: true,
     disabled: false,
-    description: `Added by the Search Splitter app for one run. Sends its events (${MARKER_FIELD}=${s.marker})${pipelineOf(s) === PASSTHRU ? " unchanged" : ` through Pipeline ${pipelineOf(s)}`} to ${s.outputs.join(", ")}. Removed or disabled when the run ends.`
+    description: `Added by the Chunker app for one run. Sends its events (${MARKER_FIELD}=${s.marker})${pipelineOf(s) === PASSTHRU ? " unchanged" : ` through Pipeline ${pipelineOf(s)}`} to ${s.outputs.join(", ")}. Removed or disabled when the run ends.`
   };
 }
 function buildRouter(s) {
   return {
     id: s.routerId,
     type: "router",
-    description: `Added by the Search Splitter app for one run: copies its events to ${s.outputs.join(", ")}.`,
-    rules: s.outputs.map((o, i) => ({ filter: "true", output: o, final: i === s.outputs.length - 1, description: `Search Splitter \u2192 ${o}` }))
+    description: `Added by the Chunker app for one run: copies its events to ${s.outputs.join(", ")}.`,
+    rules: s.outputs.map((o, i) => ({ filter: "true", output: o, final: i === s.outputs.length - 1, description: `Chunker \u2192 ${o}` }))
   };
 }
 function withRoute(table, route) {
@@ -3718,7 +3754,7 @@ var NOTIFY_TYPES = {
 };
 var SYSTEM_MESSAGES_TARGET = "system_notifications";
 var SYSTEM_EMAIL_TARGET = "system_email";
-var ALERT_SUBJECT = "Search Splitter";
+var ALERT_SUBJECT = "Chunker";
 function plain(s) {
   return s.replace(/\{\{|\}\}/g, "").replace(/[\r\n]+/g, " ").trim().slice(0, 120);
 }
@@ -3760,7 +3796,7 @@ No run was involved.` };
     `Chunks: ${done} of ${leaves.length} done${failed ? `, ${failed} failed` : ""}.`,
     `Delivery: ${deliveryWord(run.config)}.`,
     `Run id: ${run.id}.`,
-    "Open Search Splitter, Runs, for details."
+    "Open Chunker, Runs, for details."
   ].join("\n");
   const lakeShort = lakeBad ? " Some events are not in Lake yet: see the run's Validation tab." : "";
   return { message: `${ALERT_SUBJECT}: ${line2}${lakeShort}`, subject: `${ALERT_SUBJECT}: "${name}" ${word}${lakeBad ? ", events missing in Lake" : ""}`, body };
@@ -3867,7 +3903,7 @@ function notifyEventQuery(run, alert, nowSec, override = {}) {
   const failed = leaves.filter((c) => c.status === "failed").length;
   const fields = [
     `_time=${Math.floor(nowSec)}`,
-    `sourcetype=${kqlString("search_splitter:alert")}`,
+    `sourcetype=${kqlString("chunker:alert")}`,
     `run_id=${kqlString(run.id)}`,
     `run_name=${kqlString(run.config.name)}`,
     `status=${kqlString(override.status ?? run.status)}`,
@@ -3892,13 +3928,13 @@ function alertMessage(run, done, total, failed) {
 }
 function alertSavedSearchName(runName, alert) {
   const name = runName.replace(/[^a-zA-Z0-9 _-]+/g, " ").replace(/\s+/g, " ").trim().slice(0, 120);
-  return `Search Splitter alert ${name ? `${name} ` : ""}${alert}`.slice(0, 256);
+  return `Chunker alert ${name ? `${name} ` : ""}${alert}`.slice(0, 256);
 }
 function alertSavedSearch(alert, runName, nowMs) {
   return {
     id: alertSavedSearchId(alert),
     name: alertSavedSearchName(runName, alert),
-    description: "Created by the Search Splitter app for one run alert. It runs once, a minute or two after the run finishes, notifies the alert's targets, and the app deletes it about 30 minutes later.",
+    description: "Created by the Chunker app for one run alert. It runs once, a minute or two after the run finishes, notifies the alert's targets, and the app deletes it about 30 minutes later.",
     query: `dataset=${kqlString(ALERTS_DATASET)} | where alert_id == ${kqlString(alert)} | project message, run_id`,
     earliest: ALERT_EARLIEST,
     latest: ALERT_LATEST,
@@ -5077,7 +5113,7 @@ async function raiseCacheAlert(run, deps) {
   const now = deps.now();
   const events = run.cache?.verifyCount ?? 0;
   const auto = !!run.config.lake?.autoSend;
-  const message = `"${run.config.name}": cache ready, ${events.toLocaleString("en-US")} events. ${run.cache?.sendRequested || auto ? "Delivering now." : "Choose Deliver in Search Splitter."}`;
+  const message = `"${run.config.name}": cache ready, ${events.toLocaleString("en-US")} events. ${run.cache?.sendRequested || auto ? "Delivering now." : "Choose Deliver in Chunker."}`;
   const notify = run.config.alert?.notify ?? [];
   if (!notify.length) {
     run.cacheAlerted = { at: now };
@@ -5146,7 +5182,7 @@ async function queueAlert(api, run, targets, nowMs, override, mark, once) {
     }
   }
   await mark?.([savedId], nowMs).catch(() => void 0);
-  await api.createDataset(ALERTS_LAKE, ALERTS_DATASET, ALERTS_RETENTION_DAYS, "Search Splitter run alerts, read by the search_splitter_alert_* saved searches.");
+  await api.createDataset(ALERTS_LAKE, ALERTS_DATASET, ALERTS_RETENTION_DAYS, "Chunker run alerts, read by the chunker_alert_* saved searches.");
   const nowSec = Math.floor(nowMs / 1e3);
   try {
     await api.createJob(notifyEventQuery(run, alert, nowSec, override), nowSec - 60, nowSec);
@@ -5276,10 +5312,10 @@ async function checkAlertTargets(run, deps) {
   log(run, now, "warn", `Alert target ${missing.join(", ")} ${missing.length === 1 ? "no longer exists" : "no longer exist"} in Cribl, so this run's alerts can't reach ${missing.length === 1 ? "it" : "them"}${left.length ? `; they still go to ${left.map((t) => t.id).join(", ")}` : ""}. Pick a target that exists (Run again, or edit the schedule or template).`);
   if (!left.length) {
     await deps.api.postSystemMessage({
-      id: `search_splitter_${run.id}_targets`,
+      id: `chunker_${run.id}_targets`,
       severity: "warn",
       time: now,
-      title: "Search Splitter: alert target missing",
+      title: "Chunker: alert target missing",
       text: `"${run.config.name}" can't send its alerts: ${missing.join(", ")} no longer exists in Cribl.`
     }).catch(() => void 0);
   }
@@ -5564,15 +5600,15 @@ function stageMessage(run, stage, nowMs) {
   const m = {
     started: ["info", "started", `${name} started: ${n(leaves.length)} chunks of ${run.config.chunkLabel}.`],
     held: ["warn", "on hold", `${name} is waiting for you: commit and deploy ${groups || "the Worker Group"} in Stream.`],
-    ready: ["warn", "ready to deliver", `${name}: cache ready, ${n(run.cache?.verifyCount)} events. Choose Deliver in Search Splitter.`],
+    ready: ["warn", "ready to deliver", `${name}: cache ready, ${n(run.cache?.verifyCount)} events. Choose Deliver in Chunker.`],
     delivering: ["info", "delivering", `${name}: delivering ${n(run.cache?.verifyCount)} events.`],
     completed: ["info", "finished", lake ? `${name} delivered ${n(run.cache?.verifyCount ?? events)} events.` : `${name} finished: ${n(events)} events.`],
     completed_with_errors: ["warn", "finished with errors", `${name} finished with errors: ${n(failed)} of ${n(leaves.length)} chunks failed.`],
-    failed: ["error", "failed", `${name} failed. Open it in Search Splitter to see why.`],
+    failed: ["error", "failed", `${name} failed. Open it in Chunker to see why.`],
     canceled: ["info", "stopped", `${name} was stopped.`]
   };
   const [severity, word, text] = m[stage];
-  return { id: `search_splitter_${run.id}_${stage}`, severity, title: `Search Splitter: ${word}`, text, time: nowMs };
+  return { id: `chunker_${run.id}_${stage}`, severity, title: `Chunker: ${word}`, text, time: nowMs };
 }
 function alertCovers(run, stage) {
   const a = run.config.alert;
@@ -5716,7 +5752,7 @@ async function createExportDataset(run, deps) {
     if (t.kind === "search") {
       const engineId = t.create.engineId;
       if (t.create.newEngine && cache.engineRequestedAt === void 0) {
-        const created3 = await deps.api.createEngine(engineId, t.create.newEngine.tierSize, `Created by Search Splitter for run "${run.config.name}".`);
+        const created3 = await deps.api.createEngine(engineId, t.create.newEngine.tierSize, `Created by Chunker for run "${run.config.name}".`);
         cache.engineRequestedAt = now;
         log(run, now, "info", created3 ? `Requested lakehouse engine ${engineId} (${t.create.newEngine.tierSize}). Waiting for it to be Ready.` : `Lakehouse engine ${engineId} already exists; using it.`);
       }
@@ -5737,7 +5773,7 @@ async function createExportDataset(run, deps) {
         }
         return false;
       }
-      const created2 = await deps.api.createSearchDataset(t.datasetId, engineId, t.create.retentionDays, `Created by Search Splitter for run "${run.config.name}".`);
+      const created2 = await deps.api.createSearchDataset(t.datasetId, engineId, t.create.retentionDays, `Created by Chunker for run "${run.config.name}".`);
       cache.create = "completed";
       createDone(run);
       log(run, now, "info", created2 ? `Created Search dataset ${t.datasetId} on engine ${engineId}.` : `Search dataset ${t.datasetId} already exists; exporting into it.`);
@@ -5746,7 +5782,7 @@ async function createExportDataset(run, deps) {
     const conflict = lakeNameConflict(t.datasetId, await deps.api.listDatasets(t.lakeId ?? "default"));
     if (conflict)
       throw new Error(conflict);
-    const created = await createLakeDatasetLogged(run, deps, t.lakeId ?? "default", t.datasetId, t.create, `Created by Search Splitter for run "${run.config.name}".`);
+    const created = await createLakeDatasetLogged(run, deps, t.lakeId ?? "default", t.datasetId, t.create, `Created by Chunker for run "${run.config.name}".`);
     cache.create = "completed";
     createDone(run);
     log(run, now, "info", created ? `Created Lake dataset ${t.datasetId}${t.create.searchVersion ? ` (Search ${t.create.searchVersion})` : ""}${layoutText(t.create)}.` : `Lake dataset ${t.datasetId} already exists; exporting into it.`);
@@ -5990,7 +6026,7 @@ async function createCache(run, deps) {
       lake.lakeId,
       lake.datasetId,
       lake.retentionDays,
-      `Temporary cache for a Search Splitter run (${run.config.name}). Safe to delete once the run is finished.`,
+      `Temporary cache for a Chunker run (${run.config.name}). Safe to delete once the run is finished.`,
       lake.searchVersion
     );
     cache.create = "completed";
@@ -6254,7 +6290,7 @@ async function requestEngine(run, d, deps, now) {
   if (st.requestedAt !== void 0 || st.error)
     return;
   try {
-    const created = await deps.api.createEngine(c.engineId, c.newEngine.tierSize, `Created by Search Splitter for run "${run.config.name}".`);
+    const created = await deps.api.createEngine(c.engineId, c.newEngine.tierSize, `Created by Chunker for run "${run.config.name}".`);
     st.requestedAt = now;
     log(run, now, "info", created ? `Requested lakehouse engine ${c.engineId} (${c.newEngine.tierSize}) for ${describeDestination(d)}. It provisions while the chunks run; delivery to it waits until it is Ready.` : `Lakehouse engine ${c.engineId} already exists; ${describeDestination(d)} uses it.`);
   } catch (e) {
@@ -6310,12 +6346,12 @@ async function prepareDestination(run, d, deps, now) {
     if (d.kind === "search") {
       if (!await lakehouseEngineReady(run, d, deps, now))
         return false;
-      created = await deps.api.createSearchDataset(x.datasetId, x.create.engineId, x.create.retentionDays, `Created by Search Splitter for run "${run.config.name}".`);
+      created = await deps.api.createSearchDataset(x.datasetId, x.create.engineId, x.create.retentionDays, `Created by Chunker for run "${run.config.name}".`);
     } else {
       const conflict = lakeNameConflict(x.datasetId, await deps.api.listDatasets(x.lakeId ?? "default"));
       if (conflict)
         throw new Error(conflict);
-      created = await createLakeDatasetLogged(run, deps, x.lakeId ?? "default", x.datasetId, x.create, `Created by Search Splitter for run "${run.config.name}".`);
+      created = await createLakeDatasetLogged(run, deps, x.lakeId ?? "default", x.datasetId, x.create, `Created by Chunker for run "${run.config.name}".`);
     }
     cache.destReady = [...cache.destReady ?? [], d.id];
     log(run, now, "info", created ? `Created ${describeDestination(d)}.` : `${describeDestination(d)} already exists; delivering into it.`);
@@ -6998,7 +7034,7 @@ async function setupStreamRouting(run, deps) {
           }
           for (const l of lakeMissing) {
             if (l.create && !s.createdDatasets?.includes(l.datasetId)) {
-              const made = await createLakeDatasetLogged(run, deps, "default", l.datasetId, l.create, `Created by the Search Splitter app for run ${run.config.name} (${run.id}), written through Stream.`);
+              const made = await createLakeDatasetLogged(run, deps, "default", l.datasetId, l.create, `Created by the Chunker app for run ${run.config.name} (${run.id}), written through Stream.`);
               if (made) {
                 (s.createdDatasets ??= []).push(l.datasetId);
                 log(run, deps.now(), "info", `Created Lake dataset ${l.datasetId} (${l.create.retentionDays} days retention)${layoutText(l.create)}.`);
@@ -7096,7 +7132,7 @@ var SetupRefused = class extends Error {
 };
 var GROUP_LOCK_MS = 5 * 6e4;
 var LOCK_RETRY_MS = 15e3;
-var LOCK_WAIT = "Waiting for another Search Splitter run to finish changing";
+var LOCK_WAIT = "Waiting for another Chunker run to finish changing";
 var TABLE_WRITE_ATTEMPTS = 3;
 async function lockGroup(run, s, deps, now) {
   if (!deps.lock)
@@ -7580,7 +7616,7 @@ async function setupCollect(run, deps) {
       if (cloud?.provider === "azure")
         throw new Refused(`Worker Group ${g} runs on Azure, and Azure-based Workers have no AWS identity, so the S3 Collector couldn't sign in with a role. Save an S3 Collector with access keys (or a secret) in Stream and choose A saved Collector, or use an AWS-based group.`);
     }
-    const want = buildCollector(cfg.source, `Saved by the Search Splitter app for Stream Replay (first used by run ${run.config.name}).`);
+    const want = buildCollector(cfg.source, `Saved by the Chunker app for Stream Replay (first used by run ${run.config.name}).`);
     if (have && sameCollector(have, want)) {
       ready(run, now, `Using Collector ${id}, saved by an earlier run, in Worker Group ${g}${target(cfg)}. Nothing changed in Stream.`);
       return true;
@@ -7604,7 +7640,7 @@ async function setupCollect(run, deps) {
       ready(run, deps.now(), `Collector ${id} has nothing to commit in Worker Group ${g}; starting now.`);
       return true;
     }
-    const commit = await deps.api.commitFiles(g, ours, `Search Splitter: Collector ${id} for Stream Replay run ${run.config.name}`);
+    const commit = await deps.api.commitFiles(g, ours, `Chunker: Collector ${id} for Stream Replay run ${run.config.name}`);
     if (!commit) {
       ready(run, deps.now(), `Collector ${id} was already committed in Worker Group ${g}; starting now.`);
       return true;
@@ -7923,6 +7959,9 @@ function runStats2(run) {
   }
   if (FINISHED2.has(run.status))
     s.verdict = runVerdict(run).verdict;
+  s.startedAt = run.startedAt ?? run.createdAt;
+  if (run.finishedAt && run.finishedAt >= s.startedAt)
+    s.elapsedMs = run.finishedAt - s.startedAt;
   return s;
 }
 var PERIOD_MS = { day: 864e5, week: 7 * 864e5, month: 30 * 864e5 };
@@ -7991,8 +8030,8 @@ function validateSetup(config, settings) {
     errors.push(`This would create ${n3.toLocaleString()} chunks. The limit is ${settings.maxChunks.toLocaleString()}. Use a larger chunk size or a shorter time range.`);
   }
   step = 1;
-  if (!(config.concurrency >= 1 && config.concurrency <= settings.maxConcurrency)) {
-    errors.push(`Run between 1 and ${settings.maxConcurrency} parallel searches at a time.`);
+  if (!(config.concurrency >= 1 && config.concurrency <= Math.min(settings.maxConcurrency, CONCURRENCY_LIMIT))) {
+    errors.push(`Run between 1 and ${Math.min(settings.maxConcurrency, CONCURRENCY_LIMIT).toLocaleString("en-US")} parallel searches at a time.`);
   }
   for (const f of config.extraFields) {
     const e = validateExtraField(f);
@@ -8186,6 +8225,12 @@ function parseNextKey(key) {
 // shared/store.ts
 var ALERT_LEDGER_PREFIX = "alertsent/";
 var SAVE_ERROR_PREFIX = "runerr/";
+var KV_KEY = /^[A-Za-z0-9/_.-]+$/;
+var kvSafe = (s) => s.replace(/[^A-Za-z0-9/_.-]/g, "_");
+function assertKvKey(key) {
+  if (!KV_KEY.test(key))
+    throw new Error(`"${key}" is not a valid app store key: Cribl allows only letters, digits, / _ . and -.`);
+}
 var KvStore = class {
   constructor(fetchFn, base, budget) {
     this.fetchFn = fetchFn;
@@ -8193,6 +8238,7 @@ var KvStore = class {
     this.budget = budget;
   }
   url(key) {
+    assertKvKey(key);
     return `${this.base}/kvstore/${key.split("/").map(encodeURIComponent).join("/")}`;
   }
   async get(key) {
@@ -8318,7 +8364,7 @@ function streamHoldOf(run) {
   const cleanup = FIN.has(run.status) ? [...new Set((run.streamSetup ?? []).filter((s) => s.cleanupUncommitted && s.cleanup === "completed").map((s) => s.group))] : [];
   return { ...hold.length ? { streamHold: hold } : {}, ...cleanup.length ? { streamCleanup: cleanup } : {} };
 }
-var LATE_WAKE_PREFIX = "late~";
+var LATE_WAKE_PREFIX = "late.";
 var lateWakeId = (runId) => `${LATE_WAKE_PREFIX}${runId}`;
 function needsEngine(run) {
   if (run.status === "running")
@@ -8344,6 +8390,9 @@ function needsEngine(run) {
   return run.status === "waiting_to_send" && !!run.cache?.sendRequested;
 }
 var FINISHED3 = /* @__PURE__ */ new Set(["completed", "completed_with_errors", "failed", "canceled"]);
+function prefsKey(user) {
+  return KV_KEY.test(user) ? `prefs/${user}` : `prefsx/${[...new TextEncoder().encode(user)].map((b) => b.toString(16).padStart(2, "0")).join("")}`;
+}
 var _RunStore = class {
   constructor(kv) {
     this.prefsRead = /* @__PURE__ */ new Map();
@@ -8372,7 +8421,7 @@ var _RunStore = class {
     const hit = this.prefsRead.get(user);
     if (hit && now - hit.at < _RunStore.PREFS_TTL_MS)
       return hit.value.then((p) => structuredClone(p));
-    const value = this.kv.get(`prefs/${user}`).then((p) => p ?? {});
+    const value = this.kv.get(prefsKey(user)).then((p) => p ?? {});
     const read = { at: now, value };
     this.prefsRead.set(user, read);
     value.catch(() => {
@@ -8383,7 +8432,7 @@ var _RunStore = class {
   }
   async saveUserPrefs(user, prefs) {
     this.prefsRead.delete(user);
-    await this.kv.put(`prefs/${user}`, prefs);
+    await this.kv.put(prefsKey(user), prefs);
     this.prefsRead.set(user, { at: Date.now(), value: Promise.resolve(structuredClone(prefs)) });
   }
   /** The run, migrated to the current schema (shared/migrate.ts). */
@@ -8500,18 +8549,18 @@ var _RunStore = class {
   }
   /**
    * The alert ledger, kept apart from the run so it holds even when the run can't be saved:
-   * `alertsent/<runId>/<key>@<ms>`, written before an alert is sent. One list and one write.
+   * `alertsent/<runId>/<key>/<ms>` (`:` in the key becomes `_`: KV keys allow only KV_KEY characters), written before an alert is sent. One list and one write.
    */
   async claimAlert(runId, key, at, max, windowMs = 36e5) {
     const prefix = `${ALERT_LEDGER_PREFIX}${runId}/`;
     const keys = await this.kv.keys(prefix);
-    const safe2 = key.replace(/[^\w:.-]/g, "_");
-    if (keys.some((k) => k.slice(prefix.length).replace(/@\d+$/, "") === safe2))
+    const safe2 = kvSafe(key);
+    if (keys.some((k) => k.slice(prefix.length).replace(/\/\d+$/, "") === safe2))
       return "seen";
-    const recent = keys.filter((k) => at - Number(k.match(/@(\d+)$/)?.[1] ?? 0) < windowMs).length;
+    const recent = keys.filter((k) => at - Number(k.match(/\/(\d+)$/)?.[1] ?? 0) < windowMs).length;
     if (recent >= max)
       return "cap";
-    await this.kv.put(`${prefix}${safe2}@${at}`, { at });
+    await this.kv.put(`${prefix}${safe2}/${at}`, { at });
     return "new";
   }
   async ackCommands(keys) {
@@ -8724,7 +8773,7 @@ async function applyCommand(input, cmd, deps) {
       const parts = [];
       if (cmd.concurrency && cmd.concurrency >= 1 && cmd.concurrency !== run.config.concurrency) {
         const was = run.config.concurrency;
-        run.config.concurrency = Math.floor(cmd.concurrency);
+        run.config.concurrency = Math.min(CONCURRENCY_LIMIT, Math.floor(cmd.concurrency));
         if (run.throttle && run.throttle.limit > run.config.concurrency)
           delete run.throttle;
         if (run.flow) {
@@ -9277,7 +9326,7 @@ var API_BASE = "/api/v1";
 var CALL_BUDGET_PER_TICK = 25;
 var TICK_WORK_MS = 5e4;
 var LEASE_TTL_MS = 9e4;
-var APP_ID = "search-splitter";
+var APP_ID = "chunker";
 var ENGINE_VERSION = 2;
 
 // backend/engine.ts
