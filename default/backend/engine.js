@@ -2060,6 +2060,42 @@ var CriblApi = class {
     return (await this.jobState(id)).status;
   }
   /** A job's status, plus whether Cribl is still provisioning compute for it. */
+  /**
+   * The state of many jobs in one call (1.3.58): the full job list filtered by id carries each job's
+   * status, completionInfo (so a cancel shows, live 2026-12-15) and pending compute. A job the list
+   * doesn't return is left out; the caller checks it on its own (jobState), which also sees a 404.
+   */
+  async jobStates(ids) {
+    const out = /* @__PURE__ */ new Map();
+    if (!ids.length)
+      return out;
+    const q = new URLSearchParams({ limit: String(ids.length), offset: "0" });
+    for (const id of ids)
+      q.append("id", id);
+    const res = await this.call(this.jobs(`?${q}`));
+    if (!res.ok)
+      return toError(res);
+    const body = await res.json();
+    const items = Array.isArray(body) ? body : body?.items ?? [];
+    const wanted = new Set(ids);
+    for (const item of items) {
+      const id = typeof item?.id === "string" ? item.id : void 0;
+      if (!id || !wanted.has(id))
+        continue;
+      let status = typeof item.status === "string" ? item.status : "unknown";
+      if (status === "completed") {
+        const info = jobError(item);
+        if (info && isCanceledInfo(info))
+          status = "canceled";
+      }
+      const provisioning = isTerminalJobStatus(status) ? void 0 : provisioningOf(item);
+      const t0 = Number(item.timeStarted);
+      const t1 = Number(item.timeCompleted);
+      const ranMs = isTerminalJobStatus(status) && t0 > 0 && t1 >= t0 ? t1 - t0 : void 0;
+      out.set(id, { status, ...provisioning ? { provisioning } : {}, ...ranMs !== void 0 ? { ranMs } : {} });
+    }
+    return out;
+  }
   async jobState(id) {
     const res = await this.call(this.job(id, "/status"));
     if (!res.ok)
@@ -4315,8 +4351,26 @@ function noteCanceledOutside(run, now, what, jobId, reason, chunkId) {
 }
 
 // shared/engine/chunks.ts
+var STATUS_BATCH = 50;
+async function batchStates(run, deps) {
+  const out = /* @__PURE__ */ new Map();
+  if (run.config.delivery === "collect" || typeof deps.api.jobStates !== "function")
+    return out;
+  const ids = run.chunks.filter((c) => c.status === "running" && c.jobId).map((c) => c.jobId);
+  for (let i = 0; i < ids.length; i += STATUS_BATCH) {
+    if (deps.canSpend && !deps.canSpend(1))
+      break;
+    try {
+      for (const [k, v] of await deps.api.jobStates(ids.slice(i, i + STATUS_BATCH)))
+        out.set(k, v);
+    } catch {
+    }
+  }
+  return out;
+}
 async function pollChunks(run, deps) {
   const timeoutMs = run.config.jobTimeoutMinutes * 6e4;
+  const batch = await batchStates(run, deps);
   for (const c of run.chunks) {
     const now = deps.now();
     if (c.status === "launching" && !c.jobId) {
@@ -4335,11 +4389,12 @@ async function pollChunks(run, deps) {
     }
     if (c.status !== "running" || !c.jobId)
       continue;
-    if (deps.canSpend && !deps.canSpend(3))
+    const known = batch.get(c.jobId);
+    if (!(known && !isTerminalJobStatus(known.status)) && deps.canSpend && !deps.canSpend(3))
       return;
     let status;
     try {
-      const st = await deps.api.jobState(c.jobId);
+      const st = known ?? await deps.api.jobState(c.jobId);
       status = st.status;
       if (st.provisioning) {
         if (!c.provisioning)
@@ -4368,6 +4423,8 @@ async function pollChunks(run, deps) {
       continue;
     }
     c.jobStatus = status;
+    if (known?.ranMs !== void 0)
+      c.criblMs = known.ranMs;
     if (!isTerminalJobStatus(status)) {
       if (status === "running" && run.config.stallMinutes && progressDue2(c, now) && (!deps.canSpend || deps.canSpend(4))) {
         const p = await deps.api.jobProgress(c.jobId);
@@ -4832,6 +4889,7 @@ async function launchChunks(run, deps) {
       c.status = "running";
       c.jobStatus = "new";
       c.startedAt = deps.now();
+      delete c.criblMs;
       run.lastLaunchAt = c.startedAt;
       delete c.progress;
       delete c.notBefore;
@@ -7696,6 +7754,7 @@ function collectApi(api, run) {
     return api.runCollectJob(g, runBody(job, cfg, Number(earliest), Number(latest)));
   };
   a.jobState = async (id) => ({ status: collectStatus(await api.collectJob(g, id)) });
+  a.jobStates = async () => /* @__PURE__ */ new Map();
   a.jobFailure = async (id) => {
     const info = await api.collectJob(g, id).catch(() => void 0);
     const errors = await api.collectJobErrors(g, id);
@@ -7948,7 +8007,9 @@ function runStats2(run) {
     }
     add("scanned", c.eventsScanned);
     const start = c.startedAt ?? c.launchedAt;
-    if (c.status === "completed" && start && c.completedAt && c.completedAt > start)
+    if (c.status === "completed" && c.criblMs !== void 0)
+      s.searchMs += c.criblMs;
+    else if (c.status === "completed" && start && c.completedAt && c.completedAt > start)
       s.searchMs += c.completedAt - start;
   }
   if (d === "lake") {
@@ -8643,11 +8704,18 @@ var _RunStore = class {
     const check = await this.kv.get(key).catch(() => void 0);
     return check?.holder === holder;
   }
-  async releaseLease(name, holder) {
+  /**
+   * Gives the lease up. `held` (1.3.58): the caller knows it still holds it (it ran well inside the
+   * TTL), so one delete is enough and saves a read of the call budget.
+   */
+  async releaseLease(name, holder, held = false) {
     const key = `lease/${name}`;
-    const cur = await this.kv.get(key).catch(() => void 0);
-    if (cur?.holder === holder)
-      await this.kv.delete(key);
+    if (!held) {
+      const cur = await this.kv.get(key).catch(() => void 0);
+      if (cur?.holder !== holder)
+        return;
+    }
+    await this.kv.delete(key);
   }
 };
 var RunStore = _RunStore;
@@ -9401,7 +9469,7 @@ async function onRequest(request, context) {
       await sleep(pollMs);
     }
   } finally {
-    await store.releaseLease("backend", holder).catch(() => void 0);
+    await store.releaseLease("backend", holder, Date.now() - started < LEASE_TTL_MS - 1e4).catch(() => void 0);
   }
   await cleanup();
   const tick = { passes, driven, calls: budget.used, ms: Date.now() - started, scheduled: fired.started.length };
