@@ -1940,6 +1940,9 @@ var ProvisioningError = class extends Error {
     this.name = "ProvisioningError";
   }
 };
+function isCanceledInfo(info) {
+  return /\bcancel+(ed|ation)\b|queue limit reached/i.test(info);
+}
 function jobError(item) {
   const info = item?.completionInfo;
   if (info !== void 0 && info !== null && info !== "")
@@ -2043,6 +2046,11 @@ var CriblApi = class {
       return toError(res);
     const body = await res.json();
     const status = body?.status ?? body?.items?.[0]?.status ?? "unknown";
+    if (status === "completed") {
+      const info = await this.call(this.job(id)).then(async (r) => r.ok ? jobError((await r.json())?.items?.[0]) : void 0).catch(() => void 0);
+      if (info && isCanceledInfo(info))
+        return { status: "canceled" };
+    }
     const provisioning = isTerminalJobStatus(status) ? void 0 : provisioningOf(body);
     return provisioning ? { status, provisioning } : { status };
   }
@@ -3744,9 +3752,11 @@ No run was involved.` };
   const ac = status === "completed" && run.arrivalCheck && run.arrivalCheck.state !== "pending" && run.arrivalCheck.state !== "running" ? run.arrivalCheck : void 0;
   const lake = ac ? `Lake arrival: ${describeArrival(ac)}` : "";
   const lakeBad = ac ? arrivalState(ac) === "fail" : false;
+  const held = heldText(run.alertsHeld);
   const body = [
     line2,
     ...lake ? [lake.replace(/[\r\n]+/g, " ").replace(/\{\{|\}\}/g, "")] : [],
+    ...held ? [held] : [],
     `Chunks: ${done} of ${leaves.length} done${failed ? `, ${failed} failed` : ""}.`,
     `Delivery: ${deliveryWord(run.config)}.`,
     `Run id: ${run.id}.`,
@@ -3754,6 +3764,12 @@ No run was involved.` };
   ].join("\n");
   const lakeShort = lakeBad ? " Some events are not in Lake yet: see the run's Validation tab." : "";
   return { message: `${ALERT_SUBJECT}: ${line2}${lakeShort}`, subject: `${ALERT_SUBJECT}: "${name}" ${word}${lakeBad ? ", events missing in Lake" : ""}`, body };
+}
+function heldText(h) {
+  const n3 = (h?.count ?? 0) - (h?.told ?? 0);
+  if (!h || n3 <= 0)
+    return void 0;
+  return `The alert limit held back ${n3} ${n3 === 1 ? "alert" : "alerts"} since ${new Date(h.first).toISOString().slice(0, 16).replace("T", " ")} UTC.`;
 }
 function alertTargets(targets) {
   const isBell = (t) => t.id === SYSTEM_MESSAGES_TARGET || t.type === "bulletin_message";
@@ -3778,7 +3794,45 @@ function normalizeRecipients(to) {
 function alertId(runId, nowMs, key) {
   return key ? `a${fnv(runId)}${fnv(key)}${fnv(`${runId}|${key}`)}` : `a${Math.floor(nowMs).toString(36)}${fnv(runId)}`;
 }
-var MAX_ALERTS_PER_HOUR = 20;
+var ALERT_LIMIT_DEFAULT = { count: 20, minutes: 60 };
+var ALERT_LIMIT_COUNT_RANGE = [1, 500];
+var ALERT_LIMIT_MINUTES_RANGE = [5, 10080];
+function alertLimit(alert) {
+  return {
+    count: clampInt(alert?.limit?.count, ALERT_LIMIT_COUNT_RANGE, ALERT_LIMIT_DEFAULT.count),
+    minutes: clampInt(alert?.limit?.minutes, ALERT_LIMIT_MINUTES_RANGE, ALERT_LIMIT_DEFAULT.minutes),
+    finishCounts: !!alert?.limit?.finishCounts
+  };
+}
+function windowText(minutes) {
+  const plural2 = (n3, w) => `${n3} ${w}${n3 === 1 ? "" : "s"}`;
+  if (minutes % 1440 === 0)
+    return plural2(minutes / 1440, "day");
+  if (minutes % 60 === 0)
+    return plural2(minutes / 60, "hour");
+  return plural2(minutes, "minute");
+}
+function anyWindow(minutes) {
+  return `any ${windowText(minutes).replace(/^1 /, "")}`;
+}
+function alertLimitText(l) {
+  return `at most ${l.count} ${l.count === 1 ? "alert" : "alerts"} in ${anyWindow(l.minutes)}${l.finishCounts ? ", the finish alert included" : "; the finish alert always goes out"}`;
+}
+function validateAlertLimit(limit) {
+  if (!limit)
+    return [];
+  const out = [];
+  const [cl, ch] = ALERT_LIMIT_COUNT_RANGE;
+  const [ml, mh] = ALERT_LIMIT_MINUTES_RANGE;
+  if (!Number.isInteger(limit.count) || limit.count < cl || limit.count > ch)
+    out.push(`The alert limit must be a whole number of alerts from ${cl} to ${ch}.`);
+  if (!Number.isInteger(limit.minutes) || limit.minutes < ml || limit.minutes > mh)
+    out.push(`The alert limit's time frame must be from ${ml} minutes to ${windowText(mh)}.`);
+  return out;
+}
+function alertCap(l, key) {
+  return key.startsWith("finish:") && !l.finishCounts ? Number.POSITIVE_INFINITY : l.count;
+}
 function alertSavedSearchId(alert) {
   return `${ALERT_SEARCH_PREFIX}${alert}`;
 }
@@ -4215,6 +4269,14 @@ async function createLakeDatasetLogged(run, deps, lakeId, id, create, descriptio
   }
   return r.created;
 }
+function noteCanceledOutside(run, now, what, jobId, reason, chunkId) {
+  if (reason && /queue limit reached|search queue (is )?full|too many (concurrent|queued) searches/i.test(reason))
+    return false;
+  if (!["running", "paused", "waiting_to_send"].includes(run.status))
+    return false;
+  run.canceledOutside ??= { at: now, jobId, what, ...reason ? { reason } : {}, ...chunkId ? { chunkId } : {} };
+  return true;
+}
 
 // shared/engine/chunks.ts
 async function pollChunks(run, deps) {
@@ -4311,6 +4373,8 @@ async function pollChunks(run, deps) {
           c.tries = (c.tries ?? 0) + 1;
         }
         throttle(run, c, now, run.chunks.filter((x) => x.status === "running" || x.status === "launching").length, reason);
+      } else if (status === "canceled" && noteCanceledOutside(run, now, run.config.delivery === "collect" ? "Collector job" : "search", c.jobId, failure.reason, c.id)) {
+        return;
       } else if (status === "canceled") {
         failAttempt(run, c, now, reason, false);
       } else if (retrySafe(run)) {
@@ -4997,7 +5061,9 @@ async function raiseProgressAlert(run, deps) {
     run.progressAlerted = { at: now, done, count, notified: r.ready.map((t) => t.id), ...r.problems.length ? { error: r.problems.join("; ") } : {} };
     if (r.ready.length)
       log(run, now, "info", `Progress digest ${count} queued for ${r.ready.map(describeTarget).join(", ")} (${ALERT_DELAY_TEXT}): ${message}`);
-    if (r.problems.length)
+    if (r.held)
+      log(run, now, "info", `Progress digest ${count} held back: ${heldReason(run)}.`);
+    else if (r.problems.length)
       log(run, now, "warn", `Could not send progress digest ${count} to ${r.problems.join("; ")}.`);
   } catch (e) {
     run.progressAlerted = { at: now, done, count, error: errMessage(e) };
@@ -5023,7 +5089,9 @@ async function raiseCacheAlert(run, deps) {
     run.cacheAlerted = { at: now, notified: r.ready.map((t) => t.id), ...r.problems.length ? { error: r.problems.join("; ") } : {} };
     if (r.ready.length)
       log(run, now, "info", `Cache-complete alert queued for ${r.ready.map(describeTarget).join(", ")} (${ALERT_DELAY_TEXT}).`);
-    if (r.problems.length)
+    if (r.held)
+      log(run, now, "info", `The cache-complete alert held back: ${heldReason(run)}.`);
+    else if (r.problems.length)
       log(run, now, "warn", `Could not send the cache-complete alert to ${r.problems.join("; ")}.`);
   } catch (e) {
     run.cacheAlerted = { at: now, error: errMessage(e) };
@@ -5061,17 +5129,21 @@ async function queueAlert(api, run, targets, nowMs, override, mark, once) {
   const savedId = alertSavedSearchId(alert);
   const fireAt = alertFireAt(nowMs);
   const fail = (why) => ({ ready: [], problems: [why], alert, savedId, fireAt });
+  const lim = alertLimit(run.config.alert);
   if (once?.claim) {
     let c;
     try {
-      c = await once.claim(run.id, once.key, nowMs);
+      c = await once.claim(run.id, once.key, nowMs, { max: alertCap(lim, once.key), windowMs: lim.minutes * 6e4 });
     } catch (e) {
       return fail(`recording the alert before sending it, so it was not sent (it could otherwise go out twice): ${errMessage(e)}`);
     }
     if (c === "seen")
       return { ready: alertTargets(targets), problems: [], alert, savedId, fireAt, repeat: true };
-    if (c === "cap")
-      return fail(`this run already sent ${MAX_ALERTS_PER_HOUR} alerts in the last hour, so no more are sent for now`);
+    if (c === "cap") {
+      const h = run.alertsHeld;
+      run.alertsHeld = { count: (h?.count ?? 0) + 1, first: h?.first ?? nowMs, last: nowMs };
+      return { ...fail(`the alert limit (${lim.count} in ${anyWindow(lim.minutes)}) was reached, so it was held back. Change the limit under Alerts`), held: true };
+    }
   }
   await mark?.([savedId], nowMs).catch(() => void 0);
   await api.createDataset(ALERTS_LAKE, ALERTS_DATASET, ALERTS_RETENTION_DAYS, "Search Splitter run alerts, read by the search_splitter_alert_* saved searches.");
@@ -5097,6 +5169,8 @@ async function queueAlert(api, run, targets, nowMs, override, mark, once) {
       problems.push(`${describeTarget(t)}: ${errMessage(e)}${notifyHint(e)}`);
     }
   }
+  if (ready2.length && run.alertsHeld)
+    run.alertsHeld.told = run.alertsHeld.count;
   return { ready: ready2, problems, alert, savedId, fireAt };
 }
 async function notifyTargets(run, targets, deps, now) {
@@ -5123,8 +5197,13 @@ async function notifyTargets(run, targets, deps, now) {
   };
   if (ready2.length)
     log(run, now, "info", `Alert queued for ${ready2.map(describeTarget).join(", ")}. Cribl runs the alert search ${r.savedId} at ${new Date(r.fireAt).toISOString().slice(11, 16)} UTC and notifies ${ready2.length === 1 ? "it" : "them"} then (${ALERT_DELAY_TEXT}).`);
-  if (problems.length)
+  if (r.held)
+    log(run, now, "info", `The finish alert held back: ${heldReason(run)}. It is still shown on the Runs page.`);
+  else if (problems.length)
     log(run, now, "warn", `Could not alert ${problems.join("; ")}. The alert is still shown on the Runs page.`);
+}
+function heldReason(run) {
+  return `the alert limit is ${alertLimitText(alertLimit(run.config.alert))}, and it was reached. Change it under Alerts on New run, or with Send alert`;
 }
 function notifyHint(e) {
   return e instanceof ApiError && e.status === 403 ? " (the app needs the saved-search and notification grants in config/policies.yml, and notification targets need a license that includes them)" : "";
@@ -5227,7 +5306,9 @@ async function resendAlert(run, deps) {
     };
     if (r.ready.length)
       log(run, now, "info", `Alert sent again${req.by ? ` for ${req.by}` : ""}: queued for ${r.ready.map(describeTarget).join(", ")}. Cribl runs the alert search ${r.savedId} at ${new Date(r.fireAt).toISOString().slice(11, 16)} UTC (${ALERT_DELAY_TEXT}).`);
-    if (r.problems.length)
+    if (r.held)
+      log(run, now, "info", `Sending the alert again held back: ${heldReason(run)}.`);
+    else if (r.problems.length)
       log(run, now, "warn", `Could not send the alert again to ${r.problems.join("; ")}.`);
   } catch (e) {
     log(run, now, "warn", `Could not send the alert again: ${errMessage(e)}${notifyHint(e)}.`);
@@ -5764,6 +5845,8 @@ async function checkCounts(run, deps) {
     delete k.jobId;
     if (status !== "completed") {
       const reason = await deps.api.jobFailureReason(jobId).catch(() => void 0) ?? `The count search ${status}.`;
+      if (status === "canceled" && noteCanceledOutside(run, now, "count search", jobId, reason))
+        return;
       if (isQueueFull(reason))
         k.tries = Math.max(0, (k.tries ?? 1) - 1);
       k.error = reason;
@@ -5852,7 +5935,10 @@ async function settleCount(run, deps, query, what) {
   const jobId = cache.verifyJobId;
   delete cache.verifyJobId;
   if (status !== "completed") {
-    verifyFailedOrWait(run, now, await deps.api.jobFailureReason(jobId) ?? `The count search ${status}.`);
+    const reason = await deps.api.jobFailureReason(jobId);
+    if (status === "canceled" && noteCanceledOutside(run, now, "cache count search", jobId, reason))
+      return void 0;
+    verifyFailedOrWait(run, now, reason ?? `The count search ${status}.`);
     return void 0;
   }
   const { rows } = await deps.api.results(jobId, 1e4);
@@ -6136,6 +6222,8 @@ async function sendAndCleanup(run, deps) {
       return;
     if (status !== "completed") {
       const reason = await deps.api.jobFailureReason(cache.sendJobId) ?? `The send search ${status}.`;
+      if (status === "canceled" && noteCanceledOutside(run, now, "send search", cache.sendJobId, reason))
+        return;
       return sendFailed(run, now, permissionHint(reason) ?? reason);
     }
     const m = await deps.api.sendMetrics(cache.sendJobId);
@@ -6293,6 +6381,8 @@ async function deliverAll(run, deps) {
     const d = byId.get(b.dest);
     if (status !== "completed") {
       const reason = await deps.api.jobFailureReason(b.jobId) ?? `The delivery search ${status}.`;
+      if (status === "canceled" && noteCanceledOutside(run, now, `delivery search (batch ${b.n})`, b.jobId, reason))
+        return;
       failBatch(b, now, permissionHint(reason) ?? reason);
       log(run, now, "warn", `Batch ${b.n} to ${describeDestination(d)} failed: ${b.error}`);
       continue;
@@ -6557,7 +6647,9 @@ async function markRestoreReady(run, deps, by) {
     st.alerted = { at: now, notified: r.ready.map((t) => t.id), ...r.problems.length ? { error: r.problems.join("; ") } : {} };
     if (r.ready.length)
       log(run, now, "info", `Restore-ready alert queued for ${r.ready.map(describeTarget).join(", ")} (${ALERT_DELAY_TEXT}).`);
-    if (r.problems.length)
+    if (r.held)
+      log(run, now, "info", `The restore-ready alert held back: ${heldReason(run)}.`);
+    else if (r.problems.length)
       log(run, now, "warn", `Could not send the restore-ready alert to ${r.problems.join("; ")}.`);
   } catch (e) {
     st.alerted = { at: now, error: errMessage(e) };
@@ -6673,6 +6765,75 @@ async function clearRestore(run, deps) {
   }
   st.cleared = { at: now, ...problems.length ? { error: problems.join("; ") } : {} };
   log(run, now, problems.length ? "warn" : "info", problems.length ? `Clear restore: Splunk didn't take it for ${problems.join("; ")}. Clear it in Splunk Web.` : `Clear restore sent for ${list(rc.indexes)}. Splunk clears it in the background; check Settings \u203A Indexes \u203A Restore.`);
+}
+
+// shared/engine/stop.ts
+async function stopRun(run, deps, now, message) {
+  const cancel = async (id) => {
+    if (deps.canSpend && !deps.canSpend(1))
+      rememberCancel(run, id, now);
+    else if (!await deps.api.cancelJob(id))
+      rememberCancel(run, id, now);
+  };
+  for (const c of run.chunks) {
+    if (c.jobId && (c.status === "running" || c.status === "launching"))
+      await cancel(c.jobId);
+    if (!isChunkTerminal(c)) {
+      c.status = "canceled";
+      c.completedAt = now;
+      delete c.notBefore;
+    }
+  }
+  if (run.cache) {
+    if (run.cache.verifyJobId)
+      await cancel(run.cache.verifyJobId);
+    if (run.cache.send === "running" && run.cache.sendJobId)
+      await cancel(run.cache.sendJobId);
+    for (const b of run.cache.deliveries ?? []) {
+      if (b.status !== "running")
+        continue;
+      if (b.jobId)
+        await cancel(b.jobId);
+      failBatch(b, now, "Canceled while delivering. Some events may already have been delivered.");
+    }
+    if (run.cache.verify === "running")
+      run.cache.verify = "pending";
+    if (run.cache.send === "running") {
+      run.cache.send = "failed";
+      run.cache.error = "Canceled while sending. Some events may already have been delivered.";
+    }
+    delete run.cache.verifyJobId;
+    run.cache.sendRequested = false;
+  }
+  for (const c of run.chunks)
+    if (c.check?.jobId) {
+      await cancel(c.check.jobId);
+      delete c.check.jobId;
+    }
+  if (run.countCheck && (run.countCheck.state === "pending" || run.countCheck.state === "running")) {
+    run.countCheck.state = "skipped";
+    run.countCheck.finishedAt = now;
+  }
+  run.status = "canceled";
+  run.finishedAt = now;
+  const left = run.pendingCancels?.length ?? 0;
+  log(run, now, "info", `${message}${left ? ` ${left} ${left === 1 ? "search" : "searches"} could not be canceled yet; the engine keeps trying.` : ""}`);
+}
+function placeOf(run) {
+  return run.config.delivery === "collect" ? `Cribl Stream (Worker Group ${run.config.collect?.group ?? "?"})` : "Cribl Search";
+}
+async function stopCanceledOutside(run, deps, now, o) {
+  const chunk = o.chunkId ? run.chunks.find((c) => c.id === o.chunkId) : void 0;
+  if (chunk) {
+    if (chunk.jobId)
+      chunk.lastJobId = chunk.jobId;
+    delete chunk.jobId;
+    chunk.status = "canceled";
+    chunk.completedAt = now;
+    chunk.error = `Canceled in ${placeOf(run)}${o.reason ? ` (${o.reason.replace(/\.$/, "")})` : ""}.`;
+  }
+  const partial = run.config.delivery === "direct" || run.config.delivery === "collect" || run.config.delivery === "export" ? " What it sent before the cancel stays where it went." : "";
+  await stopRun(run, deps, now, `Stopped: ${o.what} ${o.jobId} was canceled in ${placeOf(run)}, so the run stopped too instead of failing.${partial} Use Retry to run what didn't finish.`);
 }
 
 // shared/engine/stream.ts
@@ -7154,7 +7315,9 @@ async function watchRouting(run, deps) {
       const r = await queueAlert(deps.api, run, notify, now, { status: running ? "paused" : "on hold", message: `"${run.config.name}" ${running ? "paused" : "on hold"}: ${problem}.` }, deps.markAlertSearches, { key: `stream:${s.group}:${run.log.filter((l) => /^(Paused|Delivery on hold): /.test(l.message)).length}`, claim: deps.claimAlert }).catch((e) => ({ ready: [], problems: [errMessage(e)] }));
       if (r.ready.length)
         log(run, now, "info", `Alert queued for ${r.ready.map((t) => t.id).join(", ")}.`);
-      if (r.problems.length)
+      if ("held" in r && r.held)
+        log(run, now, "info", `The alert held back: ${heldReason(run)}.`);
+      else if (r.problems.length)
         log(run, now, "warn", `Could not alert ${r.problems.join("; ")}.`);
     }
   }
@@ -7222,6 +7385,8 @@ async function stepRun(input, deps) {
       if (run.status === "running" && run.cache && newEngineDestinations(run.config.lake?.destinations).length)
         await requestDestinationEngines(run, deps);
       await pollChunks(run, jobs);
+      if (await stoppedOutside(run, jobs))
+        return finishAfterAlert(run, before, now, deps);
       if (run.status === "running" || run.status === "paused") {
         const note2 = await trackSearchLoad(run, deps.now(), deps.api, deps.canSpend);
         if (note2)
@@ -7257,6 +7422,8 @@ async function stepRun(input, deps) {
         }
       }
     }
+    if (await stoppedOutside(run, jobs))
+      return finishAfterAlert(run, before, now, deps);
     if (cacheAlertDue(run))
       await raiseCacheAlert(run, deps);
     if (run.status === "waiting_to_send" && run.cache?.sendRequested) {
@@ -7265,6 +7432,8 @@ async function stepRun(input, deps) {
         await deliverAll(run, deps);
       } else
         await sendAndCleanup(run, deps);
+      if (await stoppedOutside(run, jobs))
+        return finishAfterAlert(run, before, now, deps);
     }
     if (TERMINAL.has(run.status))
       scheduleArrival(run, deps.now());
@@ -7292,6 +7461,17 @@ async function stepRun(input, deps) {
   }
   await postStageMessage(run, deps).catch(() => void 0);
   return finish(run, before, now, deps);
+}
+async function stoppedOutside(run, deps) {
+  if (!run.canceledOutside)
+    return false;
+  const o = run.canceledOutside;
+  delete run.canceledOutside;
+  if (TERMINAL.has(run.status))
+    return false;
+  run.stoppedOutside = o;
+  await stopCanceledOutside(run, deps, deps.now(), o);
+  return true;
 }
 async function finishAfterAlert(run, before, now, deps) {
   if (TERMINAL.has(run.status))
@@ -7842,6 +8022,7 @@ function validateSetup(config, settings) {
   }
   for (const e of validateNotify(config.alert?.notify))
     errors.push(`Alert: ${e}`);
+  errors.push(...validateAlertLimit(config.alert?.limit));
   step = 1;
   if (config.maxResults !== void 0 && !(Number.isInteger(config.maxResults) && config.maxResults >= 1 && config.maxResults <= 1e7)) {
     errors.push("The results limit must be a whole number from 1 to 10,000,000.");
@@ -8321,14 +8502,14 @@ var _RunStore = class {
    * The alert ledger, kept apart from the run so it holds even when the run can't be saved:
    * `alertsent/<runId>/<key>@<ms>`, written before an alert is sent. One list and one write.
    */
-  async claimAlert(runId, key, at, maxPerHour) {
+  async claimAlert(runId, key, at, max, windowMs = 36e5) {
     const prefix = `${ALERT_LEDGER_PREFIX}${runId}/`;
     const keys = await this.kv.keys(prefix);
     const safe2 = key.replace(/[^\w:.-]/g, "_");
     if (keys.some((k) => k.slice(prefix.length).replace(/@\d+$/, "") === safe2))
       return "seen";
-    const recent = keys.filter((k) => at - Number(k.match(/@(\d+)$/)?.[1] ?? 0) < 36e5).length;
-    if (recent >= maxPerHour)
+    const recent = keys.filter((k) => at - Number(k.match(/@(\d+)$/)?.[1] ?? 0) < windowMs).length;
+    if (recent >= max)
       return "cap";
     await this.kv.put(`${prefix}${safe2}@${at}`, { at });
     return "new";
@@ -8518,45 +8699,7 @@ async function applyCommand(input, cmd, deps) {
   const wasActive = needsEngine(run);
   switch (cmd.type) {
     case "stop": {
-      const cancel = async (id) => {
-        if (deps.canSpend && !deps.canSpend(1))
-          rememberCancel(run, id, now);
-        else if (!await deps.api.cancelJob(id))
-          rememberCancel(run, id, now);
-      };
-      for (const c of run.chunks) {
-        if (c.jobId && (c.status === "running" || c.status === "launching"))
-          await cancel(c.jobId);
-        if (!isChunkTerminal(c)) {
-          c.status = "canceled";
-          c.completedAt = now;
-          delete c.notBefore;
-        }
-      }
-      if (run.cache) {
-        if (run.cache.verifyJobId)
-          await cancel(run.cache.verifyJobId);
-        if (run.cache.send === "running" && run.cache.sendJobId)
-          await cancel(run.cache.sendJobId);
-        for (const b of run.cache.deliveries ?? []) {
-          if (b.status !== "running")
-            continue;
-          if (b.jobId)
-            await cancel(b.jobId);
-          failBatch(b, now, "Canceled while delivering. Some events may already have been delivered.");
-        }
-        if (run.cache.verify === "running")
-          run.cache.verify = "pending";
-        if (run.cache.send === "running") {
-          run.cache.send = "failed";
-          run.cache.error = "Canceled while sending. Some events may already have been delivered.";
-        }
-        delete run.cache.verifyJobId;
-        run.cache.sendRequested = false;
-      }
-      run.status = "canceled";
-      run.finishedAt = now;
-      log(run, now, "info", `Stopped by ${cmd.by ?? "user"}.${run.pendingCancels?.length ? ` ${run.pendingCancels.length} ${run.pendingCancels.length === 1 ? "search" : "searches"} could not be canceled yet; the engine keeps trying.` : ""}`);
+      await stopRun(run, deps, now, `Stopped by ${cmd.by ?? "user"}.`);
       break;
     }
     case "pause": {
@@ -8617,6 +8760,8 @@ async function applyCommand(input, cmd, deps) {
       break;
     }
     case "retry": {
+      delete run.stoppedOutside;
+      delete run.canceledOutside;
       if (run.restore?.state === "failed")
         run.restore = { state: "waiting", since: now, checks: 0 };
       if (run.collect?.state === "failed")
@@ -8750,6 +8895,19 @@ async function applyCommand(input, cmd, deps) {
       log(run, now, "info", `${cmd.by ?? "Someone"} asked to send the alert again, to ${notify.map((t) => t.id).join(", ")}.`);
       break;
     }
+    case "alertLimit": {
+      const lim = cmd.alertLimit ?? void 0;
+      if (validateAlertLimit(lim).length)
+        break;
+      const alert = { ...run.config.alert ?? { events: [] } };
+      if (lim)
+        alert.limit = { count: lim.count, minutes: lim.minutes, ...lim.finishCounts ? { finishCounts: true } : {} };
+      else
+        delete alert.limit;
+      run.config = { ...run.config, alert };
+      log(run, now, "info", `${cmd.by ?? "Someone"} set the alert limit to ${alertLimitText(alertLimit(alert))}${lim ? "" : " (the default)"}.`);
+      break;
+    }
     case "cleanupStream": {
       if (!TERMINAL.has(run.status))
         break;
@@ -8864,7 +9022,7 @@ async function driveRun(runId, opts) {
     canSpend: opts.canSpend,
     checkpoint: (r) => opts.store.kv.put(`runs/doc/${r.id}`, r),
     markAlertSearches: (ids, at) => markAlertSearches(opts.store.kv, ids, at),
-    claimAlert: (rid, key, at) => opts.store.claimAlert(rid, key, at, MAX_ALERTS_PER_HOUR),
+    claimAlert: (rid, key, at, limit) => opts.store.claimAlert(rid, key, at, limit.max, limit.windowMs),
     routeInUse: (routeId, except) => opts.store.runsUsingRoute(routeId, except),
     lock: async (name, ttlMs) => {
       const holder = `${opts.engine}:${runId}:${now()}`;
