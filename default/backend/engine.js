@@ -122,6 +122,112 @@ async function trackStreamPressure(run, now, api, inFlight, canSpend) {
   return notes;
 }
 
+// shared/collectSetup.ts
+var TOKEN = /\$\{/;
+function splitBucketTemplate(template, path, region) {
+  const t = template.trim().replace(/^s3:\/\//, "");
+  const slash = t.indexOf("/");
+  const bucket = slash < 0 ? t : t.slice(0, slash);
+  if (!bucket || TOKEN.test(bucket))
+    return void 0;
+  const rest = path?.trim() ? path.trim() : slash < 0 ? "" : t.slice(slash + 1);
+  const clean = rest.replace(/^\/+/, "");
+  return { bucket, path: clean ? `/${clean}` : "", ...region ? { region } : {} };
+}
+function providerAuth(provider) {
+  if (!provider)
+    return { kind: "unknown" };
+  const method = String(provider.awsAuthenticationMethod ?? "auto");
+  const arn = typeof provider.assumeRoleArn === "string" ? provider.assumeRoleArn.trim() : "";
+  const ext = typeof provider.assumeRoleExternalId === "string" ? provider.assumeRoleExternalId.trim() : "";
+  const base = method === "manual" || method === "secret" ? "keys" : "auto";
+  if (provider.enableAssumeRole !== false && arn)
+    return { kind: "role", roleArn: arn, ...ext ? { externalId: ext } : {}, base };
+  return base === "keys" ? { kind: "keys" } : { kind: "auto" };
+}
+function searchS3Source(dataset, provider) {
+  const notes = [];
+  const locations = [];
+  const add = (bucket, path, region, scheme, filters) => {
+    if (typeof bucket !== "string" || !bucket)
+      return;
+    const loc = splitBucketTemplate(bucket, typeof path === "string" ? path : void 0, typeof region === "string" ? region : typeof provider?.region === "string" ? provider.region : void 0);
+    if (!loc) {
+      notes.push(`The bucket name in "${bucket}" is itself a template; a Stream S3 Collector reads one bucket, so choose it under An S3 bucket instead.`);
+      return;
+    }
+    const fs = Array.isArray(filters) ? filters : [];
+    const splunk = scheme === "ddss" || fs.some((f) => /splunk_journal/i.test(f.dataTypeId ?? "") || /journal\.zst/i.test(f.filter ?? ""));
+    const narrow = fs.map((f) => f.filter).filter((f) => !!f && f !== "**" && f !== "*");
+    if (narrow.length && !splunk)
+      notes.push(`Cribl Search reads only the files matching ${narrow.join(", ")} under s3://${loc.bucket}${loc.path}; the Collector reads every file under its path, so narrow the path if other files sit there.`);
+    if (splunk)
+      notes.push(`${loc.bucket} is partitioned as Splunk DDSS (Splunk journal files). Cribl Search reads them with its Splunk journal datatype; check that the Stream Collector's Event Breakers can read them with Check access and a short run first.`);
+    if (!locations.some((l) => l.bucket === loc.bucket && l.path === loc.path))
+      locations.push(loc);
+  };
+  const paths = Array.isArray(dataset.paths) ? dataset.paths : [];
+  for (const p of paths)
+    add(p.bucket, p.path, p.region, p.partitioningScheme, p.filters);
+  if (!paths.length)
+    add(dataset.bucket, dataset.path, dataset.region, dataset.partitioningScheme);
+  for (const p of Array.isArray(dataset.extraPaths) ? dataset.extraPaths : [])
+    add(p.bucket, p.path, p.region ?? dataset.region);
+  const auth = providerAuth(provider);
+  if (auth.kind === "keys")
+    notes.push("Its provider signs in with access keys, which the app never copies (Cribl hides them anyway). Save an S3 Collector with the keys, or a secret, in Stream, then choose A saved Collector.");
+  if (auth.kind === "role" && auth.base === "keys")
+    notes.push("Its provider assumes the role with access keys as the base sign-in. Cribl-managed Workers use their own AWS role as the base instead, so the role must trust the Worker Group (see the trust policy step).");
+  const types = [...new Set(paths.flatMap((p) => (Array.isArray(p.filters) ? p.filters : []).map((f) => f.dataTypeId).filter((d) => !!d)))];
+  const rulesets = Array.isArray(dataset.breakerRulesets) ? dataset.breakerRulesets.filter((r) => typeof r === "string") : [];
+  if (types.length)
+    notes.push(`Search's Datatypes (${types.join(", ")}) don't carry over: the Collector breaks events with Stream's Event Breakers (Cribl's defaults handle JSON, CSV and most logs). Check a short run's events before a long one.`);
+  return { datasetId: String(dataset.id ?? ""), provider: typeof dataset.provider === "string" ? dataset.provider : void 0, locations, auth, rulesets: types.length ? [] : rulesets, notes };
+}
+function identityFromEnv(env) {
+  if (!env)
+    return {};
+  const cfg = String(env.CRIBL_CLOUD_TENANT_CONFIG ?? "");
+  const m = cfg.match(/^s3:\/\/[^/]+\/(\d{12})\/[^/]+\/([^/]+)/);
+  const account = typeof env.ACCOUNTID === "string" && /^\d{12}$/.test(env.ACCOUNTID) ? env.ACCOUNTID : m?.[1];
+  const workspace = typeof env.CRIBL_WORKSPACE_NAME === "string" && env.CRIBL_WORKSPACE_NAME ? env.CRIBL_WORKSPACE_NAME : m?.[2];
+  return { ...account ? { account } : {}, ...workspace ? { workspace } : {} };
+}
+var ROLE_ARN = /^arn:aws[a-z-]*:iam::\d{12}:role\/[\w+=,.@/-]+$/;
+var EXTERNAL_ID = /^[\w+=,.@:/-]{2,1224}$/;
+function savedS3(job) {
+  const c = job?.collector;
+  if (c?.type !== "s3" || !c.conf)
+    return void 0;
+  const s = (k) => typeof c.conf[k] === "string" && c.conf[k] ? String(c.conf[k]) : void 0;
+  const bucket = s("bucket")?.replace(/^(['"`])(.*)\1$/, "$2");
+  return { bucket, path: s("path"), region: s("region"), method: s("awsAuthenticationMethod") ?? "auto", roleArn: c.conf.enableAssumeRole ? s("assumeRoleArn") : void 0, externalId: c.conf.enableAssumeRole ? s("assumeRoleExternalId") : void 0 };
+}
+function principalFromError(message) {
+  const m = message?.match(/arn:(aws[a-z-]*):sts::(\d{12}):assumed-role\/([\w+=,.@-]+)\//);
+  return m ? `arn:${m[1]}:iam::${m[2]}:role/${m[3]}` : void 0;
+}
+function collectErrorAdvice(message, ctx = {}) {
+  if (!message)
+    return void 0;
+  const m = message;
+  if (/not authorized to perform:?\s*sts:AssumeRole|AssumeRole.*(denied|not authorized)|sts:AssumeRole/i.test(m)) {
+    const who = principalFromError(m);
+    return `AWS refused to let ${ctx.group ? `${ctx.group}'s Workers` : "the Workers"}${who ? ` (${who})` : ""} assume ${ctx.roleArn ?? "the role"}: add ${who ?? "the Worker Group's ARN (Cribl.Cloud, Access > Trust)"} to the role's trust policy, with the same External ID. New run's Collector setup shows the statement.`;
+  }
+  if (/kms|KMS\.|decrypt/i.test(m))
+    return "The objects are KMS-encrypted: allow kms:Decrypt on that key for the role, and in the key's policy.";
+  if (/NoSuchBucket|bucket does not exist/i.test(m))
+    return `There is no bucket ${ctx.bucket ?? "by that name"}: check the name.`;
+  if (/PermanentRedirect|AuthorizationHeaderMalformed|wrong region|region .* is wrong|\b301\b/i.test(m))
+    return "The bucket is in another region: set the Collector's region to the bucket's.";
+  if (/InvalidAccessKeyId|SignatureDoesNotMatch|ExpiredToken|Could not load credentials|Missing credentials|CredentialsError/i.test(m))
+    return "The Workers have no usable AWS sign-in: on Azure-based or hybrid groups without an AWS identity, save the Collector with access keys (or a secret) in Stream; for keys, check they are current.";
+  if (/AccessDenied|Access Denied|\b403\b|Forbidden/i.test(m))
+    return `AWS denied reading ${ctx.bucket ? `s3://${ctx.bucket}` : "the bucket"}: the role${ctx.roleArn ? ` ${ctx.roleArn}` : ""} (or a bucket policy) must allow s3:ListBucket on the bucket and s3:GetObject on the objects. New run's Collector setup shows the policy.`;
+  return void 0;
+}
+
 // shared/collect.ts
 var COLLECTOR_PREFIX = "search_splitter_";
 function collectorId(source) {
@@ -140,7 +246,7 @@ function buildCollector(source, description) {
       ...source.region ? { region: source.region } : {},
       // The Workers' own IAM role (auto); with an ARN, Stream assumes that role on top of it.
       awsAuthenticationMethod: "auto",
-      ...source.assumeRoleArn ? { enableAssumeRole: true, assumeRoleArn: source.assumeRoleArn } : {},
+      ...source.assumeRoleArn ? { enableAssumeRole: true, assumeRoleArn: source.assumeRoleArn, ...source.externalId ? { assumeRoleExternalId: source.externalId } : {}, durationSeconds: 3600 } : {},
       recurse: true
     },
     destructive: false
@@ -157,7 +263,7 @@ function buildCollector(source, description) {
     streamtags: ["search_splitter"],
     workerAffinity: false,
     collector,
-    input: { type: "collection", staleChannelFlushMs: 1e4, sendToRoutes: true, preprocess: { disabled: true }, throttleRatePerSec: "0" }
+    input: { type: "collection", staleChannelFlushMs: 1e4, sendToRoutes: true, preprocess: { disabled: true }, throttleRatePerSec: "0", ...source.kind === "s3" && source.breakerRulesets?.length ? { breakerRulesets: source.breakerRulesets } : {} }
   };
 }
 function sameCollector(have, want) {
@@ -165,9 +271,10 @@ function sameCollector(have, want) {
   const b = want.collector;
   if (!a || a.type !== b.type)
     return false;
-  return Object.entries(b.conf).every(([k, v]) => JSON.stringify(a.conf?.[k]) === JSON.stringify(v));
+  const rules = (j) => JSON.stringify(j?.input?.breakerRulesets ?? []);
+  return Object.entries(b.conf).every(([k, v]) => JSON.stringify(a.conf?.[k]) === JSON.stringify(v)) && rules(have) === rules(want);
 }
-function runBody(job, cfg, earliest, latest) {
+function runBody(job, cfg, earliest, latest, mode = "run") {
   const { history: _h, savedState: _s, ...rest } = job;
   const input = { ...job.input };
   if (cfg.output) {
@@ -175,10 +282,14 @@ function runBody(job, cfg, earliest, latest) {
     input.output = cfg.output;
     input.pipeline = cfg.pipeline ?? "passthru";
   }
-  return { ...rest, input, run: { ...job.run, mode: "run", timeRangeType: "absolute", earliest, latest } };
+  return { ...rest, input, run: { ...job.run, mode, timeRangeType: "absolute", earliest, latest } };
 }
 function readCollectStats(stats) {
   const out = {};
+  const n3 = (k) => typeof stats?.[k] === "number" ? stats[k] : void 0;
+  out.events = n3("collectedEvents");
+  out.bytes = n3("collectedBytes");
+  out.discovered = n3("totalResults");
   const walk = (o, path) => {
     if (!o || typeof o !== "object")
       return;
@@ -189,11 +300,16 @@ function readCollectStats(stats) {
           out.events = v;
         if (out.bytes === void 0 && /bytes/.test(name) && !/discover|fail|drop/.test(name))
           out.bytes = v;
+        if (out.discovered === void 0 && /discover|result/.test(name) && !/complete|bytes|fail|event/.test(name))
+          out.discovered = v;
       } else if (k !== "state" && k !== "tasks")
         walk(v, `${name}.`);
     }
   };
   walk(stats, "");
+  for (const k of ["events", "bytes", "discovered"])
+    if (out[k] === void 0)
+      delete out[k];
   return out;
 }
 function collectStatus(info) {
@@ -210,7 +326,6 @@ function collectStatus(info) {
   }
 }
 var isJobsFile = (path) => /(^|\/)jobs\.yml$/.test(path);
-var ROLE_ARN = /^arn:aws[a-z-]*:iam::\d{12}:role\/[\w+=,.@/-]+$/;
 var BUCKET = /^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$/;
 function validateCollect(cfg) {
   if (!cfg)
@@ -224,10 +339,16 @@ function validateCollect(cfg) {
   if (s.kind === "lake" && !s.dataset.trim())
     out.push("Stream Replay: choose the Cribl Lake dataset to replay.");
   if (s.kind === "s3") {
-    if (!BUCKET.test(s.bucket.trim()))
+    if (s.fromDataset === "")
+      out.push("Stream Replay: choose the Cribl Search dataset to copy the bucket from.");
+    else if (!BUCKET.test(s.bucket.trim()))
       out.push("Stream Replay: enter the S3 bucket name (3 to 63 lowercase letters, numbers, dots or hyphens).");
     if (s.assumeRoleArn?.trim() && !ROLE_ARN.test(s.assumeRoleArn.trim()))
       out.push("Stream Replay: the role to assume must be an IAM role ARN, like arn:aws:iam::123456789012:role/replay.");
+    if (s.externalId?.trim() && !EXTERNAL_ID.test(s.externalId.trim()))
+      out.push("Stream Replay: the External ID can only use letters, numbers and + = , . @ : / - _ (2 to 1,224 characters).");
+    if (s.externalId?.trim() && !s.assumeRoleArn?.trim())
+      out.push("Stream Replay: an External ID goes with a role to assume; give the role too.");
   }
   return out;
 }
@@ -1853,6 +1974,34 @@ function toJobInfo(item) {
     raw: item
   };
 }
+function taskErrorText(body) {
+  const items = [];
+  const take = (v) => {
+    if (!v || typeof v !== "object")
+      return;
+    const o = v;
+    if (Array.isArray(o.items))
+      items.push(...o.items);
+    else
+      items.push(v);
+  };
+  try {
+    take(JSON.parse(body));
+  } catch {
+    for (const line2 of body.split("\n")) {
+      try {
+        if (line2.trim())
+          take(JSON.parse(line2));
+      } catch {
+      }
+    }
+  }
+  const msgs = [...new Set(items.map((e) => (typeof e.error?.reason === "string" ? e.error.reason : e.error?.reason?.message) ?? e.error?.message).filter((m) => !!m).map(trimAwsLink))];
+  return msgs.length ? msgs.slice(0, 3).join("; ") : void 0;
+}
+function trimAwsLink(m) {
+  return m.replace(/\.?\s*Go to https:\/\/\S+ for complete details, or call the GetRequestAuthorizationDetails API with the following authorization id: (\S+)/, " (AWS authorization id $1)").trim();
+}
 var CriblApi = class {
   constructor(fetchFn, base, budget) {
     this.fetchFn = fetchFn;
@@ -2305,9 +2454,98 @@ var CriblApi = class {
     const res = await this.call(this.gp(group, `/jobs/${encodeURIComponent(id)}/errors`)).catch(() => void 0);
     if (!res?.ok)
       return void 0;
-    const items = (await res.json())?.items ?? [];
-    const msgs = [...new Set(items.map((e) => e.error?.reason?.message ?? e.error?.message).filter(Boolean))];
-    return msgs.length ? msgs.slice(0, 3).join("; ") : void 0;
+    return taskErrorText(await res.text());
+  }
+  /** A Worker Group's cloud and Workers, for the Collector setup guide (shared/collectSetup.ts). */
+  async groupCloud(group) {
+    const [gr, wr] = await Promise.all([this.call("/products/stream/groups"), this.call("/master/workers")]);
+    if (!gr.ok)
+      return toError(gr);
+    const g = ((await gr.json())?.items ?? []).find((x) => x.id === group);
+    if (!g)
+      return void 0;
+    const workers = wr.ok ? ((await wr.json())?.items ?? []).filter((w) => w.group === group && !w.disconnected && w.status !== "shutting down").length : 0;
+    return { provider: typeof g.cloud?.provider === "string" ? g.cloud.provider : void 0, region: typeof g.cloud?.region === "string" ? g.cloud.region : void 0, onPrem: g.onPrem === true, provisioned: typeof g.provisioned === "boolean" ? g.provisioned : void 0, workers };
+  }
+  /** Cribl's AWS account and the workspace name, read from a Cribl-managed Worker's env (shared/collectSetup.ts). */
+  async cloudIdentity() {
+    const res = await this.call("/master/workers");
+    if (!res.ok)
+      return toError(res);
+    for (const w of (await res.json())?.items ?? []) {
+      const id = identityFromEnv(w.info?.env);
+      if (id.account && id.workspace)
+        return id;
+    }
+    return {};
+  }
+  /** A Worker Group's Event Breaker ruleset ids. */
+  async streamBreakerRulesets(group) {
+    const res = await this.call(this.gp(group, "/lib/breakers"));
+    if (!res.ok)
+      return toError(res);
+    return ((await res.json())?.items ?? []).map((b) => String(b.id ?? "")).filter(Boolean);
+  }
+  /** Cribl Search's S3 datasets as Cribl returns them (bucket templates, paths, regions). */
+  async searchS3Datasets() {
+    const res = await this.call(`/m/${SEARCH_GROUP}/search/datasets`);
+    if (!res.ok)
+      return toError(res);
+    return ((await res.json())?.items ?? []).filter((d) => d.type === "s3" && typeof d.id === "string").sort((a, b) => String(a.id).localeCompare(String(b.id)));
+  }
+  /** A Search S3 dataset read into Collector settings. Only the provider's role ARN and External ID are kept: never keys. */
+  async searchS3Source(dataset) {
+    let provider;
+    if (typeof dataset.provider === "string" && dataset.provider) {
+      const res = await this.call(`/m/${SEARCH_GROUP}/search/dataset-providers/${encodeURIComponent(dataset.provider)}`);
+      if (res.ok) {
+        const b = await res.json();
+        const raw = b?.items?.[0] ?? b;
+        provider = { awsAuthenticationMethod: raw.awsAuthenticationMethod, enableAssumeRole: raw.enableAssumeRole, assumeRoleArn: raw.assumeRoleArn, assumeRoleExternalId: raw.assumeRoleExternalId, region: raw.region };
+      }
+    }
+    return searchS3Source(dataset, provider);
+  }
+  /**
+   * Check access: a list-only run of a Collector over [earliest, latest), which discovers files and
+   * collects nothing. `job` is the saved Collector (`saved: true`, run by its id), or the one the app
+   * would save, sent inline without its id: live, Stream runs an id-less body as an ad-hoc job
+   * (`<ts>.<n>.adhoc.<ts>_<rand>`) and refuses an unsaved id with 404 "Failed to find saved job".
+   * Polls up to `waitMs`. Read-only toward Stream's config.
+   */
+  async checkCollectorAccess(group, job, earliest, latest, opts = {}) {
+    const now = opts.now ?? Date.now;
+    const sleep2 = opts.sleep ?? ((ms2) => new Promise((r) => setTimeout(r, ms2)));
+    const ctx = { group, bucket: savedS3(job)?.bucket, roleArn: savedS3(job)?.roleArn };
+    let id;
+    try {
+      const body = runBody(job, {}, earliest, latest, "list");
+      if (!opts.saved)
+        delete body.id;
+      id = await this.runCollectJob(group, body);
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : String(e);
+      if (e instanceof ApiError && (e.status === 404 || e.status === 400) && /find saved job|not found/i.test(msg))
+        return { state: "unknown", at: now(), message: `Stream wouldn't run a Collector that isn't saved yet (${msg}). Start the run: the app saves it, and the first chunk shows whether the Workers can read the bucket.` };
+      return { state: "failed", at: now(), message: `Stream refused the list run: ${msg}`, advice: collectErrorAdvice(msg, ctx) };
+    }
+    const until = now() + (opts.waitMs ?? 9e4);
+    for (; ; ) {
+      const info = await this.collectJob(group, id);
+      if (["finished", "failed", "cancelled", "orphaned"].includes(info.state)) {
+        const failed = info.state !== "finished" || (info.tasks?.failed ?? 0) > 0;
+        if (!failed)
+          return { state: "ok", at: now(), ...info.discovered !== void 0 ? { found: info.discovered } : {} };
+        const errors = await this.collectJobErrors(group, id);
+        const msg = errors ?? info.reason ?? `The list run ${info.state}.`;
+        return { state: "failed", at: now(), message: msg, advice: collectErrorAdvice(msg, ctx) };
+      }
+      if (now() > until) {
+        await this.cancelCollectJob(group, id);
+        return { state: "unknown", at: now(), message: "The list run was still going after 90 seconds, so the app stopped it. Large prefixes take longer to list: a path with time tokens lists only the chunk's own folders." };
+      }
+      await sleep2(opts.pollMs ?? 2e3);
+    }
   }
   async cancelCollectJob(group, id) {
     try {
@@ -3537,9 +3775,10 @@ function notifyKey(t) {
 function normalizeRecipients(to) {
   return (to ?? "").split(/[,;\s]+/).map((x) => x.trim()).filter(Boolean).join(",");
 }
-function alertId(runId, nowMs) {
-  return `a${Math.floor(nowMs).toString(36)}${fnv(runId)}`;
+function alertId(runId, nowMs, key) {
+  return key ? `a${fnv(runId)}${fnv(key)}${fnv(`${runId}|${key}`)}` : `a${Math.floor(nowMs).toString(36)}${fnv(runId)}`;
 }
+var MAX_ALERTS_PER_HOUR = 20;
 function alertSavedSearchId(alert) {
   return `${ALERT_SEARCH_PREFIX}${alert}`;
 }
@@ -4749,7 +4988,12 @@ async function raiseProgressAlert(run, deps) {
     return;
   }
   try {
-    const r = await queueAlert(deps.api, run, notify, now, { status: "progress", message }, deps.markAlertSearches);
+    const r = await queueAlert(deps.api, run, notify, now, { status: "progress", message }, deps.markAlertSearches, { key: `progress:${count}`, claim: deps.claimAlert });
+    if (r.repeat) {
+      run.progressAlerted = { at: now, done, count, notified: r.ready.map((t) => t.id) };
+      log(run, now, "warn", `Progress digest ${count} was already sent; not sent again.`);
+      return;
+    }
     run.progressAlerted = { at: now, done, count, notified: r.ready.map((t) => t.id), ...r.problems.length ? { error: r.problems.join("; ") } : {} };
     if (r.ready.length)
       log(run, now, "info", `Progress digest ${count} queued for ${r.ready.map(describeTarget).join(", ")} (${ALERT_DELAY_TEXT}): ${message}`);
@@ -4775,7 +5019,7 @@ async function raiseCacheAlert(run, deps) {
     return;
   }
   try {
-    const r = await queueAlert(deps.api, run, notify, now, { status: "cache_ready", message }, deps.markAlertSearches);
+    const r = await queueAlert(deps.api, run, notify, now, { status: "cache_ready", message }, deps.markAlertSearches, { key: "cache_ready", claim: deps.claimAlert });
     run.cacheAlerted = { at: now, notified: r.ready.map((t) => t.id), ...r.problems.length ? { error: r.problems.join("; ") } : {} };
     if (r.ready.length)
       log(run, now, "info", `Cache-complete alert queued for ${r.ready.map(describeTarget).join(", ")} (${ALERT_DELAY_TEXT}).`);
@@ -4812,11 +5056,23 @@ async function raiseAlert(run, deps) {
     log(run, now, "warn", `Could not send the alert: ${errMessage(e)}. It is still shown on the Runs page.`);
   }
 }
-async function queueAlert(api, run, targets, nowMs, override, mark) {
-  const alert = alertId(run.id, nowMs);
+async function queueAlert(api, run, targets, nowMs, override, mark, once) {
+  const alert = alertId(run.id, nowMs, once?.key);
   const savedId = alertSavedSearchId(alert);
   const fireAt = alertFireAt(nowMs);
   const fail = (why) => ({ ready: [], problems: [why], alert, savedId, fireAt });
+  if (once?.claim) {
+    let c;
+    try {
+      c = await once.claim(run.id, once.key, nowMs);
+    } catch (e) {
+      return fail(`recording the alert before sending it, so it was not sent (it could otherwise go out twice): ${errMessage(e)}`);
+    }
+    if (c === "seen")
+      return { ready: alertTargets(targets), problems: [], alert, savedId, fireAt, repeat: true };
+    if (c === "cap")
+      return fail(`this run already sent ${MAX_ALERTS_PER_HOUR} alerts in the last hour, so no more are sent for now`);
+  }
   await mark?.([savedId], nowMs).catch(() => void 0);
   await api.createDataset(ALERTS_LAKE, ALERTS_DATASET, ALERTS_RETENTION_DAYS, "Search Splitter run alerts, read by the search_splitter_alert_* saved searches.");
   const nowSec = Math.floor(nowMs / 1e3);
@@ -4846,13 +5102,18 @@ async function queueAlert(api, run, targets, nowMs, override, mark) {
 async function notifyTargets(run, targets, deps, now) {
   let r;
   try {
-    r = await queueAlert(deps.api, run, targets, now, void 0, deps.markAlertSearches);
+    r = await queueAlert(deps.api, run, targets, now, void 0, deps.markAlertSearches, { key: `finish:${run.alertResends ?? 0}`, claim: deps.claimAlert });
   } catch (e) {
     run.alerted = { at: now, error: errMessage(e) };
     log(run, now, "warn", `Could not create the alerts dataset ${ALERTS_DATASET}: ${errMessage(e)}${notifyHint(e)}. The alert is still shown on the Runs page.`);
     return;
   }
   const { ready: ready2, problems } = r;
+  if (r.repeat) {
+    run.alerted = { at: now, notified: ready2.map((t) => t.id) };
+    log(run, now, "warn", "The finish alert was already sent; not sent again.");
+    return;
+  }
   run.alerted = {
     at: now,
     notified: ready2.map((t) => t.id),
@@ -4955,7 +5216,7 @@ async function resendAlert(run, deps) {
     return;
   const n3 = (run.alertResends ?? 0) + 1;
   try {
-    const r = await queueAlert(deps.api, run, notify, now, void 0, deps.markAlertSearches);
+    const r = await queueAlert(deps.api, run, notify, now, void 0, deps.markAlertSearches, { key: `finish:${n3}`, claim: deps.claimAlert });
     run.alertResends = n3;
     run.alerted = {
       ...run.alerted,
@@ -6292,7 +6553,7 @@ async function markRestoreReady(run, deps, by) {
   if (!notify.length)
     return;
   try {
-    const r = await queueAlert(deps.api, run, notify, now, { status: "restore_ready", message }, deps.markAlertSearches);
+    const r = await queueAlert(deps.api, run, notify, now, { status: "restore_ready", message }, deps.markAlertSearches, { key: "restore_ready", claim: deps.claimAlert });
     st.alerted = { at: now, notified: r.ready.map((t) => t.id), ...r.problems.length ? { error: r.problems.join("; ") } : {} };
     if (r.ready.length)
       log(run, now, "info", `Restore-ready alert queued for ${r.ready.map(describeTarget).join(", ")} (${ALERT_DELAY_TEXT}).`);
@@ -6890,7 +7151,7 @@ async function watchRouting(run, deps) {
     log(run, now, "warn", text);
     const notify = run.config.alert?.notify ?? [];
     if (notify.length) {
-      const r = await queueAlert(deps.api, run, notify, now, { status: running ? "paused" : "on hold", message: `"${run.config.name}" ${running ? "paused" : "on hold"}: ${problem}.` }, deps.markAlertSearches).catch((e) => ({ ready: [], problems: [errMessage(e)] }));
+      const r = await queueAlert(deps.api, run, notify, now, { status: running ? "paused" : "on hold", message: `"${run.config.name}" ${running ? "paused" : "on hold"}: ${problem}.` }, deps.markAlertSearches, { key: `stream:${s.group}:${run.log.filter((l) => /^(Paused|Delivery on hold): /.test(l.message)).length}`, claim: deps.claimAlert }).catch((e) => ({ ready: [], problems: [errMessage(e)] }));
       if (r.ready.length)
         log(run, now, "info", `Alert queued for ${r.ready.map((t) => t.id).join(", ")}.`);
       if (r.problems.length)
@@ -7134,6 +7395,11 @@ async function setupCollect(run, deps) {
       ready(run, now, `Using Collector ${id} (${have.collector?.type ?? "collector"}) in Worker Group ${g}${target(cfg)}. Nothing changed in Stream.`);
       return true;
     }
+    if (cfg.source.kind === "s3") {
+      const cloud = await deps.api.groupCloud(g).catch(() => void 0);
+      if (cloud?.provider === "azure")
+        throw new Refused(`Worker Group ${g} runs on Azure, and Azure-based Workers have no AWS identity, so the S3 Collector couldn't sign in with a role. Save an S3 Collector with access keys (or a secret) in Stream and choose A saved Collector, or use an AWS-based group.`);
+    }
     const want = buildCollector(cfg.source, `Saved by the Search Splitter app for Stream Replay (first used by run ${run.config.name}).`);
     if (have && sameCollector(have, want)) {
       ready(run, now, `Using Collector ${id}, saved by an earlier run, in Worker Group ${g}${target(cfg)}. Nothing changed in Stream.`);
@@ -7219,7 +7485,10 @@ function collectApi(api, run) {
     const errors = await api.collectJobErrors(g, id);
     const t = info?.tasks;
     const counts = t && (t.failed || t.orphaned) ? ` ${t.failed ?? 0} of ${t.count ?? "?"} tasks failed${t.orphaned ? `, ${t.orphaned} orphaned` : ""}.` : "";
-    return { reason: `The Collector job ${info?.state ?? "failed"} in Worker Group ${g}.${counts}${errors ? ` ${errors}` : info?.reason ? ` ${info.reason}` : ""}`, provisioning: false };
+    const detail = errors ?? info?.reason;
+    const src = cfg.source.kind === "s3" ? cfg.source : void 0;
+    const advice = collectErrorAdvice(detail, { group: g, bucket: src?.bucket, roleArn: src?.assumeRoleArn });
+    return { reason: `The Collector job ${info?.state ?? "failed"} in Worker Group ${g}.${counts}${detail ? ` ${/[.!?)]$/.test(detail) ? detail : `${detail}.`}` : ""}${advice ? ` ${advice}` : ""}`, provisioning: false };
   };
   a.cancelJob = (id) => api.cancelCollectJob(g, id);
   a.jobProgress = async () => void 0;
@@ -7734,6 +8003,8 @@ function parseNextKey(key) {
 }
 
 // shared/store.ts
+var ALERT_LEDGER_PREFIX = "alertsent/";
+var SAVE_ERROR_PREFIX = "runerr/";
 var KvStore = class {
   constructor(fetchFn, base, budget) {
     this.fetchFn = fetchFn;
@@ -7994,6 +8265,9 @@ var _RunStore = class {
   async deleteRun(id) {
     for (const c of await this.kv.keys(`cmd/${id}/`))
       await this.kv.delete(c);
+    for (const k of await this.kv.keys(`${ALERT_LEDGER_PREFIX}${id}/`).catch(() => []))
+      await this.kv.delete(k).catch(() => void 0);
+    await this.kv.delete(`${SAVE_ERROR_PREFIX}${id}`).catch(() => void 0);
     await this.kv.delete(`active/backend/${id}`);
     await this.kv.delete(`active/browser/${id}`);
     await this.kv.delete(`runs/sum/${id}`);
@@ -8042,6 +8316,22 @@ var _RunStore = class {
     }
     const ok = read.filter((r) => r.c);
     return { commands: ok.map((r) => r.c).sort((a, b) => a.at - b.at), keys: read.map((r) => r.k) };
+  }
+  /**
+   * The alert ledger, kept apart from the run so it holds even when the run can't be saved:
+   * `alertsent/<runId>/<key>@<ms>`, written before an alert is sent. One list and one write.
+   */
+  async claimAlert(runId, key, at, maxPerHour) {
+    const prefix = `${ALERT_LEDGER_PREFIX}${runId}/`;
+    const keys = await this.kv.keys(prefix);
+    const safe2 = key.replace(/[^\w:.-]/g, "_");
+    if (keys.some((k) => k.slice(prefix.length).replace(/@\d+$/, "") === safe2))
+      return "seen";
+    const recent = keys.filter((k) => at - Number(k.match(/@(\d+)$/)?.[1] ?? 0) < 36e5).length;
+    if (recent >= maxPerHour)
+      return "cap";
+    await this.kv.put(`${prefix}${safe2}@${at}`, { at });
+    return "new";
   }
   async ackCommands(keys) {
     for (const k of keys)
@@ -8552,6 +8842,9 @@ function notifyKey2(t) {
 
 // shared/driver.ts
 var HEARTBEAT_MS = 6e4;
+var SAVE_FAIL_LIMIT = 5;
+var SAVE_FAIL_WINDOW_MS = 10 * 6e4;
+var SLIM_LOG = 40;
 async function driveRun(runId, opts) {
   const now = opts.now ?? Date.now;
   const loaded = await opts.store.getRun(runId);
@@ -8571,6 +8864,7 @@ async function driveRun(runId, opts) {
     canSpend: opts.canSpend,
     checkpoint: (r) => opts.store.kv.put(`runs/doc/${r.id}`, r),
     markAlertSearches: (ids, at) => markAlertSearches(opts.store.kv, ids, at),
+    claimAlert: (rid, key, at) => opts.store.claimAlert(rid, key, at, MAX_ALERTS_PER_HOUR),
     routeInUse: (routeId, except) => opts.store.runsUsingRoute(routeId, except),
     lock: async (name, ttlMs) => {
       const holder = `${opts.engine}:${runId}:${now()}`;
@@ -8607,7 +8901,7 @@ async function driveRun(runId, opts) {
   const { run: next, changed } = await stepRun(run, deps);
   const heartbeatDue = now() - (loaded.heartbeat?.at ?? 0) >= HEARTBEAT_MS;
   if (changed || commands.length) {
-    await opts.store.saveRun(next, { wasActive, engineChanged: next.engine !== loaded.engine });
+    await saveOrHalt(opts, next, { wasActive, engineChanged: next.engine !== loaded.engine }, commands.some((c) => c.type === "stop"), now());
   } else if (!needsEngine(next)) {
     await opts.store.kv.delete(`active/${opts.engine}/${next.id}`);
   } else if (heartbeatDue) {
@@ -8615,6 +8909,36 @@ async function driveRun(runId, opts) {
   }
   await opts.store.ackCommands(keys);
   return next;
+}
+async function saveOrHalt(opts, run, saveOpts, stopping, now) {
+  try {
+    await opts.store.saveRun(run, saveOpts);
+    return;
+  } catch (e) {
+    const message = e instanceof Error ? e.message : String(e);
+    const kv = opts.store.kv;
+    const key = `${SAVE_ERROR_PREFIX}${run.id}`;
+    const prev = await kv.get(key).catch(() => void 0);
+    const fresh = prev && now - prev.at < SAVE_FAIL_WINDOW_MS;
+    const err = { count: fresh ? prev.count + 1 : 1, first: fresh ? prev.first : now, at: now, message };
+    if (stopping || err.count >= SAVE_FAIL_LIMIT) {
+      const slim = {
+        ...run,
+        log: [...run.log.slice(-SLIM_LOG), { at: now, level: "error", message: `The engine couldn't save this run (${message}), so it saved it with only the last ${SLIM_LOG} log lines.` }]
+      };
+      try {
+        await opts.store.saveRun(slim, saveOpts);
+        await kv.put(key, { ...err, slimmed: true }).catch(() => void 0);
+        return;
+      } catch {
+        err.halted = true;
+        await kv.delete(`active/${opts.engine}/${run.id}`).catch(() => void 0);
+        await kv.put(`runs/sum/${run.id}`, summarize(run)).catch(() => void 0);
+      }
+    }
+    await kv.put(key, err).catch(() => void 0);
+    throw e;
+  }
 }
 
 // shared/health.ts
