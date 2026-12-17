@@ -1367,7 +1367,10 @@ var DEFAULT_SETTINGS = {
   historyMarginPct: 10,
   keepRuns: 100,
   approvalBytes: 1e12,
-  approvalSearchHours: 24
+  approvalSearchHours: 24,
+  exportWaitForEach: true,
+  exportPauseSeconds: 60,
+  exportMaxEvents: 5e5
 };
 
 // shared/tags.ts
@@ -1403,6 +1406,30 @@ function tagsStage(tags) {
   if (!tags || !values.length)
     return void 0;
   return `extend ${tags.field}=pack_array(${values.map((v) => JSON.stringify(v)).join(", ")})`;
+}
+
+// shared/resume.ts
+var RIGHT_SLACK_SECONDS = 86400;
+function chunkTags(c) {
+  return [...c.keptTags ?? [], ...c.cacheTag ? [c.cacheTag] : []];
+}
+function partFilter(key, part) {
+  return part ? ` | where hash(tostring(${fieldRef(key)}), ${part.mod}) == ${part.rem}` : "";
+}
+function writtenScope(t2, runId, c) {
+  const e = c.earliest - RIGHT_SLACK_SECONDS;
+  const l = c.latest + RIGHT_SLACK_SECONDS;
+  return `dataset=${kqlString(t2.datasetId)} earliest=${e} latest=${l} | where sc_run == ${kqlString(runId)} and sc_try in (${(c.skipTags ?? []).map(kqlString).join(", ")})${partFilter(t2.keyField, c.part)}`;
+}
+function resumeStages(config, runId, c) {
+  const t2 = config.export;
+  if (!t2?.keyField || !c.part && !c.skipTags?.length)
+    return "";
+  const key = t2.keyField;
+  const part = partFilter(key, c.part);
+  if (!c.skipTags?.length)
+    return part;
+  return `${part} | join kind=leftanti (${writtenScope(t2, runId, c)} | project ${key}) on ${key}`;
 }
 
 // shared/query.ts
@@ -1782,7 +1809,8 @@ function chunkStages(config, runId, cacheTag, chunk) {
       if (config.export.tag && !cacheTag)
         throw new Error("Tagged exports need an attempt tag.");
       const tags = config.export.tag ? ` | extend sc_run=${kqlString(runId)}, sc_try=${kqlString(cacheTag)}` : "";
-      return `${trimTrailingPipe(base)}${tags} | ${exportClause(config.export)}`;
+      const resume = chunk && chunk.earliest !== void 0 && chunk.latest !== void 0 && config.export.tag ? resumeStages(config, runId, { earliest: chunk.earliest, latest: chunk.latest, skipTags: chunk.skipTags, part: chunk.part }) : "";
+      return `${trimTrailingPipe(base)}${resume}${tags} | ${exportClause(config.export)}`;
     }
   }
 }
@@ -3536,7 +3564,7 @@ function leafChunks(chunks) {
   return chunks.filter((c) => c.status !== "split").sort((a, b) => a.earliest - b.earliest);
 }
 function isUnstarted(c) {
-  return c.status === "pending" && c.attempts === 0 && !c.jobId && !c.lastJobId;
+  return c.status === "pending" && c.attempts === 0 && !c.jobId && !c.lastJobId && !c.part && !c.skipTags?.length && !c.keptTags?.length;
 }
 function replanUnstarted(chunks, size, prefix) {
   if (!(size > 0) || chunks.some((c) => c.sourceJobId))
@@ -4601,6 +4629,8 @@ function resetChunk(c) {
   ]) {
     delete c[k];
   }
+  if (c.skipTags?.length)
+    c.resume = {};
 }
 var CREATE_RETRY_MS = 15 * 6e4;
 
@@ -5140,12 +5170,12 @@ function validateRun(run) {
     }
     const c = run.cache;
     if (t2.tag && c) {
-      const tags = leaves.map((x) => x.cacheTag).filter((x) => !!x);
+      const tags = leaves.flatMap(chunkTags);
       checks.push({
         id: "duplicates",
         label: "No duplicate events from retried attempts",
         state: c.verify !== "completed" ? "unknown" : c.superseded ? "warn" : "pass",
-        detail: c.verify !== "completed" ? "Counted after every chunk finishes." : c.superseded ? `${n2(c.superseded)} events in ${t2.datasetId} come from attempts that were retried. To read only the final attempts, use: ${exportCleanQuery(t2.datasetId, run.id, c.supersededTags ?? [], tags)}` : `${n2(c.verifyCount ?? 0)} events in ${t2.datasetId}, all from the final attempt of each chunk.`
+        detail: c.verify !== "completed" ? "Counted after every chunk finishes." : c.superseded ? `${n2(c.superseded)} events in ${t2.datasetId} come from attempts that were retried. To read only the final attempts, use: ${exportCleanQuery(t2.datasetId, run.id, c.supersededTags ?? [], tags)}` : `${n2(c.verifyCount ?? 0)} events in ${t2.datasetId}, all from the final attempt of each chunk${leaves.some((x) => x.keptTags?.length) ? " (resumed chunks add only the events their failed attempts missed)" : ""}.`
       });
     } else {
       checks.push({
@@ -6219,8 +6249,8 @@ async function applyCommand(input, cmd, deps2) {
       if (cmd.chunkSeconds && cmd.chunkSeconds > 0 && cmd.chunkSeconds !== run.config.chunkSeconds) {
         if (run.config.source) {
           log(run, now, "warn", "Chunk size not changed: each chunk of a history run is one whole search from Search history.");
-        } else if (run.status !== "paused") {
-          log(run, now, "warn", "Chunk size not changed: pause the run first.");
+        } else if (run.status !== "paused" && run.status !== "running") {
+          log(run, now, "warn", "Chunk size not changed: the run has finished.");
         } else {
           const r = replanUnstarted(run.chunks, cmd.chunkSeconds, `r${now.toString(36)}_`);
           run.chunks = r.chunks;
@@ -6233,6 +6263,14 @@ async function applyCommand(input, cmd, deps2) {
             run.config.chunkLabel = cmd.chunkLabel;
           parts.push(`${r.removed} unstarted ${r.removed === 1 ? "chunk" : "chunks"} re-planned as ${r.added} of ${run.config.chunkLabel}`);
         }
+      }
+      if (cmd.waitForEach !== void 0 && cmd.waitForEach !== !!run.config.waitForEach) {
+        run.config.waitForEach = cmd.waitForEach;
+        parts.push(cmd.waitForEach ? "one chunk at a time, each after the last finishes" : "chunks no longer wait for each other");
+      }
+      if (cmd.pauseSeconds !== void 0 && cmd.pauseSeconds >= 0 && cmd.pauseSeconds !== (run.config.pauseSeconds ?? 0)) {
+        run.config.pauseSeconds = Math.min(3600, Math.floor(cmd.pauseSeconds));
+        parts.push(`a pause of ${run.config.pauseSeconds} s after each chunk`);
       }
       if (parts.length)
         log(run, now, "info", `Changed by ${cmd.by ?? "user"}: ${parts.join("; ")}. Finished and running chunks are unchanged.`);
@@ -6800,7 +6838,8 @@ function suggestChunking(input) {
   const target = input.targetSearchSeconds ?? TARGET_SEARCH_SECONDS;
   const limits = [];
   const rowShare = input.rowShare ?? ROW_LIMIT_HEADROOM;
-  const retryEvents = input.retryEvents ?? RETRY_EVENTS;
+  const capped = !!input.maxEvents && input.maxEvents > 0 && input.maxEvents < (input.retryEvents ?? RETRY_EVENTS);
+  const retryEvents = capped ? input.maxEvents : input.retryEvents ?? RETRY_EVENTS;
   if (counted2 && rowBound && input.rowLimit > 0)
     limits.push({ by: "rows", seconds: input.rowLimit * rowShare / (rate * peak) });
   const srcLimit = input.sourceLimit && input.sourceLimit > 0 ? input.sourceLimit : 0;
@@ -6880,7 +6919,7 @@ function suggestChunking(input) {
   if (limitedBy === "source")
     parts.push(`That keeps each chunk at ${rowShare === 0.5 ? "half" : `${Math.round(rowShare * 100)}% of`} the data source's ${srcLimit.toLocaleString()} events per request${peak > 1.2 ? `, allowing for busy periods ${peak.toFixed(1)}\xD7 the average` : ""}, so the API doesn't cut chunks off.`);
   if (limitedBy === "retry")
-    parts.push(`That keeps the busiest chunk under about ${retryEvents.toLocaleString()} events, so a failed chunk redoes at most that much${rowBound && input.rowLimit > retryEvents ? `, even though the ${input.rowLimit.toLocaleString()} results limit would allow bigger chunks` : ""}.`);
+    parts.push(`That keeps the busiest chunk under about ${retryEvents.toLocaleString()} events${capped ? ", the most per export chunk in Settings" : ""}, so a failed chunk redoes at most that much${rowBound && input.rowLimit > retryEvents ? `, even though the ${input.rowLimit.toLocaleString()} results limit would allow bigger chunks` : ""}.`);
   if (limitedBy === "time")
     parts.push(`Each chunk should take about ${fmtDur(chunkSearchSeconds)} to search.`);
   if (limitedBy === "timeout")
@@ -8080,7 +8119,8 @@ function configFromSpec(spec, settings, opts) {
       lakeId: exportKind === "lake" ? settings.lakeId : void 0,
       create: spec.createDataset ? exportKind === "lake" ? { retentionDays: retention, searchVersion: lakeVersion, suffix: suffix || void 0, format: spec.lakeFormat ?? "json" } : { retentionDays: retention, engineId: (spec.engine ?? "").trim(), newEngine: spec.newEngineSize ? { tierSize: spec.newEngineSize } : void 0, suffix: suffix || void 0 } : void 0,
       tag: true,
-      tee
+      tee,
+      ...spec.keyField?.trim() ? { keyField: spec.keyField.trim() } : {}
     } : void 0,
     lake: delivery === "lake" ? {
       lakeId: settings.lakeId,
@@ -8110,6 +8150,7 @@ function configFromSpec(spec, settings, opts) {
     tuneConcurrency: (spec.tuneConcurrency ?? true) || void 0,
     streamPressure: spec.streamPressure === false ? false : void 0,
     launchGapSeconds: (spec.launchGapSeconds ?? DEFAULT_LAUNCH_GAP_SECONDS) || void 0,
+    ...spec.waitForEach ?? (!!exportKind && settings.exportWaitForEach !== false) ? { waitForEach: true, pauseSeconds: Math.max(0, Math.min(3600, Math.round(spec.pauseSeconds ?? settings.exportPauseSeconds ?? DEFAULT_SETTINGS.exportPauseSeconds))) } : {},
     alert,
     stageMessages: spec.stageMessages ?? true,
     verifyCounts: !collecting && spec.verifyCounts || void 0,
@@ -8863,24 +8904,27 @@ var SPEC_SCHEMA = {
     retries: { type: "number" },
     timeoutMinutes: { type: "number" },
     adaptive: { type: "boolean", description: "Split unstarted chunks that look too big. Default true." },
-    stallMinutes: { type: "number", description: "Cancel and retry a running chunk whose search makes no progress for this many minutes (split it if it stalls twice). 0 = off. Default 15." },
-    tuneConcurrency: { type: "boolean", description: "Start at about half of concurrency and add one chunk at a time while events per minute rise; step back when they stop (coordinator saturated). Default true." },
+    stallMinutes: { type: "number", description: "Retry a chunk whose search makes no progress this many minutes (split on a second stall). 0 = off. Default 15." },
+    tuneConcurrency: { type: "boolean", description: "Start at half the concurrency, add one while events per minute rise, step back when they stop. Default true." },
     streamPressure: { type: "boolean", description: "Runs that send to Stream: read the Worker Group's metrics every 2 minutes and run one fewer search at a time while a Destination it sends to, or the Cribl HTTP Source, backs up; add one back after 6 minutes clear. Default true. Check room first with stream_capacity." },
     launchGapSeconds: { type: "number", description: "Start chunks at least this many seconds apart. Default 10." },
+    waitForEach: { type: "boolean", description: "One chunk at a time. Default on for exports." },
+    pauseSeconds: { type: "number", description: "Seconds between chunks. Default 60." },
+    keyField: { type: "string", description: "Exports: unique event field (eventID), to resume failed chunks." },
     extraFields: { type: "array", items: { type: "object", properties: { name: { type: "string" }, value: { type: "string" } } } },
     tags: { type: "array", items: { type: "string" }, description: "Tags written to ss_tags; tokens {YYmmddHH} {YYYYmmdd} {run}." },
     alert: { type: "string", enum: ["off", "failure", "always"], description: "Older form of alertEvents." },
-    stageMessages: { type: "boolean", description: "Post a short Cribl System Message (the bell) at each stage: started, on hold in Stream, ready to deliver, delivering, finished or failed. Default true." },
+    stageMessages: { type: "boolean", description: "Post a Cribl System Message (the bell) at each stage (started, on hold, delivering, finished, failed). Default true." },
     alertEvents: { type: "array", items: { type: "string", enum: ["failure", "success", "cache_ready", "progress"] }, description: "What to alert on, any combination: failure (fails or finishes with errors), success (finishes with no errors; lake: delivered to the destinations; a run routed to a Lake Destination sends it after the Lake arrival check, saying whether the events landed), cache_ready (lake only: the cache is complete and checked, before delivery), progress (while it runs: a digest of the jobs finished since the last one, every progressEveryJobs jobs or progressEveryMinutes minutes, at least 5 minutes apart; each digest is one saved search). Empty = no alert." },
     progressEveryJobs: { type: "integer", minimum: 1, maximum: 1e4, description: "progress alerts: a digest once this many more jobs have finished. Default 25." },
     progressEveryMinutes: { type: "integer", minimum: 5, maximum: 1440, description: "progress alerts: or once this many minutes have passed with at least one more job finished. Default 30." },
     alertLimitCount: { type: "integer", minimum: 1, maximum: 500, description: "Max alerts per alertLimitMinutes (default 20); extra ones are held back." },
     alertLimitMinutes: { type: "integer", minimum: 5, maximum: 10080, description: "Minutes (default 60)." },
     alertLimitFinishCounts: { type: "boolean", description: "Finish alert counts too (default false)." },
-    verifyCounts: { type: "boolean", description: "After the run, count what the query matches in each chunk and compare with what was delivered (exact per chunk for Lake and tagged exports). One extra count search per chunk. Lake runs check before Send." },
+    verifyCounts: { type: "boolean", description: "After the run, count each chunk again and compare with what was delivered (exact for Lake and tagged exports). One count search per chunk." },
     checkLakeArrival: { type: "boolean", description: "Only for runs routed to a Cribl Lake Destination through Stream. Default true: after the last send, wait for Stream to close its staged files (lakeArrivalWaitSeconds), then count the run's events in each Lake dataset and compare with what was sent. Adds at least 5 minutes before the run is fully verified; tell the user." },
     lakeArrivalWaitSeconds: { type: "integer", minimum: 300, maximum: 3600, description: "Seconds to wait after the last send before counting in Lake. At least 300 (Stream's default Max file open time for a Lake Destination, the default); the app waits longer by itself if the Destination keeps files open longer." },
-    lateRecountMinutes: { type: "integer", minimum: 0, maximum: 10080, description: "Minutes after the run finishes to count each chunk again and report chunks that gained events (late data). Reports only; nothing is resent. 0 = off." },
+    lateRecountMinutes: { type: "integer", minimum: 0, maximum: 10080, description: "Minutes after the run to recount each chunk and report late data (nothing is resent). 0 = off." },
     alertTargets: {
       type: "array",
       description: "Cribl notification targets to alert (Webhook, Slack, PagerDuty, SNS, Email), from list_notification_targets. Email targets need to (comma-separated recipients). Cribl sends it about 1 to 3 minutes after the run finishes, from a one-time saved search the app creates for each alert. Omit for in-app only.",
@@ -9086,7 +9130,8 @@ async function planRun(ctx, args) {
         searchCost: http.length ? void 0 : est?.cost,
         writeFactor: writes ? DEFAULT_WRITE_FACTOR : 1,
         timeoutSeconds: (spec.timeoutMinutes ?? settings.jobTimeoutMinutes) * 60,
-        ...sourceLimit ? { sourceLimit } : {}
+        ...sourceLimit ? { sourceLimit } : {},
+        ...exportKind && (settings.exportMaxEvents ?? DEFAULT_SETTINGS.exportMaxEvents) > 0 ? { maxEvents: settings.exportMaxEvents ?? DEFAULT_SETTINGS.exportMaxEvents } : {}
       });
       if (rec) {
         size = rec;
@@ -9895,10 +9940,10 @@ var AGENT_TOOLS = [
   ...COMMAND_TOOLS.map(commandTool),
   {
     name: "resize_run",
-    title: "Change chunk size or parallel searches at a time",
-    description: "Re-plan the chunks that have not started (the run must be paused to change the size), and/or change how many run at a time (any time). Finished and running chunks are unchanged. Give chunk (e.g. 30m) or targetEvents (sized from what finished chunks returned), and/or concurrency.",
+    title: "Pacing: chunk size, parallel searches, wait and pause",
+    description: "Pacing of a running or paused run: re-plan unstarted chunks (chunk e.g. 30m, or targetEvents), concurrency, waitForEach, pauseSeconds.",
     readOnly: false,
-    inputSchema: { type: "object", required: ["runId"], properties: { runId: { type: "string" }, chunk: { type: "string" }, targetEvents: { type: "number" }, concurrency: { type: "number" } } },
+    inputSchema: { type: "object", required: ["runId"], properties: { runId: { type: "string" }, chunk: { type: "string" }, targetEvents: { type: "number" }, concurrency: { type: "number" }, waitForEach: { type: "boolean" }, pauseSeconds: { type: "number" } } },
     async run(ctx, args, { confirm }) {
       const run = await loadRun(ctx, args);
       if (isOutcome(run))
@@ -9909,8 +9954,8 @@ var AGENT_TOOLS = [
       const extra = {};
       const lines = [];
       if (args.chunk || args.targetEvents) {
-        if (run.status !== "paused")
-          return fail("Pause the run first (pause_run) to change the chunk size. Parallel searches at a time can change any time.");
+        if (run.status !== "paused" && run.status !== "running")
+          return fail("The run has finished, so there are no chunks left to re-plan.");
         if (!unstarted.length)
           return fail("No chunks are left to re-plan.");
         let size = parseChunk(str2(args.chunk));
@@ -9942,8 +9987,16 @@ var AGENT_TOOLS = [
         if (cap)
           lines.push(capacityText(cap));
       }
+      if (typeof args.waitForEach === "boolean" && args.waitForEach !== !!run.config.waitForEach) {
+        extra.waitForEach = args.waitForEach;
+        lines.push(args.waitForEach ? "Run one chunk at a time, each after the last finishes." : "Stop waiting for each chunk; run up to the parallel searches at a time.");
+      }
+      if (typeof args.pauseSeconds === "number" && args.pauseSeconds >= 0) {
+        extra.pauseSeconds = Math.min(3600, Math.round(args.pauseSeconds));
+        lines.push(`Pause ${extra.pauseSeconds} seconds after each chunk${extra.waitForEach ?? run.config.waitForEach ? "" : " (applies while waiting for each chunk is on)"}.`);
+      }
       if (!lines.length)
-        return fail("Give chunk, targetEvents or concurrency.");
+        return fail("Give chunk, targetEvents, concurrency, waitForEach or pauseSeconds.");
       lines.unshift(`Change "${run.config.name}":`);
       if (!confirm)
         return confirmFirst(lines, { runId: run.id, ...extra });

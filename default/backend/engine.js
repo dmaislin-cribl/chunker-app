@@ -1339,7 +1339,10 @@ var DEFAULT_SETTINGS = {
   historyMarginPct: 10,
   keepRuns: 100,
   approvalBytes: 1e12,
-  approvalSearchHours: 24
+  approvalSearchHours: 24,
+  exportWaitForEach: true,
+  exportPauseSeconds: 60,
+  exportMaxEvents: 5e5
 };
 
 // shared/tags.ts
@@ -1374,6 +1377,67 @@ function tagsStage(tags) {
   if (!tags || !values.length)
     return void 0;
   return `extend ${tags.field}=pack_array(${values.map((v) => JSON.stringify(v)).join(", ")})`;
+}
+
+// shared/resume.ts
+var RESUME_RIGHT_MAX = 4e4;
+var MAX_PARTS = 64;
+var RIGHT_SLACK_SECONDS = 86400;
+var RESUME_SETTLE_MS = 3e4;
+var RESUME_COUNT_TRIES = 5;
+var KEY_NAME = /^[A-Za-z_][A-Za-z0-9_]*$/;
+function validateKeyField(name) {
+  if (!KEY_NAME.test(name))
+    return `"${name}" can't be used as the event ID field. Use a top-level field of letters, digits and _ (such as eventID).`;
+  return void 0;
+}
+function canResume(config) {
+  return config.delivery === "export" && !!config.export?.tag && !!config.export.keyField && !validateKeyField(config.export.keyField);
+}
+function chunkTags(c) {
+  return [...c.keptTags ?? [], ...c.cacheTag ? [c.cacheTag] : []];
+}
+function partFilter(key, part) {
+  return part ? ` | where hash(tostring(${fieldRef(key)}), ${part.mod}) == ${part.rem}` : "";
+}
+function writtenScope(t, runId, c) {
+  const e = c.earliest - RIGHT_SLACK_SECONDS;
+  const l = c.latest + RIGHT_SLACK_SECONDS;
+  return `dataset=${kqlString(t.datasetId)} earliest=${e} latest=${l} | where sc_run == ${kqlString(runId)} and sc_try in (${(c.skipTags ?? []).map(kqlString).join(", ")})${partFilter(t.keyField, c.part)}`;
+}
+function resumeStages(config, runId, c) {
+  const t = config.export;
+  if (!t?.keyField || !c.part && !c.skipTags?.length)
+    return "";
+  const key = t.keyField;
+  const part = partFilter(key, c.part);
+  if (!c.skipTags?.length)
+    return part;
+  return `${part} | join kind=leftanti (${writtenScope(t, runId, c)} | project ${key}) on ${key}`;
+}
+function resumeCountQuery(config, runId, c) {
+  return `${writtenScope(config.export, runId, c)} | summarize n=count()`;
+}
+function partsFor(written) {
+  return Math.min(MAX_PARTS, Math.max(1, Math.ceil(written / RESUME_RIGHT_MAX)));
+}
+function partitionChunk(c, k) {
+  const mod = (c.part?.mod ?? 1) * k;
+  const rem = c.part?.rem ?? 0;
+  const step = c.part?.mod ?? 1;
+  const ids = Array.from({ length: k }, (_, j) => `${c.id}p${j + 1}`);
+  return ids.map((id, j) => ({
+    id,
+    earliest: c.earliest,
+    latest: c.latest,
+    status: "pending",
+    attempts: 0,
+    splitFrom: c.id,
+    part: { mod, rem: rem + step * j },
+    partOf: c.partOf ?? c.id,
+    ...c.skipTags?.length ? { skipTags: [...c.skipTags] } : {},
+    ...j === 0 && c.keptTags?.length ? { keptTags: [...c.keptTags] } : {}
+  }));
 }
 
 // shared/query.ts
@@ -1710,7 +1774,8 @@ function chunkStages(config, runId, cacheTag, chunk) {
       if (config.export.tag && !cacheTag)
         throw new Error("Tagged exports need an attempt tag.");
       const tags = config.export.tag ? ` | extend sc_run=${kqlString(runId)}, sc_try=${kqlString(cacheTag)}` : "";
-      return `${trimTrailingPipe(base)}${tags} | ${exportClause(config.export)}`;
+      const resume = chunk && chunk.earliest !== void 0 && chunk.latest !== void 0 && config.export.tag ? resumeStages(config, runId, { earliest: chunk.earliest, latest: chunk.latest, skipTags: chunk.skipTags, part: chunk.part }) : "";
+      return `${trimTrailingPipe(base)}${resume}${tags} | ${exportClause(config.export)}`;
     }
   }
 }
@@ -3435,9 +3500,14 @@ function splitChunk(chunk, minSeconds) {
   const mid = chunk.earliest + Math.floor(width / 2);
   if (mid - chunk.earliest < minSeconds || chunk.latest - mid < minSeconds)
     return void 0;
-  const base = { status: "pending", attempts: 0, splitFrom: chunk.id };
+  const resume = {
+    ...chunk.part ? { part: { ...chunk.part } } : {},
+    ...chunk.skipTags?.length ? { skipTags: [...chunk.skipTags] } : {},
+    ...chunk.partOf || chunk.keptTags?.length ? { partOf: chunk.partOf ?? chunk.id } : {}
+  };
+  const base = { status: "pending", attempts: 0, splitFrom: chunk.id, ...resume };
   return [
-    { ...base, id: `${chunk.id}a`, earliest: chunk.earliest, latest: mid },
+    { ...base, id: `${chunk.id}a`, earliest: chunk.earliest, latest: mid, ...chunk.keptTags?.length ? { keptTags: [...chunk.keptTags] } : {} },
     { ...base, id: `${chunk.id}b`, earliest: mid, latest: chunk.latest }
   ];
 }
@@ -3445,7 +3515,7 @@ function leafChunks(chunks) {
   return chunks.filter((c) => c.status !== "split").sort((a, b) => a.earliest - b.earliest);
 }
 function isUnstarted(c) {
-  return c.status === "pending" && c.attempts === 0 && !c.jobId && !c.lastJobId;
+  return c.status === "pending" && c.attempts === 0 && !c.jobId && !c.lastJobId && !c.part && !c.skipTags?.length && !c.keptTags?.length;
 }
 function replanUnstarted(chunks, size, prefix) {
   if (!(size > 0) || chunks.some((c) => c.sourceJobId))
@@ -4297,9 +4367,26 @@ function resetChunk(c) {
   ]) {
     delete c[k];
   }
+  if (c.skipTags?.length)
+    c.resume = {};
+}
+function failMaybeWrote(run, c, now, reason) {
+  if (canResume(run.config) && c.cacheTag) {
+    const tag = c.cacheTag;
+    c.skipTags = [.../* @__PURE__ */ new Set([...c.skipTags ?? [], tag])];
+    c.keptTags = [.../* @__PURE__ */ new Set([...c.keptTags ?? [], tag])];
+    delete c.cacheTag;
+    failAttempt(run, c, now, `${reason} It may have written part of its events, so Chunker counts them first and the next attempt writes only the rest.`, true);
+    if (c.status === "pending")
+      c.resume = {};
+    return;
+  }
+  const safe2 = retrySafe(run);
+  failAttempt(run, c, now, safe2 ? reason : `${reason} It may already have ${run.config.delivery === "export" ? "written some events to the dataset" : "sent some events"}, so it was not run again automatically. Check the destination, then use Retry if needed.`, safe2);
 }
 function failAttempt(run, c, now, reason, retryable = true) {
   const maxAttempts = run.config.retries + 1;
+  run.lastFinishedAt = now;
   if (c.jobId)
     c.lastJobId = c.jobId;
   delete c.jobId;
@@ -4478,16 +4565,15 @@ async function pollChunks(run, deps) {
       }
       delete c.pollErrors;
     } catch (e) {
-      const safe2 = retrySafe(run);
-      const unsure = safe2 ? "" : ` It may have ${run.config.delivery === "export" ? "written events to the dataset" : "sent events"}, so it was not run again automatically. Check the destination, then use Retry if needed.`;
+      const fail = (why) => writesAsItRuns(run.config.delivery) ? failMaybeWrote(run, c, now, why) : failAttempt(run, c, now, why, true);
       if (e instanceof ApiError && e.status === 404) {
-        failAttempt(run, c, now, `The search job no longer exists in Cribl Search.${unsure}`, safe2);
+        fail("The search job no longer exists in Cribl Search.");
       } else if ((c.pollErrors = (c.pollErrors ?? 0) + 1) >= MAX_POLL_ERRORS) {
         const jobId = c.jobId;
         const canceled = await deps.api.cancelJob(jobId);
         if (!canceled)
           rememberCancel(run, jobId, now);
-        failAttempt(run, c, now, `Could not check the job status: ${errMessage(e)}${unsure}`, safe2);
+        fail(`Could not check the job status: ${errMessage(e)}`);
       }
       continue;
     }
@@ -4518,7 +4604,10 @@ async function pollChunks(run, deps) {
             continue;
           }
         }
-        failAttempt(run, c, now, `Timed out after ${run.config.jobTimeoutMinutes} minutes.`, !writesAsItRuns(run.config.delivery));
+        if (run.config.delivery === "export")
+          failMaybeWrote(run, c, now, `Timed out after ${run.config.jobTimeoutMinutes} minutes.`);
+        else
+          failAttempt(run, c, now, `Timed out after ${run.config.jobTimeoutMinutes} minutes.`, !writesAsItRuns(run.config.delivery));
       }
       continue;
     }
@@ -4539,6 +4628,10 @@ async function pollChunks(run, deps) {
         return;
       } else if (status === "canceled") {
         failAttempt(run, c, now, reason, false);
+      } else if (run.config.delivery === "export") {
+        if (isDropped(reason))
+          slowDown(run, c, now);
+        failMaybeWrote(run, c, now, reason);
       } else if (retrySafe(run)) {
         failAttempt(run, c, now, reason, true);
       } else {
@@ -4548,7 +4641,7 @@ async function pollChunks(run, deps) {
           run,
           c,
           now,
-          nothingSent ? reason : `${reason} It may already have ${run.config.delivery === "export" ? "written some events to the dataset" : "sent some events"}, so it was not run again automatically. Check the destination, then use Retry if needed.`,
+          nothingSent ? reason : `${reason} It may already have sent some events, so it was not run again automatically. Check the destination, then use Retry if needed.`,
           nothingSent
         );
       }
@@ -4564,6 +4657,11 @@ async function handleStall(run, c, now, deps) {
   c.stalls = (c.stalls ?? 0) + 1;
   const mins = run.config.stallMinutes;
   const why = `Made no progress for ${mins} minutes, so its search was canceled${c.stalls > 1 ? ` (stall ${c.stalls})` : ""}.`;
+  if (canResume(run.config) && c.cacheTag) {
+    c.lastJobId = jobId;
+    failMaybeWrote(run, c, now, why);
+    return;
+  }
   const safe2 = retrySafe(run) || run.config.delivery === "direct" && (c.progress?.out ?? 0) === 0;
   if (safe2 && c.stalls >= 2) {
     const halves = splitChunk(c, run.config.minChunkSeconds);
@@ -4659,6 +4757,7 @@ async function completeChunk(run, c, deps) {
   c.completedAt = now;
   c.jobStatus = "completed";
   delete c.error;
+  run.lastFinishedAt = now;
   if (c.maybeTruncated && (run.config.autoSplit && delivery === "search" || bySource && retrySafe(run)) && trySplit(run, c, now, bySource ? "source" : "rows"))
     return;
   c.status = "completed";
@@ -4804,6 +4903,15 @@ function trySplit(run, c, now, why = "rows") {
   log(run, now, "info", `Hit ${what} (${(c.eventCount ?? c.sentCount)?.toLocaleString()} events). Split into ${halves[0].id} and ${halves[1].id}.`, c.id);
   return true;
 }
+function isDropped(reason) {
+  return /unable to connect to host|internal_service_error/i.test(reason);
+}
+function slowDown(run, c, now) {
+  if (run.config.waitForEach || (run.throttle?.limit ?? run.config.concurrency) <= 1)
+    return;
+  run.throttle = { limit: 1, at: now };
+  log(run, now, "warn", "Cribl Search dropped the search (Unable to connect to host), which usually means its executor is overloaded. Running 1 chunk at a time for now; smaller chunks or a pause after each (Pacing) help too.", c.id);
+}
 function isQueueFull(reason) {
   return /queue limit reached|search queue (is )?full|too many (concurrent|queued) searches/i.test(reason);
 }
@@ -4875,7 +4983,14 @@ async function launchChunks(run, deps) {
   const flow = tuneFlow(run, now0, pending);
   if (flow.message)
     log(run, now0, "info", flow.message);
-  const limit = Math.min(run.config.concurrency, run.throttle?.limit ?? Infinity, flow.limit, run.stream?.limit ?? Infinity);
+  let limit = Math.min(run.config.concurrency, run.throttle?.limit ?? Infinity, flow.limit, run.stream?.limit ?? Infinity);
+  if (run.config.waitForEach) {
+    if (inFlight || run.chunks.some((c) => c.resume?.jobId))
+      return;
+    if ((run.lastFinishedAt ?? 0) + (run.config.pauseSeconds ?? 0) * 1e3 > now0)
+      return;
+    limit = 1;
+  }
   let slots = Math.max(0, limit - inFlight);
   if (!slots)
     return;
@@ -4888,7 +5003,7 @@ async function launchChunks(run, deps) {
   for (const c of launchOrder(run.chunks, run.config.order)) {
     if (batch.length >= slots)
       break;
-    if (c.status !== "pending" || (c.notBefore ?? 0) > now0)
+    if (c.status !== "pending" || (c.notBefore ?? 0) > now0 || c.resume)
       continue;
     if (deps.canSpend && !deps.canSpend(calls + (batch.length ? 1 : 4)))
       break;
@@ -5791,7 +5906,8 @@ function chunkCountQuery(config, c) {
       throw new Error("Counting a Splunk job + pages run needs its status dataset, which reports Splunk's own count.");
     return splunkCountQuery(config.splunk);
   }
-  return sourceCountQuery(chunkSourceQuery(config, c));
+  const part = c.part && config.export?.keyField ? ` | where hash(tostring(${fieldRef(config.export.keyField)}), ${c.part.mod}) == ${c.part.rem}` : "";
+  return sourceCountQuery(`${trimTrailingPipe(chunkSourceQuery(config, c))}${part}`);
 }
 var CHECK_TRIES = 3;
 function deliveredCount(run, c) {
@@ -5813,24 +5929,39 @@ function compareCounts(run, chunks) {
   let extra = 0;
   let unknown = 0;
   const mismatched = [];
+  const groups = /* @__PURE__ */ new Map();
   for (const c of chunks) {
     if (c.status !== "completed")
       continue;
-    const src = c.check?.source;
-    const got = deliveredCount(run, c);
-    if (src === void 0 || !got.exact || got.n === void 0) {
-      unknown++;
+    const k = c.partOf ?? c.id;
+    groups.set(k, [...groups.get(k) ?? [], c]);
+  }
+  for (const g of groups.values()) {
+    let src = 0;
+    let n3 = 0;
+    let known = true;
+    for (const c of g) {
+      const got = deliveredCount(run, c);
+      if (c.check?.source === void 0 || !got.exact || got.n === void 0)
+        known = false;
+      else {
+        src += c.check.source;
+        n3 += got.n;
+      }
+    }
+    if (!known) {
+      unknown += g.length;
       continue;
     }
-    checked++;
-    if (got.n === src)
-      matched++;
+    checked += g.length;
+    if (n3 === src)
+      matched += g.length;
     else {
-      mismatched.push(c.id);
-      if (src > got.n)
-        missing += src - got.n;
+      mismatched.push(...g.map((c) => c.id));
+      if (src > n3)
+        missing += src - n3;
       else
-        extra += got.n - src;
+        extra += n3 - src;
     }
   }
   return { checked, matched, mismatched, missing, extra, unknown };
@@ -5947,9 +6078,10 @@ async function verifyExport(run, deps) {
   const limit = run.config.rowLimit;
   let kept = 0;
   for (const c of leaves) {
-    if (!c.cacheTag)
+    const tags = chunkTags(c);
+    if (!tags.length)
       continue;
-    c.eventCount = counts.byTag.get(c.cacheTag) ?? 0;
+    c.eventCount = tags.reduce((n3, t2) => n3 + (counts.byTag.get(t2) ?? 0), 0);
     c.sentCount = c.eventCount;
     c.sourceCapped = sourceCapped(run.config, c.eventCount) || void 0;
     if (!c.sourceCapped)
@@ -5962,7 +6094,7 @@ async function verifyExport(run, deps) {
   delete cache.verifyNextAt;
   cache.verifyCount = kept;
   cache.superseded = counts.total - kept;
-  const finalTags = new Set(leaves.map((c) => c.cacheTag));
+  const finalTags = new Set(leaves.flatMap(chunkTags));
   cache.supersededTags = [...counts.byTag.keys()].filter((tag) => !finalTags.has(tag)).slice(0, 200);
   cache.note = cache.superseded ? `${kept.toLocaleString()} events written to ${t.datasetId}. Another ${cache.superseded.toLocaleString()} come from attempts that were retried; the Validation tab has a query that excludes them.` : `${kept.toLocaleString()} events written to ${t.datasetId}.`;
   log(run, now, cache.superseded ? "warn" : "info", cache.note);
@@ -6339,6 +6471,109 @@ async function trackSearchLoad(run, now, api, canSpend) {
     return void 0;
   load.noticedAt = now;
   return { level: "warn", message: loadText(load, run.config.concurrency) };
+}
+
+// shared/engine/resume.ts
+function settled(run, c, n3, now) {
+  delete c.resume;
+  delete c.notBefore;
+  if (n3 === 0) {
+    delete c.skipTags;
+    log(run, now, "info", "The failed attempt wrote nothing, so the next attempt writes the whole chunk.", c.id);
+    return;
+  }
+  const k = partsFor(n3);
+  if (k === 1) {
+    log(run, now, "info", `Earlier attempts wrote ${n3.toLocaleString()} of this chunk's events. The next attempt writes only the rest.`, c.id);
+    return;
+  }
+  const parts = partitionChunk(c, k);
+  c.status = "split";
+  c.completedAt = now;
+  run.chunks.splice(run.chunks.indexOf(c) + 1, 0, ...parts);
+  log(run, now, "info", `Earlier attempts wrote ${n3.toLocaleString()} of this chunk's events, more than one search can skip at once (Cribl joins read at most 50,000). Split into ${k} parts by event ID (${parts[0].id} to ${parts[k - 1].id}); each writes only its missing events.`, c.id);
+}
+function giveUp(run, c, now) {
+  const why = c.resume?.error;
+  delete c.resume;
+  c.status = "failed";
+  c.completedAt = now;
+  c.error = clip(`Could not count what the earlier attempts wrote${why ? `: ${why}` : ""}. Retry counts again and then writes only the missing events.`);
+  log(run, now, "error", `Failed: ${c.error}`, c.id);
+}
+async function countResumes(run, deps) {
+  if (!canResume(run.config) || !run.chunks.some((c) => c.resume))
+    return;
+  for (const c of [...run.chunks]) {
+    const r = c.resume;
+    if (!r || c.status !== "pending")
+      continue;
+    const now = deps.now();
+    if (!c.skipTags?.length) {
+      delete c.resume;
+      continue;
+    }
+    if (r.jobId) {
+      if (deps.canSpend && !deps.canSpend(3))
+        return;
+      let status;
+      try {
+        status = await deps.api.jobStatus(r.jobId);
+      } catch (e) {
+        delete r.jobId;
+        r.error = errMessage(e);
+        continue;
+      }
+      if (!isTerminalJobStatus(status))
+        continue;
+      const jobId = r.jobId;
+      delete r.jobId;
+      if (status !== "completed") {
+        r.error = await deps.api.jobFailureReason(jobId).catch(() => void 0) ?? `The count search ${status}.`;
+        if ((r.tries ?? 0) >= RESUME_COUNT_TRIES)
+          giveUp(run, c, now);
+        continue;
+      }
+      let n3;
+      try {
+        const { rows } = await deps.api.results(jobId, 10);
+        n3 = Number(rows[0]?.n ?? 0);
+      } catch (e) {
+        r.error = `Could not read the count: ${errMessage(e)}`;
+        continue;
+      }
+      if (!Number.isFinite(n3)) {
+        r.error = "The count search returned no number.";
+        continue;
+      }
+      if (r.count === n3 && r.countedAt !== void 0)
+        settled(run, c, n3, now);
+      else {
+        r.count = n3;
+        r.countedAt = now;
+        c.notBefore = now + RESUME_SETTLE_MS;
+        delete r.error;
+      }
+      continue;
+    }
+    if ((c.notBefore ?? 0) > now)
+      continue;
+    if ((r.tries ?? 0) >= RESUME_COUNT_TRIES) {
+      giveUp(run, c, now);
+      continue;
+    }
+    if (deps.canSpend && !deps.canSpend(4))
+      return;
+    r.tries = (r.tries ?? 0) + 1;
+    try {
+      r.jobId = await deps.api.createJob(resumeCountQuery(run.config, run.id, c), c.earliest - RIGHT_SLACK_SECONDS, c.latest + RIGHT_SLACK_SECONDS);
+    } catch (e) {
+      r.error = errMessage(e);
+      if (e instanceof ApiError && (e.status === 429 || e.status === 503))
+        r.tries -= 1;
+      c.notBefore = now + 15e3;
+    }
+  }
 }
 
 // shared/engine/delivery.ts
@@ -7562,6 +7797,8 @@ async function stepRun(input, deps) {
       if (run.config.adaptive)
         adaptChunks(run, now);
       if (run.engine === deps.engine && run.status === "running")
+        await countResumes(run, jobs);
+      if (run.engine === deps.engine && run.status === "running")
         await launchChunks(run, jobs);
       if (progressDue(run, deps.now()))
         await raiseProgressAlert(run, deps);
@@ -7937,12 +8174,12 @@ function validateRun(run) {
     }
     const c = run.cache;
     if (t.tag && c) {
-      const tags = leaves.map((x) => x.cacheTag).filter((x) => !!x);
+      const tags = leaves.flatMap(chunkTags);
       checks.push({
         id: "duplicates",
         label: "No duplicate events from retried attempts",
         state: c.verify !== "completed" ? "unknown" : c.superseded ? "warn" : "pass",
-        detail: c.verify !== "completed" ? "Counted after every chunk finishes." : c.superseded ? `${n2(c.superseded)} events in ${t.datasetId} come from attempts that were retried. To read only the final attempts, use: ${exportCleanQuery(t.datasetId, run.id, c.supersededTags ?? [], tags)}` : `${n2(c.verifyCount ?? 0)} events in ${t.datasetId}, all from the final attempt of each chunk.`
+        detail: c.verify !== "completed" ? "Counted after every chunk finishes." : c.superseded ? `${n2(c.superseded)} events in ${t.datasetId} come from attempts that were retried. To read only the final attempts, use: ${exportCleanQuery(t.datasetId, run.id, c.supersededTags ?? [], tags)}` : `${n2(c.verifyCount ?? 0)} events in ${t.datasetId}, all from the final attempt of each chunk${leaves.some((x) => x.keptTags?.length) ? " (resumed chunks add only the events their failed attempts missed)" : ""}.`
       });
     } else {
       checks.push({
@@ -8952,8 +9189,8 @@ async function applyCommand(input, cmd, deps) {
       if (cmd.chunkSeconds && cmd.chunkSeconds > 0 && cmd.chunkSeconds !== run.config.chunkSeconds) {
         if (run.config.source) {
           log(run, now, "warn", "Chunk size not changed: each chunk of a history run is one whole search from Search history.");
-        } else if (run.status !== "paused") {
-          log(run, now, "warn", "Chunk size not changed: pause the run first.");
+        } else if (run.status !== "paused" && run.status !== "running") {
+          log(run, now, "warn", "Chunk size not changed: the run has finished.");
         } else {
           const r = replanUnstarted(run.chunks, cmd.chunkSeconds, `r${now.toString(36)}_`);
           run.chunks = r.chunks;
@@ -8966,6 +9203,14 @@ async function applyCommand(input, cmd, deps) {
             run.config.chunkLabel = cmd.chunkLabel;
           parts.push(`${r.removed} unstarted ${r.removed === 1 ? "chunk" : "chunks"} re-planned as ${r.added} of ${run.config.chunkLabel}`);
         }
+      }
+      if (cmd.waitForEach !== void 0 && cmd.waitForEach !== !!run.config.waitForEach) {
+        run.config.waitForEach = cmd.waitForEach;
+        parts.push(cmd.waitForEach ? "one chunk at a time, each after the last finishes" : "chunks no longer wait for each other");
+      }
+      if (cmd.pauseSeconds !== void 0 && cmd.pauseSeconds >= 0 && cmd.pauseSeconds !== (run.config.pauseSeconds ?? 0)) {
+        run.config.pauseSeconds = Math.min(3600, Math.floor(cmd.pauseSeconds));
+        parts.push(`a pause of ${run.config.pauseSeconds} s after each chunk`);
       }
       if (parts.length)
         log(run, now, "info", `Changed by ${cmd.by ?? "user"}: ${parts.join("; ")}. Finished and running chunks are unchanged.`);
