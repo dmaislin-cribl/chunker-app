@@ -24,14 +24,121 @@ __export(engine_exports, {
 });
 module.exports = __toCommonJS(engine_exports);
 
+// shared/usageGroups.ts
+var SYSTEM_GROUP = "system";
+var DEFAULT_GROUP = "default";
+var DEFAULT_API_GROUP = "default_api_credentials";
+function groupFor(groups, ids, apiCredential = false) {
+  const keys = ids.filter(Boolean).map((k) => k.toLowerCase());
+  const byMember = groups.find((g) => g.id !== SYSTEM_GROUP && g.users && Object.keys(g.users).some((u) => keys.includes(u.toLowerCase())));
+  if (byMember)
+    return byMember;
+  const others = groups.filter((g) => g.id !== SYSTEM_GROUP);
+  if (others.length === 1 && !others[0].users)
+    return others[0];
+  return groups.find((g) => g.id === (apiCredential ? DEFAULT_API_GROUP : DEFAULT_GROUP)) ?? groups.find((g) => g.id === DEFAULT_GROUP);
+}
+
 // shared/searchCapacity.ts
 var CONCURRENCY_LIMIT = 1e3;
+var pctOf = (v) => {
+  if (typeof v !== "string" || !v.trim().endsWith("%"))
+    return void 0;
+  const n3 = Number(v.trim().slice(0, -1));
+  return Number.isFinite(n3) && n3 > 0 ? n3 : void 0;
+};
+var countOf = (v) => {
+  if (pctOf(v) !== void 0)
+    return void 0;
+  const n3 = typeof v === "string" ? Number(v) : v;
+  return typeof n3 === "number" && Number.isFinite(n3) && n3 > 0 ? Math.floor(n3) : void 0;
+};
+function resolveLimit(v, base) {
+  const c = countOf(v);
+  if (c !== void 0)
+    return c;
+  const p = pctOf(v);
+  return p !== void 0 && base !== void 0 && base > 0 ? Math.max(1, Math.ceil(base * p / 100)) : void 0;
+}
+var limitOf = (g, key) => g?.rules?.[key]?.limit;
 function cpusOf(info) {
   const item = info?.items?.[0];
   const cpus = item?.cpus;
   const n3 = Array.isArray(cpus) ? cpus.length : typeof cpus === "number" ? cpus : void 0;
   return n3 && n3 > 0 ? n3 : void 0;
 }
+function resolveCapacity(p) {
+  const { groups = [], limits, cpus } = p;
+  const dyn = limits?.dynamicMaxConcurrentSearches;
+  const dynamic = dyn?.enabled === true;
+  const system = groups.find((g) => g.id === SYSTEM_GROUP);
+  let sysNow;
+  let sysMax;
+  let setBy = "";
+  if (dynamic) {
+    sysMax = resolveLimit(dyn?.max, cpus);
+    const live = typeof dyn?.dynamicCap === "number" && dyn.dynamicCap > 0 ? dyn.dynamicCap : void 0;
+    sysNow = live ?? resolveLimit(dyn?.initial, cpus) ?? sysMax;
+    if (sysNow !== void 0 && sysMax !== void 0)
+      sysNow = Math.min(sysNow, sysMax);
+    sysMax ??= sysNow;
+    setBy = `dynamic concurrency${cpus ? ` on a ${cpus}-CPU Leader` : ""}${live === void 0 ? ", starting value" : ""}`;
+  } else {
+    const v = limitOf(system, "maxConcurrentSearches") ?? limits?.maxConcurrentSearches;
+    sysNow = sysMax = resolveLimit(v, cpus);
+    if (sysNow !== void 0)
+      setBy = `the system's Overall limit (${typeof v === "string" && pctOf(v) ? `${v} of ${cpus} CPUs = ` : ""}${sysNow})`;
+  }
+  const caps = (g, sys) => {
+    if (!g)
+      return [];
+    const overallV = limitOf(g, "maxConcurrentSearches");
+    const base = dynamic ? sys : cpus;
+    const overall = resolveLimit(overallV, base);
+    const perUserV = limitOf(g, "maxConcurrentAdhocSearchesPerUser");
+    const perUser = resolveLimit(perUserV, countOf(overallV) ?? (dynamic ? sys : cpus));
+    const show = (v, n3) => pctOf(v) ? `${v} = ${n3}` : `${n3}`;
+    return [
+      ...overall !== void 0 ? [{ n: overall, why: `Usage Group ${g.id}: Overall limit ${show(overallV, overall)}` }] : [],
+      ...perUser !== void 0 ? [{ n: perUser, why: `Usage Group ${g.id}: ad hoc searches per user ${show(perUserV, perUser)}` }] : []
+    ];
+  };
+  const mine = groupFor(groups, p.memberIds);
+  const group = mine && mine.id !== SYSTEM_GROUP ? mine : void 0;
+  const sysPerUser = (s) => caps(system ? { ...system, rules: { maxConcurrentAdhocSearchesPerUser: system.rules?.maxConcurrentAdhocSearchesPerUser } } : void 0, s);
+  const at = (s) => [
+    ...s !== void 0 ? [{ n: s, why: setBy }] : [],
+    ...caps(group, s),
+    ...sysPerUser(s)
+  ];
+  const nowCaps = at(sysNow);
+  if (!nowCaps.length)
+    return void 0;
+  const tight = nowCaps.reduce((a, b) => b.n < a.n ? b : a);
+  const maxCaps = at(sysMax);
+  const ceiling = Math.max(tight.n, maxCaps.length ? Math.min(...maxCaps.map((c) => c.n)) : tight.n);
+  const running = p.running;
+  return {
+    now: tight.n,
+    ceiling: dynamic ? ceiling : tight.n,
+    dynamic,
+    ...cpus ? { cpus } : {},
+    setBy: tight.why,
+    ...running !== void 0 ? { running, available: Math.max(0, tight.n - running) } : {}
+  };
+}
+async function readCapacity(api, memberIds, o = {}) {
+  const soft = (p) => p.catch(() => void 0);
+  const [groups, limits, cpus, jobs] = await Promise.all([
+    soft(api.listUsageGroups()),
+    soft(api.searchLimits()),
+    soft(api.leaderCpus()),
+    o.running === false ? Promise.resolve(void 0) : soft(api.listJobs({ limit: RUNNING_CHECK_JOBS }))
+  ]);
+  const running = jobs ? jobs.items.filter((j) => j.status.toLowerCase() === "running").length : void 0;
+  return resolveCapacity({ groups, memberIds, limits, cpus, running });
+}
+var RUNNING_CHECK_JOBS = 100;
 
 // shared/streamLoad.ts
 var GB_PER_DAY_PER_PROCESS = { arm: 480, x86: 200 };
@@ -1321,10 +1428,11 @@ function validateHistory(config) {
 var ENGINE_SIZES = ["3xsmall", "2xsmall", "xsmall", "small", "medium", "large", "xlarge", "2xlarge"];
 var DEFAULT_SETTINGS = {
   engine: "auto",
-  defaultConcurrency: 2,
-  // 1.3.57: no app limit by default; New run holds runs to what Cribl Search allows (shared/searchCapacity.ts).
-  maxConcurrency: 1e3,
-  retries: 2,
+  // 1.3.74: gentle defaults (1 at a time, at most 3, 3 retries). Runs are also always held to what
+  // Cribl Search allows (shared/searchCapacity.ts, shared/engine/searchCap.ts).
+  defaultConcurrency: 1,
+  maxConcurrency: 3,
+  retries: 3,
   pollIntervalSeconds: 3,
   backendPollSeconds: 10,
   jobTimeoutMinutes: 60,
@@ -4311,6 +4419,81 @@ function retrySafe(run) {
   return run.config.delivery === "export" && !!run.config.export?.tag;
 }
 
+// shared/searchLoad.ts
+var QUEUED_AFTER_MS = 3e4;
+var QUEUE_NOTICE_MS = 6e4;
+var LOAD_CHECK_MS = 2 * 6e4;
+var LOAD_CHECK_JOBS = 100;
+var QUEUED_STATUSES = /* @__PURE__ */ new Set(["queued", "pending", "waiting"]);
+function isQueuedSearch(c, now) {
+  if (c.status !== "running" || !c.jobId)
+    return false;
+  const s = (c.jobStatus ?? "").toLowerCase();
+  if (QUEUED_STATUSES.has(s))
+    return true;
+  return (s === "new" || s === "") && c.startedAt !== void 0 && now - c.startedAt >= QUEUED_AFTER_MS;
+}
+function queuedCount(run, now) {
+  return run.chunks.filter((c) => isQueuedSearch(c, now)).length;
+}
+function otherSearches(jobs, mine) {
+  let outside = 0;
+  let outsideQueued = 0;
+  let app = 0;
+  const users = /* @__PURE__ */ new Set();
+  for (const j of jobs) {
+    if (!j.id || mine.has(j.id) || isTerminalJobStatus(j.status))
+      continue;
+    if (j.appOwned) {
+      app++;
+      continue;
+    }
+    outside++;
+    if (QUEUED_STATUSES.has(j.status.toLowerCase()) || j.status === "new" && !j.started)
+      outsideQueued++;
+    const who = j.displayUser ?? j.user;
+    if (who)
+      users.add(who);
+  }
+  return { outside, outsideQueued, app, users: [...users].slice(0, 5) };
+}
+var plural = (n3, one, many = `${one}es`) => `${n3.toLocaleString("en-US")} ${n3 === 1 ? one : many}`;
+function loadText(load, concurrency) {
+  const parts = [`${plural(load.queued, "search")} of this run ${load.queued === 1 ? "is" : "are"} waiting in the Cribl Search queue instead of running, so ${load.queued === 1 ? "it holds a slot" : "they hold slots"} of the run's ${concurrency} at a time without doing work.`];
+  if (load.outside !== void 0) {
+    parts.push(load.outside ? `Cribl Search is also running ${plural(load.outside, "other search", "other searches")} from outside this app${load.users?.length ? ` (${load.users.join(", ")})` : ""}${load.outsideQueued ? `, ${load.outsideQueued.toLocaleString("en-US")} of them queued too` : ""}${load.app ? `, and ${plural(load.app, "search", "searches")} from other runs of this app` : ""}.` : load.app ? `Other runs of this app have ${plural(load.app, "search", "searches")} going; nothing else visible to the app is running.` : "No other unfinished searches are visible to the app, so the queue is probably this run alone: its parallel searches at a time is above what your Usage Group allows.");
+  }
+  parts.push("To get going again: lower Parallel searches at a time (running searches are not interrupted), pause the run until the other searches finish, or wait; the queued searches start as slots free up.");
+  return parts.join(" ");
+}
+async function trackSearchLoad(run, now, api, canSpend) {
+  const queued = queuedCount(run, now);
+  const prev = run.load;
+  if (!queued) {
+    if (!prev)
+      return void 0;
+    delete run.load;
+    return prev.noticedAt ? { level: "info", message: "The run's searches are no longer waiting in the Cribl Search queue." } : void 0;
+  }
+  const load = { ...prev ?? { since: now }, queued };
+  run.load = load;
+  if (now - load.since < QUEUE_NOTICE_MS)
+    return void 0;
+  if ((!load.checkedAt || now - load.checkedAt >= LOAD_CHECK_MS) && (!canSpend || canSpend(1))) {
+    load.checkedAt = now;
+    try {
+      const { items } = await api.listJobs({ limit: LOAD_CHECK_JOBS });
+      const mine = new Set(run.chunks.flatMap((c) => c.jobId ? [c.jobId] : []));
+      Object.assign(load, otherSearches(items, mine));
+    } catch {
+    }
+  }
+  if (load.noticedAt)
+    return void 0;
+  load.noticedAt = now;
+  return { level: "warn", message: loadText(load, run.config.concurrency) };
+}
+
 // shared/engine/core.ts
 var LAUNCH_GRACE_MS = 2 * 6e4;
 var VERIFY_INTERVAL_MS = 3e4;
@@ -4504,6 +4687,45 @@ function noteCanceledOutside(run, now, what, jobId, reason, chunkId) {
     return false;
   run.canceledOutside ??= { at: now, jobId, what, ...reason ? { reason } : {}, ...chunkId ? { chunkId } : {} };
   return true;
+}
+
+// shared/engine/searchCap.ts
+var SEARCH_CAP_CHECK_MS = 5 * 6e4;
+var SEARCH_CAP_IDLE_MS = 30 * 6e4;
+var DEFAULT_MEMBER_IDS = ["chunker"];
+function searchCapLimit(run) {
+  const n3 = run.searchCap?.limit;
+  return n3 !== void 0 && n3 >= 1 ? n3 : Infinity;
+}
+async function checkSearchCap(run, deps) {
+  if (run.config.delivery === "collect" || run.status !== "running")
+    return;
+  if (!run.chunks.some((c) => c.status === "pending"))
+    return;
+  const now = deps.now();
+  if (run.config.concurrency <= 1)
+    return;
+  const every = queuedCount(run, now) > 0 ? SEARCH_CAP_CHECK_MS : SEARCH_CAP_IDLE_MS;
+  if (run.searchCap && now - run.searchCap.at < every)
+    return;
+  if (deps.canSpend && !deps.canSpend(4))
+    return;
+  const prev = searchCapLimit(run);
+  const cap = await readCapacity(deps.api, deps.memberIds ?? DEFAULT_MEMBER_IDS, { running: false }).catch(() => void 0);
+  if (!cap || !(cap.now >= 1)) {
+    run.searchCap = { ...run.searchCap, at: now };
+    return;
+  }
+  run.searchCap = { at: now, limit: cap.now, setBy: cap.setBy };
+  const want = run.config.concurrency;
+  const was = Math.min(prev, want);
+  const is = Math.min(cap.now, want);
+  if (is === was)
+    return;
+  if (is < want)
+    log(run, now, "info", `Cribl Search allows ${cap.now.toLocaleString("en-US")} ${cap.now === 1 ? "search" : "searches"} at a time now (set by ${cap.setBy}), so the run starts at most ${is.toLocaleString("en-US")} at once instead of ${want.toLocaleString("en-US")}.`);
+  else
+    log(run, now, "info", `Cribl Search allows ${cap.now.toLocaleString("en-US")} searches at a time now; back to ${want.toLocaleString("en-US")} at once.`);
 }
 
 // shared/engine/chunks.ts
@@ -4983,7 +5205,7 @@ async function launchChunks(run, deps) {
   const flow = tuneFlow(run, now0, pending);
   if (flow.message)
     log(run, now0, "info", flow.message);
-  let limit = Math.min(run.config.concurrency, run.throttle?.limit ?? Infinity, flow.limit, run.stream?.limit ?? Infinity);
+  let limit = Math.min(run.config.concurrency, run.throttle?.limit ?? Infinity, flow.limit, run.stream?.limit ?? Infinity, run.config.delivery === "collect" ? Infinity : searchCapLimit(run));
   if (run.config.waitForEach) {
     if (inFlight || run.chunks.some((c) => c.resume?.jobId))
       return;
@@ -6398,81 +6620,6 @@ function finalize(run, status, now) {
     setFinal(run, status, now);
 }
 
-// shared/searchLoad.ts
-var QUEUED_AFTER_MS = 3e4;
-var QUEUE_NOTICE_MS = 6e4;
-var LOAD_CHECK_MS = 2 * 6e4;
-var LOAD_CHECK_JOBS = 100;
-var QUEUED_STATUSES = /* @__PURE__ */ new Set(["queued", "pending", "waiting"]);
-function isQueuedSearch(c, now) {
-  if (c.status !== "running" || !c.jobId)
-    return false;
-  const s = (c.jobStatus ?? "").toLowerCase();
-  if (QUEUED_STATUSES.has(s))
-    return true;
-  return (s === "new" || s === "") && c.startedAt !== void 0 && now - c.startedAt >= QUEUED_AFTER_MS;
-}
-function queuedCount(run, now) {
-  return run.chunks.filter((c) => isQueuedSearch(c, now)).length;
-}
-function otherSearches(jobs, mine) {
-  let outside = 0;
-  let outsideQueued = 0;
-  let app = 0;
-  const users = /* @__PURE__ */ new Set();
-  for (const j of jobs) {
-    if (!j.id || mine.has(j.id) || isTerminalJobStatus(j.status))
-      continue;
-    if (j.appOwned) {
-      app++;
-      continue;
-    }
-    outside++;
-    if (QUEUED_STATUSES.has(j.status.toLowerCase()) || j.status === "new" && !j.started)
-      outsideQueued++;
-    const who = j.displayUser ?? j.user;
-    if (who)
-      users.add(who);
-  }
-  return { outside, outsideQueued, app, users: [...users].slice(0, 5) };
-}
-var plural = (n3, one, many = `${one}es`) => `${n3.toLocaleString("en-US")} ${n3 === 1 ? one : many}`;
-function loadText(load, concurrency) {
-  const parts = [`${plural(load.queued, "search")} of this run ${load.queued === 1 ? "is" : "are"} waiting in the Cribl Search queue instead of running, so ${load.queued === 1 ? "it holds a slot" : "they hold slots"} of the run's ${concurrency} at a time without doing work.`];
-  if (load.outside !== void 0) {
-    parts.push(load.outside ? `Cribl Search is also running ${plural(load.outside, "other search", "other searches")} from outside this app${load.users?.length ? ` (${load.users.join(", ")})` : ""}${load.outsideQueued ? `, ${load.outsideQueued.toLocaleString("en-US")} of them queued too` : ""}${load.app ? `, and ${plural(load.app, "search", "searches")} from other runs of this app` : ""}.` : load.app ? `Other runs of this app have ${plural(load.app, "search", "searches")} going; nothing else visible to the app is running.` : "No other unfinished searches are visible to the app, so the queue is probably this run alone: its parallel searches at a time is above what your Usage Group allows.");
-  }
-  parts.push("To get going again: lower Parallel searches at a time (running searches are not interrupted), pause the run until the other searches finish, or wait; the queued searches start as slots free up.");
-  return parts.join(" ");
-}
-async function trackSearchLoad(run, now, api, canSpend) {
-  const queued = queuedCount(run, now);
-  const prev = run.load;
-  if (!queued) {
-    if (!prev)
-      return void 0;
-    delete run.load;
-    return prev.noticedAt ? { level: "info", message: "The run's searches are no longer waiting in the Cribl Search queue." } : void 0;
-  }
-  const load = { ...prev ?? { since: now }, queued };
-  run.load = load;
-  if (now - load.since < QUEUE_NOTICE_MS)
-    return void 0;
-  if ((!load.checkedAt || now - load.checkedAt >= LOAD_CHECK_MS) && (!canSpend || canSpend(1))) {
-    load.checkedAt = now;
-    try {
-      const { items } = await api.listJobs({ limit: LOAD_CHECK_JOBS });
-      const mine = new Set(run.chunks.flatMap((c) => c.jobId ? [c.jobId] : []));
-      Object.assign(load, otherSearches(items, mine));
-    } catch {
-    }
-  }
-  if (load.noticedAt)
-    return void 0;
-  load.noticedAt = now;
-  return { level: "warn", message: loadText(load, run.config.concurrency) };
-}
-
 // shared/engine/resume.ts
 function settled(run, c, n3, now) {
   delete c.resume;
@@ -7796,10 +7943,15 @@ async function stepRun(input, deps) {
         await watchStream(run, deps);
       if (run.config.adaptive)
         adaptChunks(run, now);
+      const capFirst = !run.searchCap;
+      if (capFirst && run.engine === deps.engine && run.status === "running")
+        await checkSearchCap(run, deps);
       if (run.engine === deps.engine && run.status === "running")
         await countResumes(run, jobs);
       if (run.engine === deps.engine && run.status === "running")
         await launchChunks(run, jobs);
+      if (!capFirst && run.engine === deps.engine && run.status === "running")
+        await checkSearchCap(run, deps);
       if (progressDue(run, deps.now()))
         await raiseProgressAlert(run, deps);
       const leaves = leafChunks(run.chunks);
@@ -9477,6 +9629,7 @@ async function driveRun(runId, opts) {
     now,
     engine: opts.engine,
     canSpend: opts.canSpend,
+    memberIds: opts.memberIds,
     checkpoint: (r) => opts.store.kv.put(`runs/doc/${r.id}`, r),
     markAlertSearches: (ids, at) => markAlertSearches(opts.store.kv, ids, at),
     claimAlert: (rid, key, at, limit) => opts.store.claimAlert(rid, key, at, limit.max, limit.windowMs),
@@ -9819,7 +9972,7 @@ async function onRequest(request, context) {
         if (budget.remaining < 6 + HEALTH_WRITE_CALLS)
           break;
         try {
-          const run = await driveRun(id, { api, store, engine: "backend", canSpend: (n3) => budget.remaining - n3 >= 4 + HEALTH_WRITE_CALLS });
+          const run = await driveRun(id, { api, store, engine: "backend", memberIds: [context.appId], canSpend: (n3) => budget.remaining - n3 >= 4 + HEALTH_WRITE_CALLS });
           driven++;
           const why = run && waitingReason(run, Date.now());
           if (why)

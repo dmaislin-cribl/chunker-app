@@ -1349,10 +1349,11 @@ var ENGINE_SIZE_INFO = {
 };
 var DEFAULT_SETTINGS = {
   engine: "auto",
-  defaultConcurrency: 2,
-  // 1.3.57: no app limit by default; New run holds runs to what Cribl Search allows (shared/searchCapacity.ts).
-  maxConcurrency: 1e3,
-  retries: 2,
+  // 1.3.74: gentle defaults (1 at a time, at most 3, 3 retries). Runs are also always held to what
+  // Cribl Search allows (shared/searchCapacity.ts, shared/engine/searchCap.ts).
+  defaultConcurrency: 1,
+  maxConcurrency: 3,
+  retries: 3,
   pollIntervalSeconds: 3,
   backendPollSeconds: 10,
   jobTimeoutMinutes: 60,
@@ -4634,6 +4635,10 @@ function resetChunk(c) {
 }
 var CREATE_RETRY_MS = 15 * 6e4;
 
+// shared/engine/searchCap.ts
+var SEARCH_CAP_CHECK_MS = 5 * 6e4;
+var SEARCH_CAP_IDLE_MS = 30 * 6e4;
+
 // shared/engine/chunks.ts
 function rememberCancel(run, jobId, now = Date.now()) {
   run.pendingCancels = [.../* @__PURE__ */ new Set([...run.pendingCancels ?? [], jobId])].slice(-200);
@@ -6529,7 +6534,7 @@ async function saveNewRun(d, config, engine, id = newRunId(), extras = {}) {
 async function saveNewPartRuns(d, configs, engine, extras = {}) {
   const runs = createPartRuns(configs, engine, d.now?.() ?? Date.now(), d.user, extras.partsMode, extras.staggerMinutes);
   for (const r of [...runs].reverse())
-    await d.store.saveRun({ ...r, estimate: void 0, approval: extras.approval });
+    await d.store.saveRun({ ...r, estimate: void 0, approval: extras.approval, ...extras.searchCap ? { searchCap: extras.searchCap } : {} });
   d.wake?.(engine);
   return runs;
 }
