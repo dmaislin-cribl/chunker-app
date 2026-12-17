@@ -7987,7 +7987,7 @@ function configFromSpec(spec, settings, opts) {
     latest,
     chunkSeconds: size.seconds,
     chunkLabel: chunkLabel(size.amount, size.unit),
-    order: spec.order ?? "oldest",
+    order: spec.order ?? "newest",
     concurrency: spec.concurrency ?? settings.defaultConcurrency,
     delivery: collecting ? "collect" : sends ? delivery : exportKind ? "export" : "search",
     send: sends && !(delivery === "lake" && spec.destinations?.length) ? { group, url: group === CUSTOM_URL_GROUP ? spec.sendUrl?.trim() : void 0, tee, routing: delivery === "direct" ? routingFromSpec(spec) : void 0 } : void 0,
