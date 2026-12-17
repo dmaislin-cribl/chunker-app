@@ -1619,23 +1619,35 @@ var EVENT_TIME_DIVISOR = { s: "1", ms: "1000", us: "1000000", ns: "1000000000" }
 function fieldRef(name) {
   return `['${name}']`;
 }
+var EVENT_FIELD_NAME = /^[A-Za-z_@][\w@.-]*$/;
 function validateEventTime(et) {
-  if (!IDENTIFIER.test(et.field))
-    return `"${et.field}" is not a valid field name. Use letters, digits and underscores.`;
+  if (!EVENT_FIELD_NAME.test(et.field))
+    return `"${et.field}" is not a valid field name. Use letters, digits, _, @, . and -.`;
   if (et.field === "_time")
     return "Choose the field that holds the event\u2019s own time, not _time.";
-  if (!["auto", "s", "ms", "us", "ns"].includes(et.unit))
-    return "Choose the unit of the event time field.";
+  if (!["auto", "text", "s", "ms", "us", "ns"].includes(et.unit))
+    return "Choose how the event time field is written.";
+  if (et.zoneMinutes !== void 0 && (!Number.isInteger(et.zoneMinutes) || et.zoneMinutes < -720 || et.zoneMinutes > 840))
+    return "The time zone offset must be between -12:00 and +14:00.";
   return void 0;
 }
-function eventTimeStage(et) {
+var ZONE_SUFFIX_REGEX = "(z|Z|[+-][0-9][0-9]:?[0-9][0-9]|GMT|UTC)$";
+function eventTimeValue(et) {
   const err = validateEventTime(et);
   if (err)
     throw new Error(err);
-  const v = `todouble(${fieldRef(et.field)})`;
-  const div = et.unit === "auto" ? `iff(${v} > 100000000000000000, 1000000000, iff(${v} > 100000000000000, 1000000, iff(${v} > 100000000000, 1000, 1)))` : EVENT_TIME_DIVISOR[et.unit];
-  const value = div === "1" ? v : `${v} / ${div}`;
-  return `extend _time=iff(isnotnull(${v}), ${value}, _time)`;
+  const f = fieldRef(et.field);
+  const n3 = `todouble(${f})`;
+  const num2 = et.unit === "text" ? void 0 : et.unit === "auto" ? `${n3} / iff(${n3} > 100000000000000000, 1000000000, iff(${n3} > 100000000000000, 1000000, iff(${n3} > 100000000000, 1000, 1)))` : EVENT_TIME_DIVISOR[et.unit] === "1" ? n3 : `${n3} / ${EVENT_TIME_DIVISOR[et.unit]}`;
+  const t = `todouble(todatetime(${f}))`;
+  const zone = et.zoneMinutes ? `iff(tostring(${f}) matches regex "${ZONE_SUFFIX_REGEX}", ${t}, ${t} - ${et.zoneMinutes * 60})` : t;
+  const text = et.unit === "auto" || et.unit === "text" ? zone : void 0;
+  const parts = [num2, text].filter(Boolean);
+  return parts.length === 1 ? parts[0] : `coalesce(${parts.join(", ")})`;
+}
+function eventTimeStage(et) {
+  const set = `extend _time=coalesce(${eventTimeValue(et)}, _time)`;
+  return et.keepSource ? `extend _time_source=_time | ${set}` : set;
 }
 function withExtraFields(query, fields, tags, eventTime) {
   let q = query;

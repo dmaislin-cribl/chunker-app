@@ -1691,23 +1691,35 @@ var EVENT_TIME_DIVISOR = { s: "1", ms: "1000", us: "1000000", ns: "1000000000" }
 function fieldRef(name) {
   return `['${name}']`;
 }
+var EVENT_FIELD_NAME = /^[A-Za-z_@][\w@.-]*$/;
 function validateEventTime(et) {
-  if (!IDENTIFIER.test(et.field))
-    return `"${et.field}" is not a valid field name. Use letters, digits and underscores.`;
+  if (!EVENT_FIELD_NAME.test(et.field))
+    return `"${et.field}" is not a valid field name. Use letters, digits, _, @, . and -.`;
   if (et.field === "_time")
     return "Choose the field that holds the event\u2019s own time, not _time.";
-  if (!["auto", "s", "ms", "us", "ns"].includes(et.unit))
-    return "Choose the unit of the event time field.";
+  if (!["auto", "text", "s", "ms", "us", "ns"].includes(et.unit))
+    return "Choose how the event time field is written.";
+  if (et.zoneMinutes !== void 0 && (!Number.isInteger(et.zoneMinutes) || et.zoneMinutes < -720 || et.zoneMinutes > 840))
+    return "The time zone offset must be between -12:00 and +14:00.";
   return void 0;
 }
-function eventTimeStage(et) {
+var ZONE_SUFFIX_REGEX = "(z|Z|[+-][0-9][0-9]:?[0-9][0-9]|GMT|UTC)$";
+function eventTimeValue(et) {
   const err = validateEventTime(et);
   if (err)
     throw new Error(err);
-  const v = `todouble(${fieldRef(et.field)})`;
-  const div = et.unit === "auto" ? `iff(${v} > 100000000000000000, 1000000000, iff(${v} > 100000000000000, 1000000, iff(${v} > 100000000000, 1000, 1)))` : EVENT_TIME_DIVISOR[et.unit];
-  const value = div === "1" ? v : `${v} / ${div}`;
-  return `extend _time=iff(isnotnull(${v}), ${value}, _time)`;
+  const f = fieldRef(et.field);
+  const n3 = `todouble(${f})`;
+  const num3 = et.unit === "text" ? void 0 : et.unit === "auto" ? `${n3} / iff(${n3} > 100000000000000000, 1000000000, iff(${n3} > 100000000000000, 1000000, iff(${n3} > 100000000000, 1000, 1)))` : EVENT_TIME_DIVISOR[et.unit] === "1" ? n3 : `${n3} / ${EVENT_TIME_DIVISOR[et.unit]}`;
+  const t2 = `todouble(todatetime(${f}))`;
+  const zone = et.zoneMinutes ? `iff(tostring(${f}) matches regex "${ZONE_SUFFIX_REGEX}", ${t2}, ${t2} - ${et.zoneMinutes * 60})` : t2;
+  const text = et.unit === "auto" || et.unit === "text" ? zone : void 0;
+  const parts = [num3, text].filter(Boolean);
+  return parts.length === 1 ? parts[0] : `coalesce(${parts.join(", ")})`;
+}
+function eventTimeStage(et) {
+  const set = `extend _time=coalesce(${eventTimeValue(et)}, _time)`;
+  return et.keepSource ? `extend _time_source=_time | ${set}` : set;
 }
 function withExtraFields(query, fields, tags, eventTime) {
   let q = query;
@@ -7979,7 +7991,7 @@ function configFromSpec(spec, settings, opts) {
     timeZone: spec.timeZone ?? settings.defaultTimeZone,
     extraFields: collecting ? [] : (spec.extraFields ?? []).filter((f) => f?.name?.trim()),
     tags: !collecting && spec.tags?.length ? { field: DEFAULT_TAG_FIELD, templates: spec.tags, values: [] } : void 0,
-    eventTime: !collecting && spec.eventTimeField?.trim() ? { field: spec.eventTimeField.trim(), unit: spec.eventTimeUnit ?? "auto" } : void 0,
+    eventTime: !collecting && spec.eventTimeField?.trim() ? { field: spec.eventTimeField.trim(), unit: spec.eventTimeUnit ?? "auto", ...spec.eventTimeZoneMinutes ? { zoneMinutes: Math.round(spec.eventTimeZoneMinutes) } : {}, ...spec.eventTimeKeepSource ? { keepSource: true } : {} } : void 0,
     maxResults: spec.maxResults,
     ...spec.sourceLimit && spec.sourceLimit > 0 && spec.splunk?.mode !== "paged" ? { sourceLimit: Math.round(spec.sourceLimit) } : {},
     targetEvents: spec.chunk ? void 0 : spec.targetEvents,
@@ -8705,8 +8717,9 @@ var SPEC_SCHEMA = {
     lakeVersion: { type: "string", enum: ["v1", "v2"] },
     datasetSuffix: { type: "boolean", description: "Add _YYYYmmddHH to a new dataset name. Default true." },
     lakeFormat: { type: "string", enum: ["parquet", "json"], description: "export-lake + createDataset: storage format of the new Lake dataset. Parquet searches faster and is the default, as in New run." },
-    eventTimeField: { type: "string", description: "Set each event's _time from this epoch field before it is written, so a day-partitioned source (list_datasets says repartition) lands under each event's own hour. Amazon Security Lake: time." },
-    eventTimeUnit: { type: "string", enum: ["auto", "s", "ms", "us", "ns"], description: "Unit of eventTimeField. Default auto. Amazon Security Lake: ms." },
+    eventTimeField: { type: "string", description: "Set _time from this field before writing when _time is per file/day (repartition; CloudTrail: eventTime). Epoch or date text. Security Lake: time." },
+    eventTimeUnit: { type: "string", enum: ["auto", "text", "s", "ms", "us", "ns"], description: "Security Lake: ms." },
+    eventTimeZoneMinutes: { type: "number", description: "Offset, zoneless times." },
     deleteCacheAfterSend: { type: "boolean" },
     autoSend: { type: "boolean", description: "lake: send without waiting for send_cache." },
     rowLimit: { type: "number" },
