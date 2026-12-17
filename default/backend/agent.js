@@ -7995,7 +7995,7 @@ function configFromSpec(spec, settings, opts) {
       kind: exportKind,
       datasetId: (spec.dataset ?? "").trim(),
       lakeId: exportKind === "lake" ? settings.lakeId : void 0,
-      create: spec.createDataset ? exportKind === "lake" ? { retentionDays: retention, searchVersion: lakeVersion, suffix: suffix || void 0, format: spec.lakeFormat ?? "parquet" } : { retentionDays: retention, engineId: (spec.engine ?? "").trim(), newEngine: spec.newEngineSize ? { tierSize: spec.newEngineSize } : void 0, suffix: suffix || void 0 } : void 0,
+      create: spec.createDataset ? exportKind === "lake" ? { retentionDays: retention, searchVersion: lakeVersion, suffix: suffix || void 0, format: spec.lakeFormat ?? "json" } : { retentionDays: retention, engineId: (spec.engine ?? "").trim(), newEngine: spec.newEngineSize ? { tierSize: spec.newEngineSize } : void 0, suffix: suffix || void 0 } : void 0,
       tag: true,
       tee
     } : void 0,
@@ -8743,7 +8743,7 @@ var SPEC_SCHEMA = {
     newEngineSize: { type: "string", description: "Create that engine at this size (3xsmall \u2026 2xlarge)." },
     lakeVersion: { type: "string", enum: ["v1", "v2"] },
     datasetSuffix: { type: "boolean", description: "Add _YYYYmmddHH to a new dataset name. Default true." },
-    lakeFormat: { type: "string", enum: ["parquet", "json"], description: "export-lake + createDataset: storage format of the new Lake dataset. Parquet searches faster and is the default, as in New run." },
+    lakeFormat: { type: "string", enum: ["parquet", "json"], description: "export-lake + createDataset: storage format of the new Lake dataset. JSON by default, as in New run." },
     eventTimeField: { type: "string", description: "Set _time from this field before writing when _time is per file/day (repartition; CloudTrail: eventTime). Epoch or date text. Security Lake: time." },
     eventTimeUnit: { type: "string", enum: ["auto", "text", "s", "ms", "us", "ns"], description: "Security Lake: ms." },
     eventTimeZoneMinutes: { type: "number", description: "Offset, zoneless times." },
