@@ -7498,6 +7498,14 @@ function notifyPhrase(t2) {
 function notifyText(prefix, parts) {
   return parts.length ? `${prefix} ${parts.join("; ")}` : prefix;
 }
+function chunkTally(chunks) {
+  const t2 = { pending: 0, running: 0, done: 0, failed: 0 };
+  for (const c of chunks) {
+    const k = cellOf(c);
+    t2[k === "retry" ? "running" : k]++;
+  }
+  return t2;
+}
 function chunkCells(chunks) {
   const per = Math.max(1, Math.ceil(chunks.length / MAX_CELLS));
   const cells = [];
@@ -7648,7 +7656,7 @@ function modelFromRun(run, opts) {
   const notifyLine = !alert ? "Notify: off for this run (in-app status only)" : run.alerted?.error ? `Notification problem: ${run.alerted.error}` : run.alerted?.confirm && confirmSummary(run.alerted.confirm).state === "problem" ? `Notification problem: ${confirmSummary(run.alerted.confirm).text}` : !notifyAll.length ? `${alertWhenText(alert, !!cfg.lake)}: a banner on the Runs page only (no Cribl notification target chosen)` : notifyText(run.alerted ? "Sent" : when, notifyAll);
   const steps = {
     data: { state: started ? "done" : "idle", progress: started ? 1 : void 0, detail: src.detail ?? (ds3.length ? `${ds3.length === 1 ? ds3[0] : `${ds3.length} datasets`}${cfg.query.includes("|") ? ", with your query" : ""}` : "Your KQL query") },
-    plan: { state: started ? "done" : "idle", progress: started ? 1 : void 0, detail: `${total.toLocaleString()} ${total === 1 ? "chunk" : "chunks"} of ${cfg.chunkLabel}${perCell > 1 ? ` (each square is ${perCell})` : ""}` },
+    plan: { state: started ? "done" : "idle", progress: started ? 1 : void 0, detail: `${total.toLocaleString()} ${total === 1 ? "chunk" : "chunks"} of ${cfg.chunkLabel}` },
     run: { state: runState, progress: runProgress, detail: runDetail },
     check: checkStep,
     deliver: deliverStep,
@@ -7668,6 +7676,7 @@ function modelFromRun(run, opts) {
     chunkLabel: cfg.chunkLabel,
     chunks: total,
     cells,
+    tally: chunkTally(leaves),
     perCell,
     rows: exampleRows(leaves, opts.fmtRow),
     lanes: Math.min(run.flow?.limit ?? run.throttle?.limit ?? cfg.concurrency, run.stream?.limit ?? Infinity),
