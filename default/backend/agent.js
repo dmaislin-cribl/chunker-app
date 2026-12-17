@@ -1988,6 +1988,7 @@ function toEngine(e) {
     deleting: typeof e.deletionStartedAt === "number" && e.deletionStartedAt > 0
   };
 }
+var DATASET_VIEW_TYPE = "dataset_view";
 var LAKEHOUSE_TYPES = /^(cribl_search|cribl_local)$/i;
 var MIGRATABLE_TYPES = /^(cribl_lake|s3|aws_s3|s3_.*|cribl_lake_.*)$/i;
 var CallBudget = class {
@@ -3199,11 +3200,11 @@ var CriblApi = class {
   // ---- Search datasets and Dataset Intelligence ----------------------------------------------------
   /** Every Search dataset the caller can read, with Dataset Intelligence status where available. */
   async searchDatasets() {
-    const res = await this.call(`/m/${SEARCH_GROUP}/search/datasets?datasetIntelligence=1`);
+    const [res, views] = await Promise.all([this.call(`/m/${SEARCH_GROUP}/search/datasets?datasetIntelligence=1`), this.datasetViews()]);
     if (!res.ok)
       return toError(res);
     const items = (await res.json())?.items ?? [];
-    return items.filter((d) => typeof d.id === "string" && d.id).map((d) => {
+    const datasets = items.filter((d) => typeof d.id === "string" && d.id).map((d) => {
       const type = typeof d.type === "string" ? d.type : void 0;
       return {
         id: String(d.id),
@@ -3219,7 +3220,34 @@ var CriblApi = class {
         enabledEndpoints: Array.isArray(d.enabledEndpoints) ? d.enabledEndpoints.map(String) : void 0,
         searchVersion: typeof d.searchVersion === "string" ? d.searchVersion : void 0
       };
-    }).sort((a, b) => a.id.localeCompare(b.id));
+    });
+    const ids = new Set(datasets.map((d) => d.id));
+    return [...datasets, ...views.filter((v) => !ids.has(v.id))].sort((a, b) => a.id.localeCompare(b.id));
+  }
+  /**
+   * Dataset views (1.3.63), as datasets of type DATASET_VIEW_TYPE. Cribl lists them apart from datasets,
+   * at search/dataset/views. Where the feature is off (404) or the caller can't read them, there are none.
+   */
+  async datasetViews() {
+    let res;
+    try {
+      res = await this.call(`/m/${SEARCH_GROUP}/search/dataset/views`);
+    } catch {
+      return [];
+    }
+    if (!res.ok)
+      return [];
+    const body = await res.json().catch(() => void 0);
+    const items = Array.isArray(body?.items) ? body.items : [];
+    return items.filter((v) => typeof v.id === "string" && v.id).map((v) => ({
+      id: String(v.id),
+      type: DATASET_VIEW_TYPE,
+      description: typeof v.description === "string" && v.description ? v.description : void 0,
+      lakehouse: false,
+      migratable: false,
+      view: true,
+      query: typeof v.query === "string" ? v.query : ""
+    }));
   }
   /** A Generic HTTP API provider's endpoints (shared/httpProvider.ts), or undefined if Cribl has none by that id. */
   async httpProvider(id) {
@@ -3810,6 +3838,8 @@ var MAX_LAKE_PARTITIONS = 3;
 var HIGH_CARDINALITY = /^(account_?id|accountid|host(name)?|ip|src_?ip|dest_?ip|user(name)?|id|uid|guid|file|path)$/i;
 function partitionAdvice(ds3) {
   const kind = `${ds3.type ?? ""} ${ds3.provider ?? ""}`;
+  if (ds3.type === "dataset_view")
+    return { coarse: false, summary: "Dataset view: reads the datasets its query names, partitioned as they are.", securityLake: false, partitions: [] };
   if (ds3.lakehouse)
     return { coarse: false, summary: "Lakehouse dataset: indexed by time.", securityLake: false, partitions: [] };
   if (/cribl_lake/i.test(kind) && !ds3.path) {
@@ -7676,7 +7706,8 @@ var KIND_BY_TYPE = {
   prometheus: "Prometheus",
   cribl_edge: "Cribl Edge",
   cribl_leader: "Cribl Leader",
-  cribl_meta: "Cribl metadata"
+  cribl_meta: "Cribl metadata",
+  dataset_view: "Dataset view"
 };
 var WORDS = { api: "API", aws: "AWS", gcp: "GCP", gcs: "GCS", http: "HTTP", s3: "S3" };
 function fromType(type) {
@@ -9407,14 +9438,14 @@ var AGENT_TOOLS = [
   {
     name: "list_datasets",
     title: "List Search datasets",
-    description: "Cribl Search datasets with their kind (Lakehouse, Cribl Lake, Amazon S3, Generic HTTP API, Snowflake\u2026), provider, which are Lakehouse (export-search targets) and which are Lake/S3 (can be migrated to Lakehouse).",
+    description: "Cribl Search datasets and Dataset views with their kind (Lakehouse, Cribl Lake, Amazon S3, Generic HTTP API, Snowflake, Dataset view\u2026), provider, which are Lakehouse (export-search targets) and which are Lake/S3 (can be migrated to Lakehouse).",
     readOnly: true,
     inputSchema: { type: "object", properties: {} },
     async run(ctx) {
       const ds3 = await ctx.api.searchDatasets();
       return ok(ds3.map((d) => {
         const p = partitionAdvice(d);
-        return { id: d.id, kind: datasetKind(d), type: d.type, provider: d.provider, ...d.type === HTTP_DATASET_TYPE ? { http: "Generic HTTP API: call check_http_dataset with the query before answering or planning (its provider may take no time range, so every chunk would return the same events). Pass the time range as arguments ({{earliest}}/{{latest}} or earliestTime()), and set spec.sourceLimit if the API caps events per call." } : {}, lakehouse: d.lakehouse, migratable: d.migratable, description: d.description, partitions: p.summary, ...p.coarse ? { repartition: `Coarser than an hour: suggest the Re-partition by hour goal (Export to Lake with eventTime ${p.eventTime ? `${p.eventTime.field}/${p.eventTime.unit}` : "<event time field>"}, Parquet) and 1-day chunks.` } : {} };
+        return { id: d.id, kind: datasetKind(d), type: d.type, provider: d.provider, ...d.type === HTTP_DATASET_TYPE ? { http: "Generic HTTP API: call check_http_dataset with the query before answering or planning (its provider may take no time range, so every chunk would return the same events). Pass the time range as arguments ({{earliest}}/{{latest}} or earliestTime()), and set spec.sourceLimit if the API caps events per call." } : {}, ...d.view ? { view: `Dataset view: a saved query over other datasets. Search it as dataset="<id>" like any dataset (a run on it runs the view's query per chunk). Read only: never an export target, and not deletable here.`, ...d.query ? { viewQuery: d.query } : {} } : {}, lakehouse: d.lakehouse, migratable: d.migratable, description: d.description, partitions: p.summary, ...p.coarse ? { repartition: `Coarser than an hour: suggest the Re-partition by hour goal (Export to Lake with eventTime ${p.eventTime ? `${p.eventTime.field}/${p.eventTime.unit}` : "<event time field>"}, Parquet) and 1-day chunks.` } : {} };
       }));
     }
   },
