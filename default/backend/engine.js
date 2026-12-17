@@ -4352,7 +4352,13 @@ function isQueryError(e) {
     return false;
   return /KustoError|mismatched input|no viable alternative|extraneous input|missing .* at|syntax error|parse error/i.test(e.message);
 }
-var QUERY_ERROR = /Cribl Search could not read the query/;
+function isDatasetDenied(e) {
+  return /datasets addressed in this query are disallowed by permissions/i.test(errMessage(e));
+}
+function datasetDeniedText(msg) {
+  return `${msg.replace(/\s*\(HTTP \d+\)\s*$/, "")}. Cribl Search would not let the run read the dataset: it needs GET on the dataset (or, for a Dataset view, on the view) for the app and for your role. Since 1.3.66 the app's policies include read access to Dataset views: after updating, an admin approves the new policies when Cribl asks, then start the run again. Every chunk reads the same datasets, so the other chunks were not started.`;
+}
+var QUERY_ERROR = /Cribl Search could not read the query|Cribl Search would not let the run read the dataset/;
 function queryErrorText(msg) {
   return `Cribl Search could not read the query: ${msg} Every chunk runs the same query, so the other chunks were not started. Fix the query (Test query on New run shows the error) and start the run again.`;
 }
@@ -4967,14 +4973,15 @@ async function launchChunks(run, deps) {
       }
       const msg = errMessage(e);
       const hint = permissionHint(msg);
-      if (isQueryError(e)) {
+      if (isQueryError(e) || isDatasetDenied(e)) {
+        const denied = isDatasetDenied(e);
         giveBack(i + 1);
-        failAttempt(run, c, now, queryErrorText(msg), false);
+        failAttempt(run, c, now, denied ? datasetDeniedText(msg) : queryErrorText(msg), false);
         for (const o of leafChunks(run.chunks)) {
           if (o === c || o.status !== "pending")
             continue;
           o.status = "failed";
-          o.error = "Not started: the query has an error (see the first failed chunk).";
+          o.error = denied ? "Not started: Cribl Search would not let the run read the dataset (see the first failed chunk)." : "Not started: the query has an error (see the first failed chunk).";
           o.completedAt = now;
         }
         return;
@@ -8160,12 +8167,13 @@ function validateSetup(config, settings) {
     if (e)
       errors.push(e);
   }
-  step = 1;
+  step = 0;
   if (config.eventTime) {
     const e = validateEventTime(config.eventTime);
     if (e)
       errors.push(`Event time: ${e}`);
   }
+  step = 1;
   if (config.tags?.templates.length) {
     const e = validateTags(config.tags);
     if (e)

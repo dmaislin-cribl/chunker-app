@@ -5382,12 +5382,13 @@ function validateSetup(config, settings) {
     if (e)
       errors.push(e);
   }
-  step = 1;
+  step = 0;
   if (config.eventTime) {
     const e = validateEventTime(config.eventTime);
     if (e)
       errors.push(`Event time: ${e}`);
   }
+  step = 1;
   if (config.tags?.templates.length) {
     const e = validateTags(config.tags);
     if (e)
