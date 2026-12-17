@@ -1335,6 +1335,8 @@ var DEFAULT_SETTINGS = {
   exportClause: "export to lake {dataset}",
   sendGroup: "default",
   maxChunks: 1e3,
+  maxChunksMode: "history",
+  historyMarginPct: 10,
   keepRuns: 100,
   approvalBytes: 1e12,
   approvalSearchHours: 24
@@ -1435,8 +1437,8 @@ function searchTimeSeconds(t, nowMs = Date.now()) {
     return Math.floor(ms2 / 1e3);
   throw new Error(`Can't fill {{earliest}} or {{latest}}: the time "${s}" isn't one the app reads. Use Unix seconds, ISO, now, or -24h.`);
 }
-function formatTime(sec, fmt) {
-  switch ((fmt ?? "iso").toLowerCase()) {
+function formatTime(sec, fmt2) {
+  switch ((fmt2 ?? "iso").toLowerCase()) {
     case "epoch":
       return String(Math.floor(sec));
     case "epoch_ms":
@@ -1454,7 +1456,7 @@ function fillTimeTokens(query, earliest, latest, nowMs = Date.now()) {
     return query;
   const e = searchTimeSeconds(earliest, nowMs);
   const l = searchTimeSeconds(latest, nowMs);
-  const out = query.replace(TIME_TOKEN, (_m, which, fmt) => formatTime(which.toLowerCase() === "earliest" ? e : l, fmt));
+  const out = query.replace(TIME_TOKEN, (_m, which, fmt2) => formatTime(which.toLowerCase() === "earliest" ? e : l, fmt2));
   const left = out.match(ANY_TOKEN);
   if (left)
     throw new Error(`Unknown time token ${left[0]}. Use {{earliest}}, {{latest}}, or add :ms, :epoch, :epoch_ms or :date.`);
@@ -4184,7 +4186,7 @@ function tuneFlow(run, now, pending) {
   const rate = (moved - f.movedAtStart) / (elapsed / 6e4);
   f.rates[L] = rate;
   restart();
-  const fmt = (n3) => Math.round(n3).toLocaleString();
+  const fmt2 = (n3) => Math.round(n3).toLocaleString();
   if (f.holdUntil && now < f.holdUntil)
     return { limit: L };
   if (f.holdUntil) {
@@ -4206,14 +4208,14 @@ function tuneFlow(run, now, pending) {
     f.holdUntil = now + FLOW_HOLD_MS;
     return {
       limit: f.limit,
-      message: `Throughput tuning: ${L} parallel searches at a time delivered ${fmt(rate)} events a minute, no more than ${below} (${fmt(prev)}), so Cribl Search looks saturated (often the coordinator that every export goes through). Running ${below} at a time; trying more again in ${FLOW_HOLD_MS / 6e4} minutes.`
+      message: `Throughput tuning: ${L} parallel searches at a time delivered ${fmt2(rate)} events a minute, no more than ${below} (${fmt2(prev)}), so Cribl Search looks saturated (often the coordinator that every export goes through). Running ${below} at a time; trying more again in ${FLOW_HOLD_MS / 6e4} minutes.`
     };
   }
   if (L < max) {
     const next = Math.min(max, L + flowStep(L));
     f.prev = L;
     f.limit = next;
-    return { limit: f.limit, message: `Throughput tuning: ${L} at a time delivered ${fmt(rate)} events a minute${prev !== void 0 ? ` (${fmt(prev)} with ${below})` : ""}; trying ${next}.` };
+    return { limit: f.limit, message: `Throughput tuning: ${L} at a time delivered ${fmt2(rate)} events a minute${prev !== void 0 ? ` (${fmt2(prev)} with ${below})` : ""}; trying ${next}.` };
   }
   return { limit: L };
 }
@@ -8123,6 +8125,29 @@ function canDrive(run) {
 }
 var NEWER_RUN_TEXT = "A newer version of the app wrote this run, so this version leaves it alone. Upgrade the app to keep it going.";
 
+// shared/chunkLimit.ts
+var MAX_CHUNKS_CAP = 5e3;
+var DEFAULT_HISTORY_MARGIN = 10;
+var fmt = (n3) => n3.toLocaleString("en-US");
+function chunkLimit(s) {
+  const jobs = s.criblHistoryMaxJobs && s.criblHistoryMaxJobs > 0 ? Math.floor(s.criblHistoryMaxJobs) : void 0;
+  const margin = Math.min(90, Math.max(0, s.historyMarginPct ?? DEFAULT_HISTORY_MARGIN));
+  if ((s.maxChunksMode ?? "history") === "history" && jobs) {
+    const raw = Math.max(1, Math.floor(jobs * (100 - margin) / 100));
+    const max = Math.min(MAX_CHUNKS_CAP, raw);
+    const capped = raw > MAX_CHUNKS_CAP ? `, and never more than ${fmt(MAX_CHUNKS_CAP)}` : "";
+    return { max, historyJobs: jobs, why: `${margin}% under Cribl Search's Search history job limit of ${fmt(jobs)}${capped}, so a run doesn't push its own or anyone else's jobs out of Search history` };
+  }
+  const fixed = Math.min(MAX_CHUNKS_CAP, Math.max(1, Math.floor(s.maxChunks)));
+  const over = jobs && fixed > jobs ? `; that is more than Cribl Search's Search history job limit of ${fmt(jobs)}, so a run that long pushes its first jobs out of Search history` : "";
+  return { max: fixed, ...jobs ? { historyJobs: jobs } : {}, why: (s.maxChunksMode ?? "history") === "history" ? `Settings' maximum: Cribl Search's Search history job limit couldn't be read` : `the fixed maximum in Settings${over}` };
+}
+var maxChunksOf = (s) => chunkLimit(s).max;
+var chunkLimitText = (s) => {
+  const l = chunkLimit(s);
+  return `${fmt(l.max)} allowed per run (${l.why})`;
+};
+
 // shared/runs.ts
 function validateConfig(config, settings) {
   return validateSetup(config, settings).map((i) => i.message);
@@ -8155,8 +8180,8 @@ function validateSetup(config, settings) {
   if (!(config.chunkSeconds > 0))
     errors.push("The chunk size must be greater than zero.");
   const n3 = countChunks(config.earliest, config.latest, config.chunkSeconds);
-  if (n3 > settings.maxChunks) {
-    errors.push(`This would create ${n3.toLocaleString()} chunks. The limit is ${settings.maxChunks.toLocaleString()}. Use a larger chunk size or a shorter time range.`);
+  if (n3 > maxChunksOf(settings)) {
+    errors.push(`This would create ${n3.toLocaleString()} chunks, more than the ${chunkLimitText(settings)}. Use a larger chunk size or a shorter time range, or split it into several runs.`);
   }
   step = 1;
   if (!(config.concurrency >= 1 && config.concurrency <= Math.min(settings.maxConcurrency, CONCURRENCY_LIMIT))) {
@@ -8336,8 +8361,8 @@ function validateSchedule(s, settings, now = Date.now() / 1e3) {
   }
   if (s.mode === "repeat" && s.every) {
     const n3 = countChunks(0, periodSeconds(s), s.config.chunkSeconds);
-    if (n3 > settings.maxChunks)
-      errors.push(`Each run would have ${n3.toLocaleString()} chunks; the limit is ${settings.maxChunks.toLocaleString()}. Use a larger chunk size or repeat more often.`);
+    if (n3 > maxChunksOf(settings))
+      errors.push(`Each run would have ${n3.toLocaleString()} chunks, more than the ${chunkLimitText(settings)}. Use a larger chunk size or repeat more often.`);
   }
   return errors;
 }
@@ -9432,7 +9457,7 @@ async function fireDueSchedules(store, opts) {
         if (prevRun && until !== void 0) {
           next.lastGood = { runId: prevRun.id, until };
           if (until < prevRun.config.latest)
-            from = Math.max(until, d.at - (s.lagSeconds ?? 0) - (await store.settings()).maxChunks * s.config.chunkSeconds);
+            from = Math.max(until, d.at - (s.lagSeconds ?? 0) - maxChunksOf(await store.settings()) * s.config.chunkSeconds);
         }
       }
       const run = runFor(s, d.at, from);

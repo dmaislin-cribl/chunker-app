@@ -1363,6 +1363,8 @@ var DEFAULT_SETTINGS = {
   exportClause: "export to lake {dataset}",
   sendGroup: "default",
   maxChunks: 1e3,
+  maxChunksMode: "history",
+  historyMarginPct: 10,
   keepRuns: 100,
   approvalBytes: 1e12,
   approvalSearchHours: 24
@@ -1464,8 +1466,8 @@ function searchTimeSeconds(t2, nowMs2 = Date.now()) {
     return Math.floor(ms3 / 1e3);
   throw new Error(`Can't fill {{earliest}} or {{latest}}: the time "${s}" isn't one the app reads. Use Unix seconds, ISO, now, or -24h.`);
 }
-function formatTime(sec, fmt) {
-  switch ((fmt ?? "iso").toLowerCase()) {
+function formatTime(sec, fmt2) {
+  switch ((fmt2 ?? "iso").toLowerCase()) {
     case "epoch":
       return String(Math.floor(sec));
     case "epoch_ms":
@@ -1483,7 +1485,7 @@ function fillTimeTokens(query, earliest, latest, nowMs2 = Date.now()) {
     return query;
   const e = searchTimeSeconds(earliest, nowMs2);
   const l = searchTimeSeconds(latest, nowMs2);
-  const out = query.replace(TIME_TOKEN, (_m, which, fmt) => formatTime(which.toLowerCase() === "earliest" ? e : l, fmt));
+  const out = query.replace(TIME_TOKEN, (_m, which, fmt2) => formatTime(which.toLowerCase() === "earliest" ? e : l, fmt2));
   const left = out.match(ANY_TOKEN);
   if (left)
     throw new Error(`Unknown time token ${left[0]}. Use {{earliest}}, {{latest}}, or add :ms, :epoch, :epoch_ms or :date.`);
@@ -3469,6 +3471,30 @@ function filePaths(nodes, prefix = "") {
   });
 }
 
+// shared/chunkLimit.ts
+var MAX_CHUNKS_CAP = 5e3;
+var DEFAULT_HISTORY_MARGIN = 10;
+var fmt = (n3) => n3.toLocaleString("en-US");
+function chunkLimit(s) {
+  const jobs = s.criblHistoryMaxJobs && s.criblHistoryMaxJobs > 0 ? Math.floor(s.criblHistoryMaxJobs) : void 0;
+  const margin = Math.min(90, Math.max(0, s.historyMarginPct ?? DEFAULT_HISTORY_MARGIN));
+  if ((s.maxChunksMode ?? "history") === "history" && jobs) {
+    const raw = Math.max(1, Math.floor(jobs * (100 - margin) / 100));
+    const max = Math.min(MAX_CHUNKS_CAP, raw);
+    const capped = raw > MAX_CHUNKS_CAP ? `, and never more than ${fmt(MAX_CHUNKS_CAP)}` : "";
+    return { max, historyJobs: jobs, why: `${margin}% under Cribl Search's Search history job limit of ${fmt(jobs)}${capped}, so a run doesn't push its own or anyone else's jobs out of Search history` };
+  }
+  const fixed = Math.min(MAX_CHUNKS_CAP, Math.max(1, Math.floor(s.maxChunks)));
+  const over = jobs && fixed > jobs ? `; that is more than Cribl Search's Search history job limit of ${fmt(jobs)}, so a run that long pushes its first jobs out of Search history` : "";
+  return { max: fixed, ...jobs ? { historyJobs: jobs } : {}, why: (s.maxChunksMode ?? "history") === "history" ? `Settings' maximum: Cribl Search's Search history job limit couldn't be read` : `the fixed maximum in Settings${over}` };
+}
+var maxChunksOf = (s) => chunkLimit(s).max;
+var chunkLimitText = (s) => {
+  const l = chunkLimit(s);
+  return `${fmt(l.max)} allowed per run (${l.why})`;
+};
+var TOO_MANY_CHUNKS = /chunks, more than the [\d,]+ allowed per run/;
+
 // shared/searchLoad.ts
 var LOAD_CHECK_MS = 2 * 6e4;
 var plural = (n3, one, many = `${one}es`) => `${n3.toLocaleString("en-US")} ${n3 === 1 ? one : many}`;
@@ -3823,13 +3849,13 @@ function parsePartitionPath(path) {
     const [, outerKey, tok] = m;
     const time = /^_time:(.*)$/.exec(tok);
     if (time) {
-      const fmt = time[1];
-      for (const d of fmt.matchAll(/%([A-Za-z])/g)) {
+      const fmt2 = time[1];
+      for (const d of fmt2.matchAll(/%([A-Za-z])/g)) {
         const u = DIRECTIVE_UNIT[d[1]];
         if (u)
           timeUnit = finer(timeUnit, u);
       }
-      timeKey = /^([A-Za-z_][\w-]*)=/.exec(fmt)?.[1] ?? outerKey ?? timeKey;
+      timeKey = /^([A-Za-z_][\w-]*)=/.exec(fmt2)?.[1] ?? outerKey ?? timeKey;
       continue;
     }
     const name = tok.split(":")[0].trim();
@@ -5370,8 +5396,8 @@ function validateSetup(config, settings) {
   if (!(config.chunkSeconds > 0))
     errors.push("The chunk size must be greater than zero.");
   const n3 = countChunks(config.earliest, config.latest, config.chunkSeconds);
-  if (n3 > settings.maxChunks) {
-    errors.push(`This would create ${n3.toLocaleString()} chunks. The limit is ${settings.maxChunks.toLocaleString()}. Use a larger chunk size or a shorter time range.`);
+  if (n3 > maxChunksOf(settings)) {
+    errors.push(`This would create ${n3.toLocaleString()} chunks, more than the ${chunkLimitText(settings)}. Use a larger chunk size or a shorter time range, or split it into several runs.`);
   }
   step = 1;
   if (!(config.concurrency >= 1 && config.concurrency <= Math.min(settings.maxConcurrency, CONCURRENCY_LIMIT))) {
@@ -5586,8 +5612,8 @@ function validateSchedule(s, settings, now = Date.now() / 1e3) {
   }
   if (s.mode === "repeat" && s.every) {
     const n3 = countChunks(0, periodSeconds(s), s.config.chunkSeconds);
-    if (n3 > settings.maxChunks)
-      errors.push(`Each run would have ${n3.toLocaleString()} chunks; the limit is ${settings.maxChunks.toLocaleString()}. Use a larger chunk size or repeat more often.`);
+    if (n3 > maxChunksOf(settings))
+      errors.push(`Each run would have ${n3.toLocaleString()} chunks, more than the ${chunkLimitText(settings)}. Use a larger chunk size or repeat more often.`);
   }
   return errors;
 }
@@ -6870,7 +6896,7 @@ function suggestChunking(input) {
   if (totalSeconds !== void 0)
     parts.push(`With ${concurrency} at a time the run should take about ${fmtDur(totalSeconds)}.`);
   if (neededChunks)
-    parts.push(`It needs about ${neededChunks.toLocaleString()} chunks, more than the ${input.maxChunks.toLocaleString()} allowed per run. Split it into several runs (for example ${Math.ceil(neededChunks / input.maxChunks)} runs over consecutive parts of the range), raise "Maximum chunks per run" in Settings, or narrow the query.`);
+    parts.push(`It needs about ${neededChunks.toLocaleString()} chunks, more than the ${input.maxChunks.toLocaleString()} allowed per run${input.maxChunksWhy ? ` (${input.maxChunksWhy})` : ""}. Split it into several runs (for example ${Math.ceil(neededChunks / input.maxChunks)} runs over consecutive parts of the range), raise the limit in Settings (Maximum chunks per run), or narrow the query.`);
   return { amount: pick.amount, unit: pick.unit, seconds: pick.seconds, chunks, concurrency, perChunk, chunkSearchSeconds, totalSeconds, replaySpeed, limitedBy, neededChunks, problem, partitionNote, reason: parts.join(" ") };
 }
 var FULL_COUNT_MAX_SECONDS = 86400;
@@ -7482,16 +7508,16 @@ function cellOf(c) {
     return (c.attempts ?? 0) > 1 ? "retry" : "running";
   return "pending";
 }
-function rowOf(c, fmt, gap = false) {
+function rowOf(c, fmt2, gap = false) {
   const cell2 = cellOf(c);
-  return { label: fmt(c.earliest), status: cell2 === "failed" ? "failed" : cell2, gap };
+  return { label: fmt2(c.earliest), status: cell2 === "failed" ? "failed" : cell2, gap };
 }
-function exampleRows(chunks, fmt) {
+function exampleRows(chunks, fmt2) {
   if (chunks.length <= 4)
-    return chunks.map((c) => rowOf(c, fmt));
+    return chunks.map((c) => rowOf(c, fmt2));
   const active = chunks.filter((c) => c.status === "running" || c.status === "launching");
   if (!active.length || chunks.every((c) => c.status === "completed"))
-    return [...chunks.slice(0, 3).map((c) => rowOf(c, fmt)), rowOf(chunks[chunks.length - 1], fmt, true)];
+    return [...chunks.slice(0, 3).map((c) => rowOf(c, fmt2)), rowOf(chunks[chunks.length - 1], fmt2, true)];
   const first = chunks.indexOf(active[0]);
   const pick = /* @__PURE__ */ new Set();
   if (first > 0)
@@ -7502,7 +7528,7 @@ function exampleRows(chunks, fmt) {
   for (let i = first + 1; pick.size < 4 && i < chunks.length; i++)
     pick.add(i);
   const idx = [...pick].sort((a, b) => a - b);
-  return idx.map((i, k) => rowOf(chunks[i], fmt, k > 0 && i - idx[k - 1] > 1));
+  return idx.map((i, k) => rowOf(chunks[i], fmt2, k > 0 && i - idx[k - 1] > 1));
 }
 function destLabel(d) {
   if (d.kind === "stream")
@@ -8940,7 +8966,8 @@ async function planRun(ctx, args) {
         earliest,
         latest,
         rowLimit: spec.rowLimit ?? settings.defaultRowLimit,
-        maxChunks: settings.maxChunks,
+        maxChunks: maxChunksOf(settings),
+        maxChunksWhy: chunkLimit(settings).why,
         maxConcurrency: settings.maxConcurrency,
         estimatedEvents: est?.events,
         rowBound: rowLimitApplies({ delivery: exportKind ? "export" : delivery === "direct" || delivery === "lake" ? delivery : "search", export: exportKind ? { kind: exportKind, datasetId: "", tag: false, tee: spec.tee ?? true } : void 0 }),
@@ -9012,8 +9039,8 @@ async function assessPlan(ctx, settings, p) {
           warnings.push(i.message);
     }
     chunks = countChunks(config.earliest, config.latest, config.chunkSeconds);
-    if (chunks > settings.maxChunks)
-      parts = splitIntoParts(config, settings.maxChunks);
+    if (chunks > maxChunksOf(settings))
+      parts = splitIntoParts(config, maxChunksOf(settings));
     secrets = scanConfig(config).map((f) => ({ where: f.where, kind: f.kind, sample: f.sample }));
     const summaries = await ctx.store.summaries();
     overlaps = findOverlaps(config, summaries, deliveryTarget(config));
@@ -9091,7 +9118,7 @@ async function planFromTemplate(ctx, t2, args, fixed) {
 }
 var floorHour = (sec) => sec - sec % 3600;
 async function startPlanned(ctx, args, confirm, p, again) {
-  const blocking = args.splitParts ? p.errors.filter((e) => !/chunks\. The limit is/.test(e)) : p.errors;
+  const blocking = args.splitParts ? p.errors.filter((e) => !TOO_MANY_CHUNKS.test(e)) : p.errors;
   if (blocking.length || !p.config)
     return fail("The run cannot start yet.", { errors: blocking.length ? blocking : ["Could not build the run."] });
   if (p.parts && !args.splitParts)
@@ -9267,6 +9294,7 @@ var SETTINGS_RANGES = {
   jobTimeoutMinutes: [1, 1440],
   defaultRowLimit: [0, 1e7],
   maxChunks: [1, 5e3],
+  historyMarginPct: [0, 90],
   keepRuns: [1, 1e4],
   cacheRetentionDays: [1, 365],
   backendPollSeconds: [5, 50],
@@ -9369,7 +9397,7 @@ var AGENT_TOOLS = [
           "To cap events per chunk, add | limit N to the query."
         ],
         workflow: ctx.where === "browser" ? "plan_run first (errors, estimate, recommended chunk size, approval needs, overlaps), show the plan, then start_run with plan_run's startRunArgs (its planId). Every change is shown to the user as an approval card and runs only if they approve; the tool result says what happened." : "plan_run first (errors, estimate, recommended chunk size, approval needs, overlaps), show the plan, then start_run with plan_run's startRunArgs. Every change returns needs_confirmation first; repeat the call with confirm: true only after the user agrees.",
-        limits: { maxChunksPerRun: s.maxChunks, maxConcurrency: s.maxConcurrency, approvalAboveTB: s.approvalBytes / 1e12 || "off", approvalAboveSearchHours: s.approvalSearchHours || "off" },
+        limits: { maxChunksPerRun: maxChunksOf(s), maxChunksWhy: chunkLimit(s).why, maxConcurrency: s.maxConcurrency, approvalAboveTB: s.approvalBytes / 1e12 || "off", approvalAboveSearchHours: s.approvalSearchHours || "off" },
         startingManyRuns: "Several runs at once (split parts, or a batch the user asks for) can overload Cribl Search. plan_run's startAdvice compares the searches they would run at once with the Usage Group's concurrent-search limit and recommends a startMode: sequential (back to back, cascade), staggered (starts staggerMinutes apart) or parallel (all at once, when it fits). For a batch of separate runs use startAfterRunId to cascade or startDelayMinutes to stagger. For schedules due at the same time, set jitterMinutes. The engine also slows down on its own when Cribl throttles, tunes parallel searches at a time to throughput (tuneConcurrency, default on), starts chunks launchGapSeconds apart, and restarts chunks whose search makes no progress for stallMinutes. Exports always go through the Search coordinator; for the fastest bulk move suggest Direct to Stream (send runs on the executors) unless the query sorts, summarizes, joins or limits first.",
         notAvailableToAI: "Deleting runs, datasets, caches or schedules, changing Usage Group results limits, and moving runs between engines. Point the user to Runs, Datasets, Schedules or New run \u2192 Results limit in the app.",
         tools: AGENT_TOOLS.map((t2) => `${t2.name}${t2.readOnly ? "" : " (asks to confirm)"}: ${t2.title}`)
@@ -9880,7 +9908,7 @@ var AGENT_TOOLS = [
   {
     name: "update_settings",
     title: "Change app settings",
-    description: `Change defaults and limits. Allowed: ${[...Object.keys(SETTINGS_RANGES), ...SETTINGS_TEXT].join(", ")}. approvalBytes is in bytes (1e12 = 1 TB). Asks to confirm first.`,
+    description: `Change defaults, limits. Allowed: ${[...Object.keys(SETTINGS_RANGES), ...SETTINGS_TEXT].join(", ")}. approvalBytes in bytes (1e12 = 1 TB). Confirms first.`,
     readOnly: false,
     inputSchema: { type: "object", required: ["changes"], properties: { changes: { type: "object", description: 'Only the settings that change, e.g. {"defaultConcurrency": 4}.' } } },
     async run(ctx, args, { confirm }) {
