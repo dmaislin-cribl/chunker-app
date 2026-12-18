@@ -1800,11 +1800,11 @@ function eventTimeValue(et2) {
     throw new Error(err2);
   const f = fieldRef(et2.field);
   const n3 = `todouble(${f})`;
-  const num4 = et2.unit === "text" ? void 0 : et2.unit === "auto" ? `${n3} / iff(${n3} > 100000000000000000, 1000000000, iff(${n3} > 100000000000000, 1000000, iff(${n3} > 100000000000, 1000, 1)))` : EVENT_TIME_DIVISOR[et2.unit] === "1" ? n3 : `${n3} / ${EVENT_TIME_DIVISOR[et2.unit]}`;
+  const num5 = et2.unit === "text" ? void 0 : et2.unit === "auto" ? `${n3} / iff(${n3} > 100000000000000000, 1000000000, iff(${n3} > 100000000000000, 1000000, iff(${n3} > 100000000000, 1000, 1)))` : EVENT_TIME_DIVISOR[et2.unit] === "1" ? n3 : `${n3} / ${EVENT_TIME_DIVISOR[et2.unit]}`;
   const t2 = `todouble(todatetime(${f}))`;
   const zone = et2.zoneMinutes ? `iff(tostring(${f}) matches regex "${ZONE_SUFFIX_REGEX}", ${t2}, ${t2} - ${et2.zoneMinutes * 60})` : t2;
   const text = et2.unit === "auto" || et2.unit === "text" ? zone : void 0;
-  const parts = [num4, text].filter(Boolean);
+  const parts = [num5, text].filter(Boolean);
   return parts.length === 1 ? parts[0] : `coalesce(${parts.join(", ")})`;
 }
 function eventTimeStage(et2) {
@@ -2391,8 +2391,8 @@ var CriblApi = class {
       if (sent === void 0)
         return void 0;
       const t2 = m?.totalMetrics ?? {};
-      const num4 = (v) => typeof v === "number" && Number.isFinite(v) && v >= 0 ? v : void 0;
-      return { sent, dropped: m?.sendMetrics?.droppedEvents, ...num4(t2.bytesIn) !== void 0 ? { bytesIn: num4(t2.bytesIn) } : {}, ...num4(t2.eventsIn) !== void 0 ? { eventsIn: num4(t2.eventsIn) } : {} };
+      const num5 = (v) => typeof v === "number" && Number.isFinite(v) && v >= 0 ? v : void 0;
+      return { sent, dropped: m?.sendMetrics?.droppedEvents, ...num5(t2.bytesIn) !== void 0 ? { bytesIn: num5(t2.bytesIn) } : {}, ...num5(t2.eventsIn) !== void 0 ? { eventsIn: num5(t2.eventsIn) } : {} };
     } catch {
       return void 0;
     }
@@ -2405,8 +2405,8 @@ var CriblApi = class {
         return {};
       const body = await res.json();
       const t2 = (body?.metrics ?? body?.items?.[0]?.metrics ?? body)?.totalMetrics ?? {};
-      const num4 = (v) => typeof v === "number" && Number.isFinite(v) && v >= 0 ? v : void 0;
-      return { bytes: num4(t2.bytesIn), events: num4(t2.eventsIn) };
+      const num5 = (v) => typeof v === "number" && Number.isFinite(v) && v >= 0 ? v : void 0;
+      return { bytes: num5(t2.bytesIn), events: num5(t2.eventsIn) };
     } catch {
       return {};
     }
@@ -2643,15 +2643,15 @@ var CriblApi = class {
       return toError(hr);
     const totals = (await tr.json())?.results ?? [];
     const rows = (await hr.json())?.results ?? [];
-    const num4 = (v) => typeof v === "number" && Number.isFinite(v) ? v : 0;
+    const num5 = (v) => typeof v === "number" && Number.isFinite(v) ? v : 0;
     const covered = (rs) => {
-      const s = Math.max(latest - seconds, Math.min(...rs.map((r) => num4(r.starttime))));
-      const e = Math.min(latest, Math.max(...rs.map((r) => num4(r.endtime))));
+      const s = Math.max(latest - seconds, Math.min(...rs.map((r) => num5(r.starttime))));
+      const e = Math.min(latest, Math.max(...rs.map((r) => num5(r.endtime))));
       return Number.isFinite(s) && Number.isFinite(e) && e > s ? e - s : seconds;
     };
     const span = totals.length ? covered(totals) : seconds;
-    const inBytes = totals.reduce((n3, r) => n3 + num4(r.inBytes), 0);
-    const outBytes = totals.reduce((n3, r) => n3 + num4(r.outBytes), 0);
+    const inBytes = totals.reduce((n3, r) => n3 + num5(r.inBytes), 0);
+    const outBytes = totals.reduce((n3, r) => n3 + num5(r.outBytes), 0);
     let source;
     const outputs = /* @__PURE__ */ new Map();
     for (const r of rows) {
@@ -2659,13 +2659,13 @@ var CriblApi = class {
         const [type, ...rest] = r.output.split(":");
         const id = rest.join(":") || type;
         const o = outputs.get(id) ?? { id, type, health: 0, backpressure: 0, blocked: 0 };
-        o.health = Math.max(o.health, num4(r.h));
-        o.backpressure += num4(r.bp);
-        o.blocked += num4(r.bl);
+        o.health = Math.max(o.health, num5(r.h));
+        o.backpressure += num5(r.bp);
+        o.blocked += num5(r.bl);
         outputs.set(id, o);
       }
       if (r.input === `cribl_http:${CRIBL_HTTP_ID}`)
-        source = Math.max(source ?? 0, num4(r.hi));
+        source = Math.max(source ?? 0, num5(r.hi));
     }
     return { inRate: inBytes / span, outRate: outBytes / span, outputs: [...outputs.values()], source };
   }
@@ -3321,7 +3321,10 @@ var CriblApi = class {
         path: typeof d.path === "string" && d.path ? d.path : void 0,
         bucket: typeof d.bucket === "string" && d.bucket ? d.bucket : void 0,
         enabledEndpoints: Array.isArray(d.enabledEndpoints) ? d.enabledEndpoints.map(String) : void 0,
-        searchVersion: typeof d.searchVersion === "string" ? d.searchVersion : void 0
+        searchVersion: typeof d.searchVersion === "string" ? d.searchVersion : void 0,
+        ...typeof d.minEventTime === "number" ? { minEventTime: d.minEventTime } : {},
+        ...typeof d.maxEventTime === "number" ? { maxEventTime: d.maxEventTime } : {},
+        ...typeof d.totalEventCount === "number" ? { totalEventCount: d.totalEventCount } : {}
       };
     });
     const ids = new Set(datasets.map((d) => d.id));
@@ -3467,7 +3470,7 @@ var CriblApi = class {
   }
 };
 function parseExportStats(rows) {
-  const num4 = (r, re) => {
+  const num5 = (r, re) => {
     for (const [k, v] of Object.entries(r)) {
       if (re.test(k) && typeof v === "number" && Number.isFinite(v))
         return v;
@@ -3482,8 +3485,8 @@ function parseExportStats(rows) {
   let deltas = false;
   let totals = 0;
   for (const r of rows) {
-    const delta = num4(r, /^eventsOut$/);
-    const total = num4(r, /^totalEventsOut$/);
+    const delta = num5(r, /^eventsOut$/);
+    const total = num5(r, /^totalEventsOut$/);
     if (delta === void 0 && total === void 0)
       continue;
     seen = true;
@@ -3492,17 +3495,17 @@ function parseExportStats(rows) {
       deltas = true;
     } else if (/complete|stopped/i.test(String(r.status ?? "")))
       totals += total;
-    const d = num4(r, /^(events_?dropped|dropped(_?events)?|totalEventsDropped)$/i);
+    const d = num5(r, /^(events_?dropped|dropped(_?events)?|totalEventsDropped)$/i);
     if (d !== void 0)
       dropped = Math.max(dropped ?? 0, d);
   }
   if (seen)
     return { sent: deltas ? sum2 : totals, dropped };
   for (const r of rows) {
-    const sent = num4(r, /^(events_?sent|events_?out|sent|events_?written|written)$/i);
+    const sent = num5(r, /^(events_?sent|events_?out|sent|events_?written|written)$/i);
     if (sent === void 0)
       continue;
-    return { sent, dropped: num4(r, /^(events_?dropped|dropped(_?events)?)$/i) };
+    return { sent, dropped: num5(r, /^(events_?dropped|dropped(_?events)?)$/i) };
   }
   return void 0;
 }
@@ -8915,6 +8918,20 @@ function parseObjects(rows, asked) {
 // shared/objectsRange.ts
 var BUCKET_TYPES = ["s3", "azure_blob", "gcs", "amazon_security_lake"];
 var bucketCheckable = (types) => types.length > 0 && types.every((t2) => !!t2 && (BUCKET_TYPES.includes(t2) || t2 === "dataset_view"));
+function objectsExtentQuery(datasetIds) {
+  return `.show objects(${datasetIds.map(kqlString).join(", ")}) | where success != false and datasetType in (${BUCKET_TYPES.map((t2) => `"${t2}"`).join(", ")}) | summarize objects=count(), first=min(lastModified), last=max(lastModified)`;
+}
+var num2 = (v) => {
+  const n3 = typeof v === "string" ? Number(v) : typeof v === "number" ? v : NaN;
+  return Number.isFinite(n3) ? n3 : void 0;
+};
+function parseExtent(row) {
+  const objects = num2(row?.objects) ?? 0;
+  const first = num2(row?.first);
+  const last = num2(row?.last);
+  const sec = (t2) => t2 === void 0 ? void 0 : t2 > 1e11 ? t2 / 1e3 : t2;
+  return { objects, ...objects && first !== void 0 ? { first: sec(first) } : {}, ...objects && last !== void 0 ? { last: sec(last) } : {} };
+}
 function extentOf(s) {
   const b = s.datasets.filter((d) => d.type && BUCKET_TYPES.includes(d.type) && d.objects > 0);
   const objects = b.reduce((a, d) => a + d.objects, 0);
@@ -9026,6 +9043,126 @@ function connectedConfig(mode, spl, pageSize2) {
   return mode === "oneshot" ? { mode, spl, dataset: splunkDatasetId("oneshot") } : { mode, spl, dataset: splunkDatasetId("job"), statusDataset: splunkDatasetId("status"), resultsDataset: splunkDatasetId("results"), ...pageSize2 ? { pageSize: pageSize2 } : {} };
 }
 var INDEXES_QUERY = `dataset="${splunkDatasetId("indexes")}"`;
+
+// shared/dataExtent.ts
+var LAKEHOUSE = /^(cribl_search|cribl_local)$/;
+function extentMethod(ds3) {
+  const t2 = ds3.type ?? "";
+  if (LAKEHOUSE.test(t2))
+    return ds3.minEventTime !== void 0 ? "lakehouse" : "search";
+  if (t2 === "cribl_lake")
+    return "lake";
+  if (BUCKET_TYPES.includes(t2))
+    return "bucket";
+  return void 0;
+}
+function allTimeBlocked(datasets) {
+  if (!datasets.length)
+    return "Pick a dataset first.";
+  const no = datasets.filter((d) => !extentMethod(d));
+  if (!no.length)
+    return void 0;
+  return `All time is for Cribl Lake, Lakehouse and bucket datasets (S3, Azure Blob, GCS), where the app can find the first event without reading everything; ${no.map((d) => d.id).join(", ")} ${no.length === 1 ? "isn't one" : "aren't"}.`;
+}
+function lakeExtentQuery(datasetIds) {
+  const re = "-([0-9]{4})/[a-z]+-([0-9]{2})/[a-z]+-([0-9]{2})/[a-z]+-([0-9]{2})/";
+  const part = (n3) => `toint(extract(${kqlString(re)}, ${n3}, name))`;
+  return `.show objects(${datasetIds.map(kqlString).join(", ")}) | where success != false | extend k=${part(1)}*1000000 + ${part(2)}*10000 + ${part(3)}*100 + ${part(4)} | summarize objects=count(), first=min(k), last=max(k)`;
+}
+function hourKeySeconds(k) {
+  if (!Number.isFinite(k) || k < 1970010100)
+    return void 0;
+  const y = Math.floor(k / 1e6), m = Math.floor(k / 1e4) % 100, d = Math.floor(k / 100) % 100, h = k % 100;
+  if (m < 1 || m > 12 || d < 1 || d > 31 || h > 23)
+    return void 0;
+  return Date.UTC(y, m - 1, d, h) / 1e3;
+}
+function parseLakeExtent(row) {
+  const n3 = (v) => typeof v === "number" ? v : typeof v === "string" && v ? Number(v) : NaN;
+  const objects = n3(row?.objects);
+  const first = hourKeySeconds(n3(row?.first));
+  const last = hourKeySeconds(n3(row?.last));
+  if (!objects)
+    return { method: "lake", empty: true };
+  return { method: "lake", ...first !== void 0 ? { first } : {}, ...last !== void 0 ? { last: last + 3600 } : {} };
+}
+function searchExtentQuery(query) {
+  return `${query.trim()} | summarize first=min(_time), last=max(_time), events=count()`;
+}
+function parseSearchExtent(row, method = "search") {
+  const n3 = (v) => typeof v === "number" ? v : typeof v === "string" && v ? Number(v) : NaN;
+  const events = n3(row?.events);
+  if (!events)
+    return { method, empty: true, events: 0 };
+  const sec = (t2) => t2 > 1e11 ? t2 / 1e3 : t2;
+  const first = n3(row?.first), last = n3(row?.last);
+  return { method, events, ...Number.isFinite(first) ? { first: sec(first) } : {}, ...Number.isFinite(last) ? { last: sec(last) + 1 } : {} };
+}
+function combineExtents(list2) {
+  if (!list2.length)
+    return void 0;
+  const full = list2.filter((x) => !x.empty);
+  const firsts = full.map((x) => x.first).filter((t2) => t2 !== void 0);
+  const lasts = full.map((x) => x.last).filter((t2) => t2 !== void 0);
+  const events = list2.every((x) => x.events !== void 0) ? list2.reduce((a, x) => a + (x.events ?? 0), 0) : void 0;
+  const method = list2.length === 1 ? list2[0].method : list2.every((x) => x.method === list2[0].method) ? list2[0].method : "search";
+  if (!full.length)
+    return { method, empty: true, ...events !== void 0 ? { events } : {} };
+  return { method, ...firsts.length ? { first: Math.min(...firsts) } : {}, ...lasts.length ? { last: Math.max(...lasts) } : {}, ...events !== void 0 ? { events } : {} };
+}
+async function findExtent(api, datasets, opts = {}) {
+  const now = opts.nowSec ?? Math.floor(Date.now() / 1e3);
+  const timeout = opts.timeoutMs ?? 18e4;
+  const out = [];
+  const lake = datasets.filter((d) => extentMethod(d) === "lake").map((d) => d.id);
+  const bucket = datasets.filter((d) => extentMethod(d) === "bucket").map((d) => d.id);
+  for (const d of datasets) {
+    const m = extentMethod(d);
+    if (!m)
+      return void 0;
+    if (m === "lakehouse") {
+      const ev = d.totalEventCount;
+      if (ev === 0)
+        out.push({ method: "lakehouse", empty: true, events: 0 });
+      else
+        out.push({ method: "lakehouse", first: Math.floor(d.minEventTime / 1e3), ...d.maxEventTime !== void 0 ? { last: Math.ceil(d.maxEventTime / 1e3) } : {}, ...ev !== void 0 ? { events: ev } : {} });
+    } else if (m === "search") {
+      if (!opts.allowSearch)
+        return void 0;
+      const r = await api.runAndWait(searchExtentQuery(`dataset=${kqlString(d.id)}`), 0, now, 1, timeout);
+      out.push(parseSearchExtent(r.rows[0]));
+    }
+  }
+  if (lake.length) {
+    const r = await api.runAndWait(lakeExtentQuery(lake), 0, now, 1, timeout);
+    const x = parseLakeExtent(r.rows[0]);
+    if (!x.empty && x.first === void 0) {
+      if (!opts.allowSearch)
+        return void 0;
+      const q = lake.length === 1 ? `dataset=${kqlString(lake[0])}` : `(${lake.map((id) => `dataset=${kqlString(id)}`).join(" or ")})`;
+      out.push(parseSearchExtent((await api.runAndWait(searchExtentQuery(q), 0, now, 1, timeout)).rows[0]));
+    } else
+      out.push(x);
+  }
+  if (bucket.length) {
+    const r = await api.runAndWait(objectsExtentQuery(bucket), 0, now, 1, timeout);
+    const x = parseExtent(r.rows[0]);
+    out.push(x.objects ? { method: "bucket", ...x.first !== void 0 ? { first: x.first - 86400 } : {}, ...x.last !== void 0 ? { last: x.last } : {} } : { method: "bucket", empty: true });
+  }
+  return combineExtents(out);
+}
+function allTimeRange(x, end) {
+  if (x.empty || x.first === void 0)
+    return void 0;
+  const earliest = Math.floor(x.first / 3600) * 3600;
+  return earliest < end ? { earliest, latest: end } : void 0;
+}
+var METHOD_TEXT = {
+  lakehouse: "from the Lakehouse dataset's own statistics",
+  lake: "from the Lake objects' hours, without reading them",
+  bucket: "from the oldest object in the bucket, less a day",
+  search: "from a search over all time"
+};
 
 // shared/agent/spec.ts
 var SPEC_DELIVERIES = ["search", "direct", "lake", "export-lake", "export-search", "collect"];
@@ -9155,6 +9292,7 @@ function configFromSpec(spec, settings, opts) {
     ...spec.vendor ? { vendor: spec.vendor } : {},
     earliest,
     latest,
+    ...spec.dataFirst !== void 0 && spec.dataFirst > earliest ? { dataFirst: spec.dataFirst } : {},
     chunkSeconds: size.seconds,
     chunkLabel: chunkLabel(size.amount, size.unit),
     order: spec.order ?? "newest",
@@ -9249,13 +9387,13 @@ function appLogsQuery(f = {}) {
   ].join(" | ");
 }
 var str = (v) => v === null || v === void 0 ? "" : String(v);
-var num2 = (v) => typeof v === "number" && Number.isFinite(v) ? v : typeof v === "string" && v.trim() && Number.isFinite(Number(v)) ? Number(v) : void 0;
+var num3 = (v) => typeof v === "number" && Number.isFinite(v) ? v : typeof v === "string" && v.trim() && Number.isFinite(Number(v)) ? Number(v) : void 0;
 function runIdIn(text) {
   return text.match(/\b(?:sc_run|run_id)\\?"?\s*(?:==|=|:)\s*\\?"([a-z0-9]{6,})\\?"/)?.[1] ?? text.match(/\bsc_route\s*=\s*\\?"([a-z0-9]{6,})_/)?.[1];
 }
 function parseLogRow(r) {
   const area = LOG_AREAS.includes(str(r.area)) ? str(r.area) : "backend";
-  const at = Math.round((num2(r._time) ?? 0) * 1e3);
+  const at = Math.round((num3(r._time) ?? 0) * 1e3);
   const raw = str(r.level).toLowerCase();
   let level = raw === "error" ? "error" : raw === "warn" || raw === "warning" ? "warn" : "info";
   const message = str(r.message);
@@ -9266,8 +9404,8 @@ function parseLogRow(r) {
     else if (status === "canceled" && level === "info")
       level = "warn";
     const q = str(r.q);
-    const ms3 = num2(r.elapsed);
-    const found = num2(r.found);
+    const ms3 = num3(r.elapsed);
+    const found = num3(r.found);
     const reason = str(r.reason);
     const what = message === "search finished" ? `Search ${status || "finished"}` : message;
     const facts = [ms3 !== void 0 ? `${(ms3 / 1e3).toFixed(ms3 < 1e4 ? 1 : 0)} s` : "", found !== void 0 ? `${found.toLocaleString("en-US")} events` : ""].filter(Boolean).join(", ");
@@ -9333,7 +9471,7 @@ var confirmFirst = (summary, proposal) => ({
 });
 var nowMs = (ctx) => ctx.now?.() ?? Date.now();
 var iso2 = (sec) => new Date(sec * 1e3).toISOString().replace(".000Z", "Z");
-var num3 = (n3) => n3 === void 0 ? void 0 : Math.round(n3).toLocaleString("en-US");
+var num4 = (n3) => n3 === void 0 ? void 0 : Math.round(n3).toLocaleString("en-US");
 var str2 = (v) => typeof v === "string" ? v : void 0;
 function deps(ctx) {
   return { api: ctx.api, store: ctx.store, now: ctx.now, user: ctx.user, wake: ctx.wake };
@@ -9852,7 +9990,7 @@ var SPEC_SCHEMA = {
   properties: {
     name: { type: "string" },
     query: { type: "string", description: 'KQL, e.g. dataset="cribl_logs" | where level=="error". No time range, export or send: the app adds those.' },
-    earliest: { type: "string", description: "ISO time (2026-11-01T00:00:00Z), epoch seconds, or relative: -30d, -12h, -90m, -2w." },
+    earliest: { type: "string", description: "ISO, epoch seconds, relative (-30d, -2w), or all (from the first event)." },
     latest: { type: "string", description: "Same formats; default now." },
     delivery: { type: "string", enum: SPEC_DELIVERIES, description: "search (results stay in Search), direct (send each chunk to Stream), lake (stage in Lake, verify, then deliver to one or more destinations), export-lake, export-search (write to a dataset you keep), collect (Stream Replay, a Collector in Stream; give collect, no query)." },
     collect: {
@@ -10130,6 +10268,27 @@ async function planRun(ctx, args) {
   }
   const settings = await ctx.store.settings();
   const nowSec = Math.floor(nowMs(ctx) / 1e3);
+  let allTimeNote;
+  if (typeof spec.earliest === "string" && /^all( time)?$/i.test(spec.earliest.trim())) {
+    if (spec.splunk || spec.vendor || collecting)
+      return fail('earliest "all" is for Cribl Lake, Lakehouse and bucket datasets; give a start time for this source.');
+    const all = await ctx.api.searchDatasets().catch(() => []);
+    const ids = datasetsInQuery(spec.query);
+    const sets = ids.map((id) => all.find((d) => d.id === id)).filter((d) => !!d);
+    const why = sets.length < ids.length ? `Not every dataset in the query is in the list (${ids.join(", ")}).` : allTimeBlocked(sets);
+    if (why)
+      return fail(`earliest "all": ${why} Give a start time instead.`);
+    const x = await findExtent(ctx.api, sets, { nowSec, timeoutMs: ctx.where === "backend" ? 6e4 : 18e4 }).catch(() => void 0);
+    if (!x)
+      return fail(`earliest "all": the first event can't be found without searching every event (a Lakehouse dataset without statistics, or Lake objects with a custom partition). Give a start time instead.`);
+    if (x.empty || x.first === void 0)
+      return fail('earliest "all": these datasets hold no data.');
+    const r = allTimeRange(x, parseTime(spec.latest ?? "now", nowSec) ?? nowSec);
+    if (!r)
+      return fail('earliest "all": the data starts after the end time.');
+    spec = { ...spec, earliest: r.earliest, dataFirst: x.first };
+    allTimeNote = `All time: the data starts ${iso2(r.earliest)} (${METHOD_TEXT[x.method]}), so the run starts there. Tell the user.`;
+  }
   const earliest = parseTime(spec.earliest, nowSec);
   const latest = parseTime(spec.latest ?? "now", nowSec);
   const delivery = spec.delivery ?? "search";
@@ -10161,7 +10320,7 @@ async function planRun(ctx, args) {
       const fit = sizeForEvents(spec.targetEvents, est.rate, latest - earliest, est.peak);
       if (fit) {
         size = fit;
-        recommendation = `${fit.chunks} chunks of ${chunkLabel(fit.amount, fit.unit)}, about ${num3(fit.perChunk)} events each.`;
+        recommendation = `${fit.chunks} chunks of ${chunkLabel(fit.amount, fit.unit)}, about ${num4(fit.perChunk)} events each.`;
       }
     }
     if (!size) {
@@ -10198,6 +10357,8 @@ async function planRun(ctx, args) {
     recommendation,
     range: { earliest: earliest ?? 0, latest: latest ?? 0 }
   });
+  if (allTimeNote)
+    plan.warnings.push(allTimeNote);
   if (http.length) {
     const q = spec.query;
     if (timeArgsAdded)
@@ -10208,7 +10369,7 @@ async function planRun(ctx, args) {
       plan.warnings.push(`${a.message} Use this query instead (ask the user first): ${a.fix}`);
     else if (a)
       plan.warnings.push(a.message);
-    plan.warnings.push(sourceLimit ? `Chunks are sized so the busiest stays at half of the API's ${num3(sourceLimit)} events per request; a chunk that returns ${num3(sourceLimit)} is marked as cut off by the API${built.config && retrySafe({ config: built.config }) ? " and split" : ""}.` : `${http.map((d) => d.id).join(", ")} ${http.length > 1 ? "are Generic HTTP API datasets" : "is a Generic HTTP API dataset"}. If the API returns at most N events per call and can't page (Exabeam's Search API: 3,000), give spec.sourceLimit so chunks stay under it; otherwise the API silently cuts chunks off. Search time isn't estimated for HTTP APIs.`);
+    plan.warnings.push(sourceLimit ? `Chunks are sized so the busiest stays at half of the API's ${num4(sourceLimit)} events per request; a chunk that returns ${num4(sourceLimit)} is marked as cut off by the API${built.config && retrySafe({ config: built.config }) ? " and split" : ""}.` : `${http.map((d) => d.id).join(", ")} ${http.length > 1 ? "are Generic HTTP API datasets" : "is a Generic HTTP API dataset"}. If the API returns at most N events per call and can't page (Exabeam's Search API: 3,000), give spec.sourceLimit so chunks stay under it; otherwise the API silently cuts chunks off. Search time isn't estimated for HTTP APIs.`);
   }
   if (collecting && spec.collect) {
     const c = spec.collect;
@@ -10219,7 +10380,7 @@ async function planRun(ctx, args) {
     const r = resolve(spec.vendor);
     plan.warnings.push(`Migrate from ${r.vendor?.name}: ${r.stream?.note ?? ""} The query was built from the user's ${r.stream?.query?.label ?? "settings"}; it was not run against ${r.vendor?.name} yet, so suggest Test query in New run (or a short run) first.`);
   } else if (spec.splunk) {
-    plan.warnings.push(spec.splunk.mode === "oneshot" ? `Migrate from Splunk, oneshot: each chunk is one call to ${spec.splunk.dataset}, at most ${num3(SPLUNK_ONESHOT_LIMIT)} events; Verify counts asks Splunk to count each window.` : `Migrate from Splunk, job and pages: each chunk starts a Splunk search job on ${spec.splunk.dataset}, waits for it${spec.splunk.statusDataset ? ` (${spec.splunk.statusDataset})` : ""}, then reads ${spec.splunk.resultsDataset} a page at a time. Keep parallel searches at a time within the Splunk role's search quota (srchJobsQuota).`);
+    plan.warnings.push(spec.splunk.mode === "oneshot" ? `Migrate from Splunk, oneshot: each chunk is one call to ${spec.splunk.dataset}, at most ${num4(SPLUNK_ONESHOT_LIMIT)} events; Verify counts asks Splunk to count each window.` : `Migrate from Splunk, job and pages: each chunk starts a Splunk search job on ${spec.splunk.dataset}, waits for it${spec.splunk.statusDataset ? ` (${spec.splunk.statusDataset})` : ""}, then reads ${spec.splunk.resultsDataset} a page at a time. Keep parallel searches at a time within the Splunk role's search quota (srchJobsQuota).`);
   }
   return plan;
 }
@@ -10384,9 +10545,9 @@ function compactChunk(sec) {
 }
 function costLine(p) {
   const bits2 = [
-    p.cost.events !== void 0 ? `about ${num3(p.cost.events)} events` : void 0,
+    p.cost.events !== void 0 ? `about ${num4(p.cost.events)} events` : void 0,
     p.cost.bytes !== void 0 ? `${fmtTB(p.cost.bytes)} read` : void 0,
-    p.cost.chunks ? `${num3(p.cost.chunks)} ${p.cost.chunks === 1 ? "search" : "searches"}` : void 0,
+    p.cost.chunks ? `${num4(p.cost.chunks)} ${p.cost.chunks === 1 ? "search" : "searches"}` : void 0,
     p.cost.searchSeconds !== void 0 ? `${fmtHours(p.cost.searchSeconds)} of search time in total` : void 0,
     p.cost.streamBytes !== void 0 ? `about ${fmtTB(p.cost.streamBytes)} sent to Stream (estimate)` : void 0
   ].filter(Boolean);
@@ -10464,9 +10625,9 @@ var COMMAND_TOOLS = [
     line: (r) => {
       const failed = r.cache?.deliveries?.filter((b) => b.status === "failed").length ?? 0;
       if (r.config.lake?.destinations?.length) {
-        return failed ? `Deliver the ${failed} failed ${failed === 1 ? "batch" : "batches"} of "${r.config.name}" again. Batches that finished are not repeated; a failed batch may have delivered part of its events.` : `Deliver the cache of "${r.config.name}" (${num3(r.cache?.verifyCount) ?? "verified"} events) to ${runDestinations(r.config).map(describeDestination).join(", ")}.`;
+        return failed ? `Deliver the ${failed} failed ${failed === 1 ? "batch" : "batches"} of "${r.config.name}" again. Batches that finished are not repeated; a failed batch may have delivered part of its events.` : `Deliver the cache of "${r.config.name}" (${num4(r.cache?.verifyCount) ?? "verified"} events) to ${runDestinations(r.config).map(describeDestination).join(", ")}.`;
       }
-      return `Send the cache of "${r.config.name}" (${num3(r.cache?.verifyCount) ?? "verified"} events) to Stream ${r.config.send?.url ?? `Worker Group ${r.config.send?.group ?? "default"}`} once.`;
+      return `Send the cache of "${r.config.name}" (${num4(r.cache?.verifyCount) ?? "verified"} events) to Stream ${r.config.send?.url ?? `Worker Group ${r.config.send?.group ?? "default"}`} once.`;
     }
   }
 ];

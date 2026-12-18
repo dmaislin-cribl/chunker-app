@@ -3296,7 +3296,10 @@ var CriblApi = class {
         path: typeof d.path === "string" && d.path ? d.path : void 0,
         bucket: typeof d.bucket === "string" && d.bucket ? d.bucket : void 0,
         enabledEndpoints: Array.isArray(d.enabledEndpoints) ? d.enabledEndpoints.map(String) : void 0,
-        searchVersion: typeof d.searchVersion === "string" ? d.searchVersion : void 0
+        searchVersion: typeof d.searchVersion === "string" ? d.searchVersion : void 0,
+        ...typeof d.minEventTime === "number" ? { minEventTime: d.minEventTime } : {},
+        ...typeof d.maxEventTime === "number" ? { maxEventTime: d.maxEventTime } : {},
+        ...typeof d.totalEventCount === "number" ? { totalEventCount: d.totalEventCount } : {}
       };
     });
     const ids = new Set(datasets.map((d) => d.id));
@@ -7547,6 +7550,91 @@ async function stopCanceledOutside(run, deps, now, o) {
   await stopRun(run, deps, now, `Stopped: ${o.what} ${o.jobId} was canceled in ${placeOf(run)}, so the run stopped too instead of failing.${partial} Use Retry to run what didn't finish.`);
 }
 
+// shared/engine/dataStart.ts
+var EMPTY_STREAK = 3;
+function probeable(cfg) {
+  return !cfg.source && cfg.delivery !== "collect" && !cfg.splunk && /\bdataset\s*=/.test(firstStage(cfg.query));
+}
+function firstStage(query) {
+  let quote = "";
+  for (let i = 0; i < query.length; i++) {
+    const ch = query[i];
+    if (quote) {
+      if (ch === "\\")
+        i++;
+      else if (ch === quote)
+        quote = "";
+    } else if (ch === '"' || ch === "'")
+      quote = ch;
+    else if (ch === "|")
+      return query.slice(0, i).trim();
+  }
+  return query.trim();
+}
+var empty = (c) => c.status === "completed" && (c.eventCount ?? c.sentCount ?? c.writtenCount) === 0;
+var utc2 = (t) => new Date(t * 1e3).toISOString().replace("T", " ").slice(0, 16) + " UTC";
+function markNoData(run, before, now) {
+  let n3 = 0;
+  for (const c of run.chunks) {
+    if (c.status !== "pending" || c.latest > before || c.attempts)
+      continue;
+    c.status = "completed";
+    c.eventCount = 0;
+    if (run.config.delivery === "direct" || run.config.delivery === "export")
+      c.sentCount = 0;
+    c.noDataBefore = before;
+    c.completedAt = now;
+    n3++;
+  }
+  return n3;
+}
+function probeDue(run) {
+  if (run.config.order !== "newest" || run.dataProbe)
+    return void 0;
+  const newest = launchOrder(leafChunks(run.chunks), "newest");
+  let done = 0;
+  while (done < newest.length && newest[done].status === "completed")
+    done++;
+  if (done < EMPTY_STREAK || done === newest.length)
+    return void 0;
+  if (!newest.slice(done - EMPTY_STREAK, done).every(empty))
+    return void 0;
+  if (!newest.slice(done).some((c) => c.status === "pending" && !c.attempts))
+    return void 0;
+  const before = newest[done - 1].earliest;
+  return before > run.config.earliest ? before : void 0;
+}
+async function skipBeforeData(run, deps) {
+  if (run.status !== "running" || !probeable(run.config))
+    return;
+  const now = deps.now();
+  const first = run.config.dataFirst;
+  if (first !== void 0 && first > run.config.earliest) {
+    const n3 = markNoData(run, Math.floor(first / 3600) * 3600, now);
+    if (n3)
+      log(run, now, "info", `Marked ${n3} chunk${n3 === 1 ? "" : "s"} before the data's first event (${utc2(first)}) as done with no data, without searching them.`);
+  }
+  const before = probeDue(run);
+  if (before === void 0)
+    return;
+  if (deps.canSpend && !deps.canSpend(4))
+    return;
+  try {
+    const r = await deps.api.runAndWait(`${firstStage(run.config.query)} | limit 1`, run.config.earliest, before, 1, 12e4);
+    const found = r.rows.length > 0;
+    run.dataProbe = { at: now, before, found };
+    if (found) {
+      log(run, now, "info", `The last ${EMPTY_STREAK} chunks found nothing, but there is older data before ${utc2(before)}, so the run carries on.`);
+      return;
+    }
+    const n3 = markNoData(run, before, now);
+    log(run, now, "info", `The last ${EMPTY_STREAK} chunks found nothing and one search found no data at all before ${utc2(before)}, so ${n3} older chunk${n3 === 1 ? " was" : "s were"} marked done with no data instead of searched.`);
+  } catch (e) {
+    run.dataProbe = { at: now, before, found: true };
+    log(run, now, "warn", `Couldn't check for older data (${errMessage(e)}); searching every chunk.`);
+  }
+}
+
 // shared/engine/stream.ts
 function routingOf(run, s) {
   return routedTargets(run.config).find((t) => t.key === s.key)?.send.routing;
@@ -8129,6 +8217,8 @@ async function stepRun(input, deps) {
         await checkSearchCap(run, deps);
       if (run.engine === deps.engine && run.status === "running")
         await countResumes(run, jobs);
+      if (run.engine === deps.engine && run.status === "running")
+        await skipBeforeData(run, jobs);
       if (run.engine === deps.engine && run.status === "running")
         await launchChunks(run, jobs);
       if (!capFirst && run.engine === deps.engine && run.status === "running")
