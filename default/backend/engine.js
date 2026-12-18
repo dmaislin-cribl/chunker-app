@@ -24,6 +24,12 @@ __export(engine_exports, {
 });
 module.exports = __toCommonJS(engine_exports);
 
+// shared/datasetKinds.ts
+function isEdgeDataset(d) {
+  const is = (v) => typeof v === "string" && v.trim().toLowerCase() === "cribl_edge";
+  return is(d.type) || is(d.provider);
+}
+
 // shared/usageGroups.ts
 var SYSTEM_GROUP = "system";
 var DEFAULT_GROUP = "default";
@@ -1494,13 +1500,24 @@ var RIGHT_SLACK_SECONDS = 86400;
 var RESUME_SETTLE_MS = 3e4;
 var RESUME_COUNT_TRIES = 5;
 var KEY_NAME = /^[A-Za-z_][A-Za-z0-9_]*$/;
+var KEY_CANDIDATES = ["eventID", "eventId", "event_id", "EventID", "uuid", "guid", "id", "_id", "record_id", "RecordId", "requestID", "request_id"];
 function validateKeyField(name) {
   if (!KEY_NAME.test(name))
     return `"${name}" can't be used as the event ID field. Use a top-level field of letters, digits and _ (such as eventID).`;
   return void 0;
 }
+function suggestKeyField(fields) {
+  const have = new Set(fields);
+  return KEY_CANDIDATES.find((f) => have.has(f));
+}
 function canResume(config) {
   return config.delivery === "export" && !!config.export?.tag && !!config.export.keyField && !validateKeyField(config.export.keyField);
+}
+function resumable(config) {
+  return config.delivery === "export" && !!config.export?.tag && (!config.export.keyField || !validateKeyField(config.export.keyField));
+}
+function resumeSampleQuery(config, runId, c) {
+  return `${writtenScope(config.export, runId, c)} | limit 1`;
 }
 function chunkTags(c) {
   return [...c.keptTags ?? [], ...c.cacheTag ? [c.cacheTag] : []];
@@ -1511,7 +1528,7 @@ function partFilter(key, part) {
 function writtenScope(t, runId, c) {
   const e = c.earliest - RIGHT_SLACK_SECONDS;
   const l = c.latest + RIGHT_SLACK_SECONDS;
-  return `dataset=${kqlString(t.datasetId)} earliest=${e} latest=${l} | where sc_run == ${kqlString(runId)} and sc_try in (${(c.skipTags ?? []).map(kqlString).join(", ")})${partFilter(t.keyField, c.part)}`;
+  return `dataset=${kqlString(t.datasetId)} earliest=${e} latest=${l} | where sc_run == ${kqlString(runId)} and sc_try in (${(c.skipTags ?? []).map(kqlString).join(", ")})${t.keyField ? partFilter(t.keyField, c.part) : ""}`;
 }
 function resumeStages(config, runId, c) {
   const t = config.export;
@@ -3263,7 +3280,7 @@ var CriblApi = class {
     if (!res.ok)
       return toError(res);
     const items = (await res.json())?.items ?? [];
-    const datasets = items.filter((d) => typeof d.id === "string" && d.id).map((d) => {
+    const datasets = items.filter((d) => typeof d.id === "string" && d.id && !isEdgeDataset(d)).map((d) => {
       const type = typeof d.type === "string" ? d.type : void 0;
       return {
         id: String(d.id),
@@ -4553,8 +4570,13 @@ function resetChunk(c) {
   if (c.skipTags?.length)
     c.resume = {};
 }
+function isHeavyFailure(reason) {
+  return /unable to connect to host|internal_service_error|timed? ?out|timeout/i.test(reason);
+}
 function failMaybeWrote(run, c, now, reason) {
-  if (canResume(run.config) && c.cacheTag) {
+  if (isHeavyFailure(reason))
+    c.heavy = (c.heavy ?? 0) + 1;
+  if (resumable(run.config) && c.cacheTag) {
     const tag = c.cacheTag;
     c.skipTags = [.../* @__PURE__ */ new Set([...c.skipTags ?? [], tag])];
     c.keptTags = [.../* @__PURE__ */ new Set([...c.keptTags ?? [], tag])];
@@ -4728,6 +4750,17 @@ async function checkSearchCap(run, deps) {
     log(run, now, "info", `Cribl Search allows ${cap.now.toLocaleString("en-US")} searches at a time now; back to ${want.toLocaleString("en-US")} at once.`);
 }
 
+// shared/pacing.ts
+var DEFAULT_EXPORT_PAUSE_SECONDS = 60;
+function waitsForEach(config) {
+  return config.waitForEach ?? config.delivery === "export";
+}
+function pauseAfterEach(config) {
+  if (!waitsForEach(config))
+    return 0;
+  return config.pauseSeconds ?? (config.waitForEach === void 0 ? DEFAULT_EXPORT_PAUSE_SECONDS : 0);
+}
+
 // shared/engine/chunks.ts
 var STATUS_BATCH = 50;
 async function batchStates(run, deps) {
@@ -4826,9 +4859,10 @@ async function pollChunks(run, deps) {
             continue;
           }
         }
-        if (run.config.delivery === "export")
+        if (run.config.delivery === "export") {
+          slowDown(run, c, now);
           failMaybeWrote(run, c, now, `Timed out after ${run.config.jobTimeoutMinutes} minutes.`);
-        else
+        } else
           failAttempt(run, c, now, `Timed out after ${run.config.jobTimeoutMinutes} minutes.`, !writesAsItRuns(run.config.delivery));
       }
       continue;
@@ -5126,13 +5160,13 @@ function trySplit(run, c, now, why = "rows") {
   return true;
 }
 function isDropped(reason) {
-  return /unable to connect to host|internal_service_error/i.test(reason);
+  return isHeavyFailure(reason);
 }
 function slowDown(run, c, now) {
-  if (run.config.waitForEach || (run.throttle?.limit ?? run.config.concurrency) <= 1)
+  if (waitsForEach(run.config) || (run.throttle?.limit ?? run.config.concurrency) <= 1)
     return;
   run.throttle = { limit: 1, at: now };
-  log(run, now, "warn", "Cribl Search dropped the search (Unable to connect to host), which usually means its executor is overloaded. Running 1 chunk at a time for now; smaller chunks or a pause after each (Pacing) help too.", c.id);
+  log(run, now, "warn", "Cribl Search dropped or timed out the search, which usually means it is overloaded. Running 1 chunk at a time for now; smaller chunks or a pause after each (Pacing) help too.", c.id);
 }
 function isQueueFull(reason) {
   return /queue limit reached|search queue (is )?full|too many (concurrent|queued) searches/i.test(reason);
@@ -5206,10 +5240,10 @@ async function launchChunks(run, deps) {
   if (flow.message)
     log(run, now0, "info", flow.message);
   let limit = Math.min(run.config.concurrency, run.throttle?.limit ?? Infinity, flow.limit, run.stream?.limit ?? Infinity, run.config.delivery === "collect" ? Infinity : searchCapLimit(run));
-  if (run.config.waitForEach) {
+  if (waitsForEach(run.config)) {
     if (inFlight || run.chunks.some((c) => c.resume?.jobId))
       return;
-    if ((run.lastFinishedAt ?? 0) + (run.config.pauseSeconds ?? 0) * 1e3 > now0)
+    if ((run.lastFinishedAt ?? 0) + pauseAfterEach(run.config) * 1e3 > now0)
       return;
     limit = 1;
   }
@@ -6621,14 +6655,36 @@ function finalize(run, status, now) {
 }
 
 // shared/engine/resume.ts
+function halveHeavy(run, c, now) {
+  if ((c.heavy ?? 0) < 2 || c.part)
+    return false;
+  const halves = splitChunk(c, run.config.minChunkSeconds);
+  if (!halves)
+    return false;
+  for (const h of halves)
+    if (h.skipTags?.length)
+      h.resume = {};
+  c.status = "split";
+  c.completedAt = now;
+  run.chunks.splice(run.chunks.indexOf(c) + 1, 0, ...halves);
+  log(run, now, "info", `Timed out or dropped by Cribl Search ${c.heavy} times, so it was split in half by time (${halves[0].id} and ${halves[1].id}); each half reads less.${halves.some((h) => h.skipTags?.length) ? " Each still writes only the events not written yet." : ""}`, c.id);
+  return true;
+}
 function settled(run, c, n3, now) {
   delete c.resume;
   delete c.notBefore;
   if (n3 === 0) {
     delete c.skipTags;
     log(run, now, "info", "The failed attempt wrote nothing, so the next attempt writes the whole chunk.", c.id);
+    halveHeavy(run, c, now);
     return;
   }
+  if (!run.config.export?.keyField) {
+    c.resume = { needKey: true, count: n3 };
+    return;
+  }
+  if (halveHeavy(run, c, now))
+    return;
   const k = partsFor(n3);
   if (k === 1) {
     log(run, now, "info", `Earlier attempts wrote ${n3.toLocaleString()} of this chunk's events. The next attempt writes only the rest.`, c.id);
@@ -6640,6 +6696,16 @@ function settled(run, c, n3, now) {
   run.chunks.splice(run.chunks.indexOf(c) + 1, 0, ...parts);
   log(run, now, "info", `Earlier attempts wrote ${n3.toLocaleString()} of this chunk's events, more than one search can skip at once (Cribl joins read at most 50,000). Split into ${k} parts by event ID (${parts[0].id} to ${parts[k - 1].id}); each writes only its missing events.`, c.id);
 }
+function noKey(run, c, now) {
+  const skip = new Set(c.skipTags ?? []);
+  c.keptTags = (c.keptTags ?? []).filter((t) => !skip.has(t));
+  if (!c.keptTags.length)
+    delete c.keptTags;
+  delete c.skipTags;
+  delete c.resume;
+  log(run, now, "warn", "No field unique per event was found in what the failed attempt wrote, so the next attempt writes the whole chunk again. Validation reports the earlier attempt's events and gives a query that leaves them out. Set Event ID field in New run to avoid this.", c.id);
+  halveHeavy(run, c, now);
+}
 function giveUp(run, c, now) {
   const why = c.resume?.error;
   delete c.resume;
@@ -6649,7 +6715,7 @@ function giveUp(run, c, now) {
   log(run, now, "error", `Failed: ${c.error}`, c.id);
 }
 async function countResumes(run, deps) {
-  if (!canResume(run.config) || !run.chunks.some((c) => c.resume))
+  if (!resumable(run.config) || !run.chunks.some((c) => c.resume))
     return;
   for (const c of [...run.chunks]) {
     const r = c.resume;
@@ -6658,6 +6724,54 @@ async function countResumes(run, deps) {
     const now = deps.now();
     if (!c.skipTags?.length) {
       delete c.resume;
+      continue;
+    }
+    if (r.needKey) {
+      if (r.keyJobId) {
+        if (deps.canSpend && !deps.canSpend(3))
+          return;
+        let status;
+        try {
+          status = await deps.api.jobStatus(r.keyJobId);
+        } catch (e) {
+          delete r.keyJobId;
+          r.error = errMessage(e);
+          continue;
+        }
+        if (!isTerminalJobStatus(status))
+          continue;
+        const jobId = r.keyJobId;
+        delete r.keyJobId;
+        const rows = status === "completed" ? await deps.api.results(jobId, 1).then((x) => x.rows, () => void 0) : void 0;
+        if (!rows) {
+          r.error = `The search for an event ID field ${status === "completed" ? "could not be read" : status}.`;
+          if ((r.tries ?? 0) >= RESUME_COUNT_TRIES)
+            noKey(run, c, now);
+          continue;
+        }
+        const key = rows[0] ? suggestKeyField(Object.keys(rows[0])) : void 0;
+        if (!key) {
+          noKey(run, c, now);
+          continue;
+        }
+        run.config.export = { ...run.config.export, keyField: key };
+        log(run, now, "info", `Found ${key} in the events the failed attempt wrote and uses it as the event ID field.`, c.id);
+        settled(run, c, r.count ?? 0, now);
+        continue;
+      }
+      if ((r.tries ?? 0) >= RESUME_COUNT_TRIES) {
+        noKey(run, c, now);
+        continue;
+      }
+      if (deps.canSpend && !deps.canSpend(4))
+        return;
+      r.tries = (r.tries ?? 0) + 1;
+      try {
+        r.keyJobId = await deps.api.createJob(resumeSampleQuery(run.config, run.id, c), c.earliest - RIGHT_SLACK_SECONDS, c.latest + RIGHT_SLACK_SECONDS);
+      } catch (e) {
+        r.error = errMessage(e);
+        c.notBefore = now + 15e3;
+      }
       continue;
     }
     if (r.jobId) {
@@ -9356,7 +9470,7 @@ async function applyCommand(input, cmd, deps) {
           parts.push(`${r.removed} unstarted ${r.removed === 1 ? "chunk" : "chunks"} re-planned as ${r.added} of ${run.config.chunkLabel}`);
         }
       }
-      if (cmd.waitForEach !== void 0 && cmd.waitForEach !== !!run.config.waitForEach) {
+      if (cmd.waitForEach !== void 0 && cmd.waitForEach !== waitsForEach(run.config)) {
         run.config.waitForEach = cmd.waitForEach;
         parts.push(cmd.waitForEach ? "one chunk at a time, each after the last finishes" : "chunks no longer wait for each other");
       }

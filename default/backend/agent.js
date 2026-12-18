@@ -25,6 +25,54 @@ __export(agent_exports, {
 });
 module.exports = __toCommonJS(agent_exports);
 
+// shared/datasetKinds.ts
+var KIND_BY_TYPE = {
+  cribl_search: "Lakehouse",
+  cribl_local: "Lakehouse",
+  cribl_lake: "Cribl Lake",
+  s3: "Amazon S3",
+  amazon_security_lake: "Amazon Security Lake",
+  azure_blob: "Azure Blob Storage",
+  gcs: "Google Cloud Storage",
+  api_http: "Generic HTTP API",
+  api_aws: "AWS API",
+  api_azure_data_explorer: "Azure Data Explorer",
+  api_msgraph: "Microsoft Graph API",
+  api_gcp: "Google Cloud API",
+  api_google_workspace: "Google Workspace API",
+  api_okta: "Okta API",
+  api_zoom: "Zoom API",
+  api_tailscale: "Tailscale API",
+  api_opensearch: "OpenSearch",
+  api_elasticsearch: "Elasticsearch",
+  snowflake: "Snowflake",
+  clickhouse: "ClickHouse",
+  prometheus: "Prometheus",
+  cribl_edge: "Cribl Edge",
+  cribl_leader: "Cribl Leader",
+  cribl_meta: "Cribl metadata",
+  dataset_view: "Dataset view"
+};
+function isEdgeDataset(d) {
+  const is = (v) => typeof v === "string" && v.trim().toLowerCase() === "cribl_edge";
+  return is(d.type) || is(d.provider);
+}
+var WORDS = { api: "API", aws: "AWS", gcp: "GCP", gcs: "GCS", http: "HTTP", s3: "S3" };
+function fromType(type) {
+  const parts = type.split(/[_-]+/).filter(Boolean);
+  const api = parts[0]?.toLowerCase() === "api";
+  const words = (api ? parts.slice(1) : parts).map((w) => WORDS[w.toLowerCase()] ?? w.charAt(0).toUpperCase() + w.slice(1));
+  return [...words, ...api ? ["API"] : []].join(" ") || type;
+}
+function datasetKind(d) {
+  if (d.lakehouse)
+    return "Lakehouse";
+  const t2 = (d.type ?? "").trim().toLowerCase();
+  if (!t2)
+    return "Federated";
+  return KIND_BY_TYPE[t2] ?? fromType(t2);
+}
+
 // shared/usageGroups.ts
 var SYSTEM_GROUP = "system";
 var DEFAULT_GROUP = "default";
@@ -1420,7 +1468,7 @@ function partFilter(key, part) {
 function writtenScope(t2, runId, c) {
   const e = c.earliest - RIGHT_SLACK_SECONDS;
   const l = c.latest + RIGHT_SLACK_SECONDS;
-  return `dataset=${kqlString(t2.datasetId)} earliest=${e} latest=${l} | where sc_run == ${kqlString(runId)} and sc_try in (${(c.skipTags ?? []).map(kqlString).join(", ")})${partFilter(t2.keyField, c.part)}`;
+  return `dataset=${kqlString(t2.datasetId)} earliest=${e} latest=${l} | where sc_run == ${kqlString(runId)} and sc_try in (${(c.skipTags ?? []).map(kqlString).join(", ")})${t2.keyField ? partFilter(t2.keyField, c.part) : ""}`;
 }
 function resumeStages(config, runId, c) {
   const t2 = config.export;
@@ -3247,7 +3295,7 @@ var CriblApi = class {
     if (!res.ok)
       return toError(res);
     const items = (await res.json())?.items ?? [];
-    const datasets = items.filter((d) => typeof d.id === "string" && d.id).map((d) => {
+    const datasets = items.filter((d) => typeof d.id === "string" && d.id && !isEdgeDataset(d)).map((d) => {
       const type = typeof d.type === "string" ? d.type : void 0;
       return {
         id: String(d.id),
@@ -4638,6 +4686,11 @@ var CREATE_RETRY_MS = 15 * 6e4;
 // shared/engine/searchCap.ts
 var SEARCH_CAP_CHECK_MS = 5 * 6e4;
 var SEARCH_CAP_IDLE_MS = 30 * 6e4;
+
+// shared/pacing.ts
+function waitsForEach(config) {
+  return config.waitForEach ?? config.delivery === "export";
+}
 
 // shared/engine/chunks.ts
 function rememberCancel(run, jobId, now = Date.now()) {
@@ -6269,7 +6322,7 @@ async function applyCommand(input, cmd, deps2) {
           parts.push(`${r.removed} unstarted ${r.removed === 1 ? "chunk" : "chunks"} re-planned as ${r.added} of ${run.config.chunkLabel}`);
         }
       }
-      if (cmd.waitForEach !== void 0 && cmd.waitForEach !== !!run.config.waitForEach) {
+      if (cmd.waitForEach !== void 0 && cmd.waitForEach !== waitsForEach(run.config)) {
         run.config.waitForEach = cmd.waitForEach;
         parts.push(cmd.waitForEach ? "one chunk at a time, each after the last finishes" : "chunks no longer wait for each other");
       }
@@ -7847,50 +7900,6 @@ function objectsWindow(x, earliest, latest) {
   return l > e ? { earliest: e, latest: l } : void 0;
 }
 
-// shared/datasetKinds.ts
-var KIND_BY_TYPE = {
-  cribl_search: "Lakehouse",
-  cribl_local: "Lakehouse",
-  cribl_lake: "Cribl Lake",
-  s3: "Amazon S3",
-  amazon_security_lake: "Amazon Security Lake",
-  azure_blob: "Azure Blob Storage",
-  gcs: "Google Cloud Storage",
-  api_http: "Generic HTTP API",
-  api_aws: "AWS API",
-  api_azure_data_explorer: "Azure Data Explorer",
-  api_msgraph: "Microsoft Graph API",
-  api_gcp: "Google Cloud API",
-  api_google_workspace: "Google Workspace API",
-  api_okta: "Okta API",
-  api_zoom: "Zoom API",
-  api_tailscale: "Tailscale API",
-  api_opensearch: "OpenSearch",
-  api_elasticsearch: "Elasticsearch",
-  snowflake: "Snowflake",
-  clickhouse: "ClickHouse",
-  prometheus: "Prometheus",
-  cribl_edge: "Cribl Edge",
-  cribl_leader: "Cribl Leader",
-  cribl_meta: "Cribl metadata",
-  dataset_view: "Dataset view"
-};
-var WORDS = { api: "API", aws: "AWS", gcp: "GCP", gcs: "GCS", http: "HTTP", s3: "S3" };
-function fromType(type) {
-  const parts = type.split(/[_-]+/).filter(Boolean);
-  const api = parts[0]?.toLowerCase() === "api";
-  const words = (api ? parts.slice(1) : parts).map((w) => WORDS[w.toLowerCase()] ?? w.charAt(0).toUpperCase() + w.slice(1));
-  return [...words, ...api ? ["API"] : []].join(" ") || type;
-}
-function datasetKind(d) {
-  if (d.lakehouse)
-    return "Lakehouse";
-  const t2 = (d.type ?? "").trim().toLowerCase();
-  if (!t2)
-    return "Federated";
-  return KIND_BY_TYPE[t2] ?? fromType(t2);
-}
-
 // shared/agent/httpCheck.ts
 async function httpDatasets(ctx, query) {
   const ids = datasetsInQuery(query);
@@ -8155,7 +8164,7 @@ function configFromSpec(spec, settings, opts) {
     tuneConcurrency: (spec.tuneConcurrency ?? true) || void 0,
     streamPressure: spec.streamPressure === false ? false : void 0,
     launchGapSeconds: (spec.launchGapSeconds ?? DEFAULT_LAUNCH_GAP_SECONDS) || void 0,
-    ...spec.waitForEach ?? (!!exportKind && settings.exportWaitForEach !== false) ? { waitForEach: true, pauseSeconds: Math.max(0, Math.min(3600, Math.round(spec.pauseSeconds ?? settings.exportPauseSeconds ?? DEFAULT_SETTINGS.exportPauseSeconds))) } : {},
+    ...spec.waitForEach ?? (!!exportKind && settings.exportWaitForEach !== false) ? { waitForEach: true, pauseSeconds: Math.max(0, Math.min(3600, Math.round(spec.pauseSeconds ?? settings.exportPauseSeconds ?? DEFAULT_SETTINGS.exportPauseSeconds))) } : exportKind ? { waitForEach: false } : {},
     alert,
     stageMessages: spec.stageMessages ?? true,
     verifyCounts: !collecting && spec.verifyCounts || void 0,
@@ -9992,13 +10001,13 @@ var AGENT_TOOLS = [
         if (cap)
           lines.push(capacityText(cap));
       }
-      if (typeof args.waitForEach === "boolean" && args.waitForEach !== !!run.config.waitForEach) {
+      if (typeof args.waitForEach === "boolean" && args.waitForEach !== waitsForEach(run.config)) {
         extra.waitForEach = args.waitForEach;
         lines.push(args.waitForEach ? "Run one chunk at a time, each after the last finishes." : "Stop waiting for each chunk; run up to the parallel searches at a time.");
       }
       if (typeof args.pauseSeconds === "number" && args.pauseSeconds >= 0) {
         extra.pauseSeconds = Math.min(3600, Math.round(args.pauseSeconds));
-        lines.push(`Pause ${extra.pauseSeconds} seconds after each chunk${extra.waitForEach ?? run.config.waitForEach ? "" : " (applies while waiting for each chunk is on)"}.`);
+        lines.push(`Pause ${extra.pauseSeconds} seconds after each chunk${extra.waitForEach ?? waitsForEach(run.config) ? "" : " (applies while waiting for each chunk is on)"}.`);
       }
       if (!lines.length)
         return fail("Give chunk, targetEvents, concurrency, waitForEach or pauseSeconds.");
