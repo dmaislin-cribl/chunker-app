@@ -1465,8 +1465,8 @@ var MAX_TAGS = 20;
 var TAG_TOKENS = ["{YYmmddHH}", "{YYYYmmddHH}", "{YYYYmmdd}", "{run}"];
 var TAG_VALUE = /^[A-Za-z0-9_.:\-{}]{1,128}$/;
 function resolveTag(template, atMs, runId) {
-  const iso = new Date(atMs).toISOString();
-  const ymdh = iso.slice(0, 13).replace(/[-T]/g, "");
+  const iso2 = new Date(atMs).toISOString();
+  const ymdh = iso2.slice(0, 13).replace(/[-T]/g, "");
   return template.replace(/\{YYYYmmddHH\}/g, ymdh).replace(/\{YYmmddHH\}/g, ymdh.slice(2)).replace(/\{YYYYmmdd\}/g, ymdh.slice(0, 8)).replace(/\{run\}/g, runId);
 }
 function resolveTags(tags, atMs, runId) {
@@ -3519,8 +3519,8 @@ function sameCommit(a, b) {
 function gitDate(d) {
   if (!d)
     return void 0;
-  const iso = d.trim().replace(/^(\d{4}-\d{2}-\d{2}) /, "$1T").replace(/ ?([+-]\d{2})(\d{2})$/, "$1:$2");
-  const t = Date.parse(iso);
+  const iso2 = d.trim().replace(/^(\d{4}-\d{2}-\d{2}) /, "$1T").replace(/ ?([+-]\d{2})(\d{2})$/, "$1:$2");
+  const t = Date.parse(iso2);
   return Number.isFinite(t) ? t : void 0;
 }
 function filePaths(nodes, prefix = "") {
@@ -3599,6 +3599,10 @@ async function cleanupAlertSearches(api, kv, now, maxCalls = Infinity) {
 }
 
 // shared/chunking.ts
+function chunkLabel(amount, unit) {
+  const singular = unit.slice(0, -1);
+  return `${amount} ${amount === 1 ? singular : unit}`;
+}
 function countChunks(earliest, latest, size) {
   if (!(size > 0) || !(latest > earliest))
     return 0;
@@ -10045,6 +10049,7 @@ function summarize(run) {
   return {
     id: run.id,
     name: run.config.name,
+    ...run.config.copyId ? { copyId: run.config.copyId } : {},
     status: run.status,
     engine: run.engine,
     delivery: run.config.delivery,
@@ -11047,6 +11052,145 @@ function nextHealth(prev, tick) {
   return { ...rest, errors };
 }
 
+// shared/copies.ts
+var COPY_WINDOWS = [
+  { seconds: 300, label: "5 minutes" },
+  { seconds: 900, label: "15 minutes" },
+  { seconds: 3600, label: "1 hour" },
+  { seconds: 14400, label: "4 hours" },
+  { seconds: 86400, label: "1 day" }
+];
+var BACKFILL_WINDOWS = 24;
+var backfillAfter = (spec) => Math.max(BACKFILL_WINDOWS, spec.catchUpWindows * 2);
+var KEEP_COPY_RUNS = 48;
+var COPY_HISTORY = 300;
+var PRUNE_PER_FIRE = 2;
+var COPY_POLL_SECONDS = 60;
+var BEHIND_ALERT_EVERY_SECONDS = 6 * 3600;
+var isCopy = (s) => !!s.copy;
+var FINISHED4 = /* @__PURE__ */ new Set(["completed", "completed_with_errors", "failed", "canceled"]);
+function copyTarget(spec, at) {
+  return Math.floor((at - spec.settleSeconds) / spec.windowSeconds) * spec.windowSeconds;
+}
+function nextWindowAt(spec, at) {
+  return copyTarget(spec, at) + spec.windowSeconds + spec.settleSeconds;
+}
+function windowLabel(seconds) {
+  return COPY_WINDOWS.find((w) => w.seconds === seconds)?.label ?? chunkLabelOf(seconds);
+}
+function chunkLabelOf(seconds) {
+  if (seconds % 86400 === 0)
+    return chunkLabel(seconds / 86400, "days");
+  if (seconds % 3600 === 0)
+    return chunkLabel(seconds / 3600, "hours");
+  return chunkLabel(Math.round(seconds / 60), "minutes");
+}
+function validateCopy(spec, config) {
+  const e = [];
+  if (!(spec.windowSeconds >= 60))
+    e.push("Choose a window of at least a minute.");
+  if (!(spec.settleSeconds >= 0))
+    e.push("The wait for late data cannot be negative.");
+  if (!(spec.catchUpWindows >= 1 && spec.catchUpWindows <= 48))
+    e.push("Catch up 1 to 48 windows per check.");
+  if (config.delivery !== "export" || !config.export)
+    e.push("A copy writes to a Lake or Lakehouse dataset: choose Export to Lake or Export to Lakehouse in Destinations.");
+  if (config.source)
+    e.push("A copy reads data, not saved searches from Search history.");
+  return e;
+}
+function runEvents(run) {
+  let n3 = 0;
+  let any = false;
+  for (const c of run.chunks) {
+    if (c.status === "split")
+      continue;
+    const v = c.sentCount ?? c.eventCount;
+    if (v !== void 0) {
+      n3 += v;
+      any = true;
+    }
+  }
+  return any ? n3 : void 0;
+}
+function copyStep(s, at, last, nowMs, opts = {}) {
+  const spec = { ...s.copy, history: [...s.copy.history] };
+  const w = spec.windowSeconds;
+  let note2;
+  if (last && spec.runId === last.id) {
+    if (!FINISHED4.has(last.status)) {
+      const behind2 = Math.max(0, Math.round((copyTarget(spec, at) - Math.max(spec.copiedUntil, last.config.latest)) / w));
+      return { spec: { ...spec, behindWindows: behind2 }, nextAt: at + COPY_POLL_SECONDS, behind: behind2, alertBehind: false, prune: [] };
+    }
+    const until = lastGoodEnd(last) ?? last.config.earliest;
+    const rec = spec.history.find((h) => h.runId === last.id);
+    if (rec) {
+      rec.status = last.status;
+      const ev = runEvents(last);
+      if (ev !== void 0)
+        rec.events = ev;
+    }
+    if (until > spec.copiedUntil)
+      spec.copiedUntil = until;
+    if (until < last.config.latest)
+      note2 = `The last run copied up to ${iso(until)}; the next one copies again from there.`;
+  }
+  const target2 = copyTarget(spec, at);
+  const waiting = Math.max(0, Math.round((target2 - spec.copiedUntil) / w));
+  spec.backfill = waiting > backfillAfter(spec);
+  let range;
+  if (target2 > spec.copiedUntil) {
+    const cap = spec.backfill ? opts.maxBackfillSeconds ?? Infinity : spec.catchUpWindows * w;
+    const latest = Math.min(target2, spec.copiedUntil + Math.max(w, Math.floor(cap / w) * w));
+    range = { earliest: spec.copiedUntil, latest, backfill: spec.backfill };
+  }
+  const behind = range ? Math.max(0, Math.round((target2 - range.latest) / w)) : 0;
+  spec.behindWindows = range ? waiting : 0;
+  const keptUp = spec.history.some((h) => !h.backfill && h.status === "completed");
+  const late = keptUp && spec.behindAlertWindows > 0 && waiting > spec.behindAlertWindows;
+  const alertBehind = late && (!spec.behindAlertedAt || at - spec.behindAlertedAt >= BEHIND_ALERT_EVERY_SECONDS);
+  if (alertBehind)
+    spec.behindAlertedAt = at;
+  if (!late)
+    delete spec.behindAlertedAt;
+  if (range) {
+    const id = scheduledRunId(s.id, at);
+    spec.runId = id;
+    spec.history.unshift({ earliest: range.earliest, latest: range.latest, runId: id, status: "running", at: nowMs, ...range.backfill ? { backfill: true } : {} });
+    spec.history = spec.history.slice(0, COPY_HISTORY);
+  }
+  const prune = s.runIds.slice(KEEP_COPY_RUNS - 1).filter((id) => id !== spec.runId).slice(-PRUNE_PER_FIRE);
+  const nextAt = range || behind > 0 ? at + COPY_POLL_SECONDS : nextWindowAt(spec, at);
+  return { spec, ...range ? { range } : {}, nextAt, behind, alertBehind, prune, ...note2 ? { note: note2 } : {} };
+}
+function copyRunFor(s, at, range, nowMs) {
+  const w = s.copy.windowSeconds;
+  const config = {
+    ...s.config,
+    copyId: s.id,
+    earliest: range.earliest,
+    latest: range.latest,
+    // Oldest first: the mark moves to where completed chunks reach unbroken from the start, so a run
+    // that stops part-way still counts everything copied before the gap.
+    order: "oldest",
+    ...range.backfill ? {} : { chunkSeconds: w, chunkLabel: windowLabel(w), adaptive: false, autoSplit: s.config.autoSplit },
+    name: `${s.name} \xB7 ${range.backfill ? "backfill " : ""}${iso(range.earliest)} to ${iso(range.latest)} UTC`
+  };
+  return createRun(config, "backend", scheduledRunId(s.id, at), nowMs, `copy "${s.name}"`);
+}
+function behindMessage(s, waiting, at) {
+  return {
+    id: `chunker-copy-${s.id}-behind-${at}`,
+    severity: "warn",
+    title: `Chunker copy "${s.name}" is behind`,
+    text: `${waiting} windows of ${windowLabel(s.copy.windowSeconds)} are complete but not copied yet (copied up to ${iso(s.copy.copiedUntil)} UTC). It catches up ${s.copy.catchUpWindows} windows per run; open Copies in Chunker to see why.`,
+    time: at * 1e3
+  };
+}
+function iso(sec) {
+  return new Date(sec * 1e3).toISOString().slice(0, 16).replace("T", " ");
+}
+
 // shared/scheduler.ts
 async function fireDueSchedules(store, opts) {
   const out = { started: [], errors: [] };
@@ -11077,6 +11221,10 @@ async function fireDueSchedules(store, opts) {
         continue;
       }
       const prev = { nextAt: s.nextAt, enabled: s.enabled };
+      if (isCopy(s)) {
+        await fireCopy(store, s, d.at, prev, opts, out);
+        continue;
+      }
       const next = { ...s, updatedAt: opts.now };
       const problems = validateSchedule({ ...s, mode: s.mode, startAt: d.at }, await store.settings(), -Infinity).filter((e) => !/in the past/.test(e));
       if (problems.length) {
@@ -11118,6 +11266,38 @@ async function fireDueSchedules(store, opts) {
     }
   }
   return out;
+}
+async function fireCopy(store, s, at, prev, opts, out) {
+  const settings = await store.settings();
+  const last = s.copy.runId ? await store.getRun(s.copy.runId).catch(() => void 0) : void 0;
+  const step = copyStep(s, at, last, opts.now, { maxBackfillSeconds: maxChunksOf(settings) * s.config.chunkSeconds });
+  const next = { ...s, copy: step.spec, nextAt: step.nextAt, lastError: void 0, updatedAt: opts.now };
+  if (step.range) {
+    const run = copyRunFor(s, at, step.range, opts.now);
+    const problems = [...validateCopy(next.copy, s.config), ...validateConfig(run.config, settings).filter((e) => !/end time|in the future|chunks\. The limit/.test(e))];
+    if (problems.length) {
+      next.enabled = false;
+      next.lastError = `Not started at ${new Date(at * 1e3).toISOString()}: ${problems.join(" ")} The copy was paused.`;
+      next.copy = { ...s.copy };
+      await store.saveSchedule(next, prev);
+      out.errors.push(`${s.id}: ${problems.join(" ")}`);
+      return;
+    }
+    if (!await store.getRun(run.id))
+      await store.saveRun(run);
+    next.lastAt = at;
+    next.lastRunId = run.id;
+    next.runIds = [run.id, ...s.runIds.filter((r) => r !== run.id && !step.prune.includes(r))].slice(0, 200);
+    out.started.push(run.id);
+  }
+  await store.saveSchedule(next, prev);
+  for (const id of step.prune) {
+    const r = await store.getRun(id).catch(() => void 0);
+    if (!r || ["completed", "completed_with_errors", "failed", "canceled"].includes(r.status))
+      await store.deleteRun(id).catch(() => void 0);
+  }
+  if (step.alertBehind && opts.notify)
+    await opts.notify(behindMessage(next, next.copy.behindWindows ?? step.behind, at)).catch(() => void 0);
 }
 
 // backend/env.ts
@@ -11170,7 +11350,7 @@ async function onRequest(request, context) {
   const api = new CriblApi(counted, API_BASE, budget);
   const store = new RunStore(new KvStore(counted, API_BASE, budget));
   const holder = context.invocationId ?? `tick-${started}-${Math.random().toString(36).slice(2, 8)}`;
-  const fired = await fireDueSchedules(store, { now: started, holder, leaseMs: LEASE_TTL_MS, canSpend: () => budget.remaining >= 16 }).catch((e) => ({
+  const fired = await fireDueSchedules(store, { now: started, holder, leaseMs: LEASE_TTL_MS, canSpend: () => budget.remaining >= 16, notify: (m) => api.postSystemMessage(m) }).catch((e) => ({
     started: [],
     errors: [`schedules: ${e instanceof Error ? e.message : String(e)}`]
   }));

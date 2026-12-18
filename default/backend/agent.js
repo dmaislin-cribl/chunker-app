@@ -6799,6 +6799,7 @@ function summarize(run) {
   return {
     id: run.id,
     name: run.config.name,
+    ...run.config.copyId ? { copyId: run.config.copyId } : {},
     status: run.status,
     engine: run.engine,
     delivery: run.config.delivery,
@@ -7801,6 +7802,88 @@ function runReport(run, now = Date.now()) {
     lines.push(`- ${isoMs(l.at)} ${l.level.toUpperCase()}${l.chunkId ? ` [${l.chunkId}]` : ""}: ${cell(l.message)}`);
   return `${lines.join("\n")}
 `;
+}
+
+// shared/copies.ts
+var COPY_WINDOWS = [
+  { seconds: 300, label: "5 minutes" },
+  { seconds: 900, label: "15 minutes" },
+  { seconds: 3600, label: "1 hour" },
+  { seconds: 14400, label: "4 hours" },
+  { seconds: 86400, label: "1 day" }
+];
+var DEFAULT_COPY_WINDOW = 3600;
+var DEFAULT_SETTLE_SECONDS = 600;
+var DEFAULT_CATCH_UP = 4;
+var DEFAULT_BEHIND_ALERT = 3;
+var BACKFILL_WINDOWS = 24;
+var backfillAfter = (spec) => Math.max(BACKFILL_WINDOWS, spec.catchUpWindows * 2);
+var BEHIND_ALERT_EVERY_SECONDS = 6 * 3600;
+var isCopy = (s) => !!s.copy;
+function copyTarget(spec, at) {
+  return Math.floor((at - spec.settleSeconds) / spec.windowSeconds) * spec.windowSeconds;
+}
+function nextWindowAt(spec, at) {
+  return copyTarget(spec, at) + spec.windowSeconds + spec.settleSeconds;
+}
+function copyStartFrom(spec, start, nowSec, at) {
+  if (start === "now" || at === void 0)
+    return copyTarget(spec, nowSec);
+  return Math.floor(at / spec.windowSeconds) * spec.windowSeconds;
+}
+function windowLabel(seconds) {
+  return COPY_WINDOWS.find((w) => w.seconds === seconds)?.label ?? chunkLabelOf(seconds);
+}
+function chunkLabelOf(seconds) {
+  if (seconds % 86400 === 0)
+    return chunkLabel(seconds / 86400, "days");
+  if (seconds % 3600 === 0)
+    return chunkLabel(seconds / 3600, "hours");
+  return chunkLabel(Math.round(seconds / 60), "minutes");
+}
+function copyConfig(config, nowMs2) {
+  const c = withDatasetSuffix(config, nowMs2);
+  if (!c.export)
+    return c;
+  const create = c.export.create ? { ...c.export.create, suffix: false } : void 0;
+  return { ...c, export: { ...c.export, tag: true, ...create ? { create } : {} } };
+}
+function validateCopy(spec, config) {
+  const e = [];
+  if (!(spec.windowSeconds >= 60))
+    e.push("Choose a window of at least a minute.");
+  if (!(spec.settleSeconds >= 0))
+    e.push("The wait for late data cannot be negative.");
+  if (!(spec.catchUpWindows >= 1 && spec.catchUpWindows <= 48))
+    e.push("Catch up 1 to 48 windows per check.");
+  if (config.delivery !== "export" || !config.export)
+    e.push("A copy writes to a Lake or Lakehouse dataset: choose Export to Lake or Export to Lakehouse in Destinations.");
+  if (config.source)
+    e.push("A copy reads data, not saved searches from Search history.");
+  return e;
+}
+function newCopySpec(o) {
+  const base = { windowSeconds: o.windowSeconds ?? DEFAULT_COPY_WINDOW, settleSeconds: o.settleSeconds ?? DEFAULT_SETTLE_SECONDS };
+  const from = copyStartFrom(base, o.start, o.nowSec, o.from);
+  const target = copyTarget(base, o.nowSec);
+  return {
+    ...base,
+    catchUpWindows: o.catchUpWindows ?? DEFAULT_CATCH_UP,
+    behindAlertWindows: o.behindAlertWindows ?? DEFAULT_BEHIND_ALERT,
+    start: o.start,
+    startedFrom: from,
+    copiedUntil: from,
+    // More than the catch-up allows before the first check: copy it all in one run, sized like New run.
+    backfill: (target - from) / base.windowSeconds > backfillAfter({ catchUpWindows: o.catchUpWindows ?? DEFAULT_CATCH_UP }),
+    history: []
+  };
+}
+function firstCopyAt(spec, nowSec) {
+  return copyTarget(spec, nowSec) > spec.copiedUntil ? nowSec : nextWindowAt(spec, nowSec);
+}
+function describeCopy(spec) {
+  const wait = spec.settleSeconds % 3600 === 0 ? `${spec.settleSeconds / 3600} h` : `${Math.round(spec.settleSeconds / 60)} min`;
+  return `Every ${windowLabel(spec.windowSeconds)}, once a window ended ${wait} ago; up to ${spec.catchUpWindows} windows per run`;
 }
 
 // shared/secrets.ts
@@ -9643,7 +9726,7 @@ var OPS_TOOLS = [
   {
     name: "rerun_chunks",
     title: "Re-run chunks",
-    description: "Run chosen finished, failed or stopped chunks of a run again (Validation's Re-run). For Direct to Stream and exports it delivers their events again (duplicates); the card says so. Refused for a Lake cache that was already sent.",
+    description: "Run chosen finished, failed or stopped chunks again (Validation's Re-run). Direct to Stream and exports deliver their events again (duplicates). Refused for a Lake cache already sent.",
     readOnly: false,
     inputSchema: { type: "object", required: ["runId", "chunkIds"], properties: { runId: { type: "string" }, chunkIds: { type: "array", items: { type: "string" }, maxItems: 500 } } },
     async run(ctx, args, { confirm }) {
@@ -10002,7 +10085,7 @@ var SPEC_SCHEMA = {
     tee: { type: "boolean", description: "Keep results in Search history too (direct, lake, exports). Default true." },
     sendGroup: { type: "string", description: "direct/lake: Worker Group id (list_worker_groups)." },
     sendUrl: { type: "string", description: "direct/lake: URL of a Cribl HTTP Source instead, e.g. https://10.0.0.5:10200. Not Splunk HEC. Needs the Search Admin role." },
-    routeTo: { type: "array", items: { type: "string" }, maxItems: 10, description: "Route the events to these Stream Destinations (ids from list_stream_destinations): the run adds ONE passthru Route at the top of the group's Routing table that matches only its events (sc_route), to the Destination or, with several, through one Output Router. The engine never commits or deploys on its own: the run holds until the user commits and deploys the group (Review, commit and deploy on the run page, which shows the diff and commits only the app's files, or in Stream), then starts by itself. When the run ends the app takes out what it added, and that needs another commit and deploy. Leave out to let Stream's own Routes decide." },
+    routeTo: { type: "array", items: { type: "string" }, maxItems: 10, description: "Route the events to these Stream Destinations (list_stream_destinations): the run adds one passthru Route at the top of the Routing table matching only its events (several: through one Output Router). The app never commits or deploys: the run holds until the user commits and deploys the group (run page Review, commit and deploy, or Stream), then starts. At the end the app removes what it added, which needs another commit and deploy. Leave out to let Stream decide." },
     routeCleanup: { type: "string", enum: ["remove", "disable", "keep"], description: "routeTo: what happens to the Route when the run ends, reusable or not. Default remove." },
     enableSource: { type: "boolean", description: "routeTo: turn the group's Cribl HTTP Source in_cribl_http on if it is off (only with the user's agreement)." },
     routeReuse: { type: "boolean", description: "routeTo: true (default): one Route per Worker Group, Destination set and Pipeline, shared by runs there; with routeCleanup keep, later runs start with no commit and deploy. false: a Route just for this run." },
@@ -10067,7 +10150,7 @@ var SPEC_SCHEMA = {
     },
     vendor: {
       type: "object",
-      description: `Migrate from another tool through the app's own connection (New run's Migrate from \u2026 goal, Connect). Give this instead of query: the app builds the query, the per-call limit and, for Cortex XSIAM XQL, the job settings. Tools (vendor id: backend ids: stream ids): ${VENDORS.filter((v) => v.id !== "custom").map((v) => `${v.id}: ${v.backends.map((b) => `${b.id} [${b.streams.map((x) => x.id).join(", ")}]`).join("; ")}`).join(" | ")}.`,
+      description: `Migrate from a tool through the app's connection (New run's Connect). Instead of query: the app builds the query, per-call limit and XSIAM job settings. Tools (vendor: backend [streams]): ${VENDORS.filter((v) => v.id !== "custom").map((v) => `${v.id}: ${v.backends.map((b) => `${b.id} [${b.streams.map((x) => x.id).join(", ")}]`).join("; ")}`).join(" | ")}.`,
       properties: {
         vendor: { type: "string" },
         backend: { type: "string", description: "Only for tools with several (grafana: loki, prometheus, tempo). Default the first." },
@@ -10092,7 +10175,7 @@ var SPEC_SCHEMA = {
     tags: { type: "array", items: { type: "string" }, description: "Tags written to ss_tags; tokens {YYmmddHH} {YYYYmmdd} {run}." },
     alert: { type: "string", enum: ["off", "failure", "always"], description: "Older form of alertEvents." },
     stageMessages: { type: "boolean", description: "Post a Cribl System Message (the bell) at each stage (started, on hold, delivering, finished, failed). Default true." },
-    alertEvents: { type: "array", items: { type: "string", enum: ["failure", "success", "cache_ready", "progress"] }, description: "What to alert on, any combination: failure (fails or finishes with errors), success (finishes with no errors; lake: delivered to the destinations; a run routed to a Lake Destination sends it after the Lake arrival check, saying whether the events landed), cache_ready (lake only: the cache is complete and checked, before delivery), progress (while it runs: a digest of the jobs finished since the last one, every progressEveryJobs jobs or progressEveryMinutes minutes, at least 5 minutes apart; each digest is one saved search). Empty = no alert." },
+    alertEvents: { type: "array", items: { type: "string", enum: ["failure", "success", "cache_ready", "progress"] }, description: "Any combination: failure (fails or ends with errors), success (no errors; lake: delivered; routed to a Lake Destination: after the arrival check), cache_ready (lake: cache complete and checked), progress (digest every progressEveryJobs jobs or progressEveryMinutes minutes, 5 min apart at least). Empty = none." },
     progressEveryJobs: { type: "integer", minimum: 1, maximum: 1e4, description: "progress alerts: a digest once this many more jobs have finished. Default 25." },
     progressEveryMinutes: { type: "integer", minimum: 5, maximum: 1440, description: "progress alerts: or once this many minutes have passed with at least one more job finished. Default 30." },
     alertLimitCount: { type: "integer", minimum: 1, maximum: 500, description: "Max alerts per alertLimitMinutes (default 20); extra ones are held back." },
@@ -10685,6 +10768,22 @@ function nextHour(nowSec) {
   return Math.ceil((nowSec + 60) / 3600) * 3600;
 }
 function scheduleView(s) {
+  if (isCopy(s)) {
+    return {
+      id: s.id,
+      name: s.name,
+      enabled: s.enabled,
+      copy: true,
+      how: describeCopy(s.copy),
+      copiedUntil: iso2(s.copy.copiedUntil),
+      windowsWaiting: Math.max(0, Math.round((copyTarget(s.copy, Date.now() / 1e3) - s.copy.copiedUntil) / s.copy.windowSeconds)),
+      lastRunId: s.copy.runId,
+      lastError: s.lastError,
+      query: s.config.query,
+      destination: destination(s.config),
+      recent: s.copy.history.slice(0, 5).map((h) => ({ from: iso2(h.earliest), to: iso2(h.latest), status: h.status, events: h.events }))
+    };
+  }
   return {
     id: s.id,
     name: s.name,
@@ -11105,7 +11204,7 @@ var AGENT_TOOLS = [
   {
     name: "create_engine",
     title: "Create a Lakehouse engine",
-    description: `Create a Lakehouse engine of a chosen size (${ENGINE_SIZES.join(", ")}). Billed by size until deleted in Cribl Search; provisioning takes a few minutes. Use engine_sizing_guide to pick the size. To create one only for a migration run, start_run with spec.createDataset, spec.engine and spec.newEngineSize instead.`,
+    description: `Create a Lakehouse engine of a chosen size (${ENGINE_SIZES.join(", ")}). Billed by size until deleted; takes a few minutes. engine_sizing_guide picks the size. For one migration run, use start_run with spec.createDataset, engine and newEngineSize instead.`,
     readOnly: false,
     inputSchema: { type: "object", required: ["engineId", "size"], properties: { engineId: { type: "string", description: "Starts with a letter; letters, digits, underscores. Not main." }, size: { type: "string", enum: [...ENGINE_SIZES] }, description: { type: "string" } } },
     async run(ctx, args, { confirm }) {
@@ -11130,7 +11229,7 @@ var AGENT_TOOLS = [
   {
     name: "create_notification_target",
     title: "Create a Cribl notification target",
-    description: "Create a Slack, Webhook, PagerDuty, Amazon SNS or Email (smtp) notification target in Cribl, for run alerts (spec.alertTargets) and Cribl Search alerts. Targets are shared across the org; the app never edits or deletes them. Fields by type: slack {url}; webhook {url, method, format json_array|ndjson, authType none|basic|token, username, password, token}; pager_duty {routingKey, severity}; sns {region, destinationType topic|phoneNumber, topicArn, topicType standard|fifo, messageGroupId, phoneNumber, awsAuthenticationMethod auto|manual, awsApiKey, awsSecretKey}; smtp {host, port, from, encryptionOption, smtpUsername, smtpPassword}. Webhook URLs, keys and passwords are secrets: ask the user for them, never invent or repeat them.",
+    description: "Create a Slack, Webhook, PagerDuty, Amazon SNS or Email (smtp) notification target in Cribl, for run alerts (spec.alertTargets) and Cribl Search alerts. Shared across the org; never edited or deleted. Fields: slack {url}; webhook {url, method, format json_array|ndjson, authType none|basic|token, username, password, token}; pager_duty {routingKey, severity}; sns {region, destinationType topic|phoneNumber, topicArn, topicType standard|fifo, messageGroupId, phoneNumber, awsAuthenticationMethod auto|manual, awsApiKey, awsSecretKey}; smtp {host, port, from, encryptionOption, smtpUsername, smtpPassword}. URLs, keys and passwords are secrets: ask the user, never invent or repeat them.",
     readOnly: false,
     inputSchema: { type: "object", required: ["id", "type"], properties: { id: { type: "string" }, type: { type: "string", enum: ["slack", "webhook", "pager_duty", "sns", "smtp"] } }, additionalProperties: true },
     async run(ctx, args, { confirm }) {
@@ -11236,6 +11335,58 @@ var AGENT_TOOLS = [
     }
   },
   {
+    name: "create_copy",
+    title: "Keep a copy",
+    description: "Keep a Lake/Lakehouse export copied window by window, each 10 min after it ends (Copies page). Failed windows are copied again. Pause: set_schedule_enabled.",
+    readOnly: false,
+    inputSchema: { type: "object", properties: {
+      spec: SPEC_SCHEMA,
+      planId: PLAN_ID_PROP,
+      name: { type: "string" },
+      window: { type: "string", enum: ["5m", "15m", "1h", "4h", "1d"], description: "Default 1h." },
+      from: { type: "string", description: "start (spec earliest; all = first event), now, or a time." },
+      catchUp: { type: "number", description: "Windows per run when behind (default 4)." }
+    } },
+    async run(ctx, given, { confirm }) {
+      const args = withPlan(ctx, given);
+      if (isOutcome(args))
+        return args;
+      if (!args.spec)
+        return fail("Give spec or planId, the copy's query and export.");
+      const settings = await ctx.store.settings();
+      const now = nowMs(ctx);
+      const nowSec = Math.floor(now / 1e3);
+      const spec = args.spec;
+      const built = configFromSpec({ ...spec, earliest: spec.earliest ?? "-1d", chunk: spec.chunk ?? "1d" }, settings, { runId: newRunId(now), nowSec });
+      if (!built.config)
+        return fail(built.errors.join(" "));
+      const windowSeconds = { "5m": 300, "15m": 900, "1h": 3600, "4h": 14400, "1d": 86400 }[str2(args.window) ?? "1h"];
+      if (!windowSeconds)
+        return fail("window is 5m, 15m, 1h, 4h or 1d.");
+      const f = str2(args.from) ?? "start";
+      const at = f === "now" ? void 0 : f === "start" ? built.config.earliest : parseTime(f, nowSec);
+      if (f !== "now" && at === void 0)
+        return fail(`Can't read from "${f}".`);
+      const copy = newCopySpec({ windowSeconds, catchUpWindows: typeof args.catchUp === "number" ? Math.min(48, Math.max(1, Math.round(args.catchUp))) : void 0, start: f === "now" ? "now" : "date", from: at, nowSec });
+      const name = (str2(args.name) ?? built.config.name).trim();
+      const config = copyConfig({ ...built.config, name }, now);
+      const problems = [...validateCopy(copy, config), ...validateConfig({ ...config, earliest: copy.copiedUntil, latest: copy.copiedUntil + windowSeconds }, settings).filter((e) => !/end time|in the future|chunks\. The limit/.test(e))];
+      if (problems.length)
+        return fail(problems.join(" "));
+      const s = { id: newScheduleId(now), name, enabled: true, mode: "repeat", config, startAt: nowSec, nextAt: firstCopyAt(copy, nowSec), copy, runIds: [], createdAt: now, createdBy: ctx.user, updatedAt: now };
+      const past = Math.max(0, Math.round((copyTarget(copy, nowSec) - copy.copiedUntil) / windowSeconds));
+      if (!confirm) {
+        return confirmFirst([
+          `Keep a copy "${name}": ${describeCopy(copy)}.`,
+          `${config.query} \u2192 ${destination(config)}.`,
+          copy.backfill ? `First copies the past, ${iso2(copy.copiedUntil)} on (${past} windows), in one run of ${config.chunkLabel} chunks.` : past ? `Starts with ${past} complete windows since ${iso2(copy.copiedUntil)}.` : "Starts with the next complete window."
+        ]);
+      }
+      await ctx.store.saveSchedule(s);
+      return ok({ copyId: s.id, copiedFrom: iso2(copy.copiedUntil) }, `Copy "${name}" saved; see Copies.`);
+    }
+  },
+  {
     name: "update_schedule",
     title: "Change a schedule",
     description: "Change a schedule in place: name, the run (spec), when, how often. Give only what changes. Asks to confirm first.",
@@ -11325,7 +11476,7 @@ var AGENT_TOOLS = [
   {
     name: "run_again",
     title: "Run again",
-    description: "Start a new run with an earlier run's settings (query, delivery, destinations, chunk size, alerts), over the same range unless earliest/latest are given, and optionally a new name. Same checks as start_run; delivering the same range again needs acknowledgeOverlap.",
+    description: "Start a new run with an earlier run's settings, over the same range unless earliest/latest are given, optionally renamed. Same checks as start_run; the same range again needs acknowledgeOverlap.",
     readOnly: false,
     inputSchema: {
       type: "object",
