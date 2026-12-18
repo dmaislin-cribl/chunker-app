@@ -1753,8 +1753,9 @@ function exportClause(t2) {
   const err = validateExportTarget(t2);
   if (err)
     throw new Error(err);
-  return `export to ${t2.kind} ${t2.datasetId}${t2.tee ? " tee=true" : ""}`;
+  return `export to ${t2.kind} ${datasetName(t2.datasetId)}${t2.tee ? " tee=true" : ""}`;
 }
+var datasetName = (id) => /^[A-Za-z_][A-Za-z0-9_]*$/.test(id) ? id : kqlString(id);
 function sendClause(target) {
   const tee = target.tee ? " tee=true" : "";
   if (target.group === CUSTOM_URL_GROUP)
@@ -1847,7 +1848,7 @@ function chunkStages(config, runId, cacheTag, chunk) {
     case "lake": {
       if (!config.lake || !cacheTag)
         throw new Error("Lake cache runs need a dataset and a cache tag.");
-      let exportStage = trimLeadingPipe(config.lake.exportClause).replaceAll("{dataset}", config.lake.datasetId);
+      let exportStage = trimLeadingPipe(config.lake.exportClause).replaceAll("{dataset}", datasetName(config.lake.datasetId));
       if (config.lake.tee && !/\btee\s*=/i.test(exportStage))
         exportStage = `${trimTrailingPipe(exportStage)} tee=true`;
       return `${trimTrailingPipe(base)} | extend sc_run=${kqlString(runId)}, sc_try=${kqlString(cacheTag)} | ${exportStage}`;
@@ -8008,6 +8009,8 @@ function routingFromSpec(r) {
     if (lakeOutputs.length)
       out.lakeOutputs = lakeOutputs;
     out.reuse = r.routeReuse !== false;
+    if (out.reuse)
+      out.reuseCleanup = r.routeCleanup ?? "remove";
     if (r.routePipeline?.trim() && r.routePipeline.trim() !== "passthru")
       out.pipeline = r.routePipeline.trim();
     return out;
@@ -8840,9 +8843,9 @@ var SPEC_SCHEMA = {
     sendGroup: { type: "string", description: "direct/lake: Worker Group id (list_worker_groups)." },
     sendUrl: { type: "string", description: "direct/lake: URL of a Cribl HTTP Source instead, e.g. https://10.0.0.5:10200. Not Splunk HEC. Needs the Search Admin role." },
     routeTo: { type: "array", items: { type: "string" }, maxItems: 10, description: "Route the events to these Stream Destinations (ids from list_stream_destinations): the run adds ONE passthru Route at the top of the group's Routing table that matches only its events (sc_route), to the Destination or, with several, through one Output Router. The engine never commits or deploys on its own: the run holds until the user commits and deploys the group (Review, commit and deploy on the run page, which shows the diff and commits only the app's files, or in Stream), then starts by itself. When the run ends the app takes out what it added, and that needs another commit and deploy. Leave out to let Stream's own Routes decide." },
-    routeCleanup: { type: "string", enum: ["remove", "disable", "keep"], description: "routeTo: what happens to the Route when the run ends. Default remove." },
+    routeCleanup: { type: "string", enum: ["remove", "disable", "keep"], description: "routeTo: what happens to the Route when the run ends, reusable or not. Default remove." },
     enableSource: { type: "boolean", description: "routeTo: turn the group's Cribl HTTP Source in_cribl_http on if it is off (only with the user's agreement)." },
-    routeReuse: { type: "boolean", description: "routeTo: true (the default) uses one reusable Route per Worker Group, Destination set and Pipeline, kept between runs, so later runs start without another commit and deploy (routeCleanup does not apply). false: a Route just for this run, removed after it (two commits and deploys)." },
+    routeReuse: { type: "boolean", description: "routeTo: true (default): one Route per Worker Group, Destination set and Pipeline, shared by runs there; with routeCleanup keep, later runs start with no commit and deploy. false: a Route just for this run." },
     routeToLake: { type: "array", maxItems: 5, items: { type: "object", required: ["dataset"], properties: { dataset: { type: "string" }, createDataset: { type: "boolean" }, retentionDays: { type: "number" }, lakeVersion: { type: "string", enum: ["v1", "v2"] } } }, description: "Route the events into Cribl Lake datasets through Stream: the run creates a Cribl Lake Destination chunker_lake_<dataset> for each (and the dataset first if createDataset), and routes to it alongside any routeTo. Lakehouse: route to an existing cribl_search_engine Destination with routeTo." },
     routePipeline: { type: "string", description: "routeTo: Pipeline id in the Worker Group (pipelines from list_stream_destinations) the Route sends through. Default passthru (events unchanged). Part of a reusable Route's identity." },
     manualRouting: { type: "boolean", description: "The user sets up Stream; the events still carry sc_route so a Route can match them." },
@@ -8858,9 +8861,9 @@ var SPEC_SCHEMA = {
           group: { type: "string", description: "stream: Worker Group id." },
           url: { type: "string", description: "stream: URL of a Cribl HTTP Source instead." },
           routeTo: { type: "array", items: { type: "string" }, maxItems: 10, description: "stream: route to these Stream Destinations, as spec.routeTo (one Route, held until the user commits and deploys)." },
-          routeCleanup: { type: "string", enum: ["remove", "disable", "keep"], description: "routeTo: what happens to the Route when the run ends. Default remove." },
+          routeCleanup: { type: "string", enum: ["remove", "disable", "keep"], description: "routeTo: what happens to the Route when the run ends, reusable or not. Default remove." },
           enableSource: { type: "boolean", description: "routeTo: turn the group's Cribl HTTP Source in_cribl_http on if it is off (only with the user's agreement)." },
-          routeReuse: { type: "boolean", description: "routeTo: true (the default) uses one reusable Route per Worker Group, Destination set and Pipeline, kept between runs, so later runs start without another commit and deploy (routeCleanup does not apply). false: a Route just for this run, removed after it (two commits and deploys)." },
+          routeReuse: { type: "boolean", description: "routeTo: true (default): one Route per Worker Group, Destination set and Pipeline, shared by runs there; with routeCleanup keep, later runs start with no commit and deploy. false: a Route just for this run." },
           routeToLake: { type: "array", maxItems: 5, items: { type: "object", required: ["dataset"], properties: { dataset: { type: "string" }, createDataset: { type: "boolean" }, retentionDays: { type: "number" }, lakeVersion: { type: "string", enum: ["v1", "v2"] } } }, description: "Route the events into Cribl Lake datasets through Stream: the run creates a Cribl Lake Destination chunker_lake_<dataset> for each (and the dataset first if createDataset), and routes to it alongside any routeTo. Lakehouse: route to an existing cribl_search_engine Destination with routeTo." },
           routePipeline: { type: "string", description: "routeTo: Pipeline id in the Worker Group (pipelines from list_stream_destinations) the Route sends through. Default passthru (events unchanged). Part of a reusable Route's identity." },
           manualRouting: { type: "boolean", description: "The user sets up Stream; the events still carry sc_route so a Route can match them." },

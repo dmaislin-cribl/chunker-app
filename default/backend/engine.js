@@ -1794,8 +1794,9 @@ function exportClause(t) {
   const err = validateExportTarget(t);
   if (err)
     throw new Error(err);
-  return `export to ${t.kind} ${t.datasetId}${t.tee ? " tee=true" : ""}`;
+  return `export to ${t.kind} ${datasetName(t.datasetId)}${t.tee ? " tee=true" : ""}`;
 }
+var datasetName = (id) => /^[A-Za-z_][A-Za-z0-9_]*$/.test(id) ? id : kqlString(id);
 function sendClause(target2) {
   const tee = target2.tee ? " tee=true" : "";
   if (target2.group === CUSTOM_URL_GROUP)
@@ -1888,7 +1889,7 @@ function chunkStages(config, runId, cacheTag, chunk) {
     case "lake": {
       if (!config.lake || !cacheTag)
         throw new Error("Lake cache runs need a dataset and a cache tag.");
-      let exportStage = trimLeadingPipe(config.lake.exportClause).replaceAll("{dataset}", config.lake.datasetId);
+      let exportStage = trimLeadingPipe(config.lake.exportClause).replaceAll("{dataset}", datasetName(config.lake.datasetId));
       if (config.lake.tee && !/\btee\s*=/i.test(exportStage))
         exportStage = `${trimTrailingPipe(exportStage)} tee=true`;
       return `${trimTrailingPipe(base)} | extend sc_run=${kqlString(runId)}, sc_try=${kqlString(cacheTag)} | ${exportStage}`;
