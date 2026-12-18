@@ -1455,7 +1455,8 @@ var DEFAULT_SETTINGS = {
   approvalBytes: 1e12,
   approvalSearchHours: 24,
   exportWaitForEach: true,
-  exportPauseSeconds: 60,
+  exportPauseSeconds: 10,
+  // 60 until 1.3.80
   exportMaxEvents: 5e5
 };
 
@@ -4564,7 +4565,8 @@ function resetChunk(c) {
     "eventsScanned",
     "provisioning",
     "provisionedMs",
-    "provisionCheckedAt"
+    "provisionCheckedAt",
+    "stoppedMidway"
   ]) {
     delete c[k];
   }
@@ -4752,7 +4754,7 @@ async function checkSearchCap(run, deps) {
 }
 
 // shared/pacing.ts
-var DEFAULT_EXPORT_PAUSE_SECONDS = 60;
+var DEFAULT_EXPORT_PAUSE_SECONDS = 10;
 function waitsForEach(config) {
   return config.waitForEach ?? config.delivery === "export";
 }
@@ -6139,6 +6141,10 @@ async function postStageMessage(run, deps) {
 }
 
 // shared/datasets.ts
+function datasetsWrittenBy(config) {
+  const ids = [config.export?.datasetId, config.lake?.datasetId, ...(config.lake?.destinations ?? []).map((d) => d.export?.datasetId)];
+  return [...new Set(ids.filter((x) => !!x))];
+}
 function lakeNameConflict(id, existing) {
   const lower = id.toLowerCase();
   for (const d of existing) {
@@ -7437,8 +7443,16 @@ async function stopRun(run, deps, now, message) {
       rememberCancel(run, id, now);
   };
   for (const c of run.chunks) {
-    if (c.jobId && (c.status === "running" || c.status === "launching"))
-      await cancel(c.jobId);
+    if (c.status === "running" || c.status === "launching") {
+      if (c.jobId)
+        await cancel(c.jobId);
+      c.stoppedMidway = now;
+      if (resumable(run.config) && c.cacheTag) {
+        c.skipTags = [.../* @__PURE__ */ new Set([...c.skipTags ?? [], c.cacheTag])];
+        c.keptTags = [.../* @__PURE__ */ new Set([...c.keptTags ?? [], c.cacheTag])];
+        delete c.cacheTag;
+      }
+    }
     if (!isChunkTerminal(c)) {
       c.status = "canceled";
       c.completedAt = now;
@@ -8380,6 +8394,37 @@ function collectApi(api, run) {
   return a;
 }
 
+// shared/pickUp.ts
+function stopPickUp(run) {
+  if (resumable(run.config))
+    return "exact";
+  return retrySafe(run) ? "clean" : "duplicates";
+}
+function waitingChunks(run) {
+  return leafChunks(run.chunks).filter((c) => c.status === "pending").sort((a, b) => a.earliest - b.earliest);
+}
+function pickUpPoint(run) {
+  const leaves = leafChunks(run.chunks);
+  const done = leaves.filter((c) => c.status === "completed");
+  return {
+    next: waitingChunks(run)[0],
+    done: done.length,
+    total: leaves.length,
+    events: done.reduce((s, c) => {
+      const n3 = chunkEvents(c);
+      return n3 === void 0 ? s : (s ?? 0) + n3;
+    }, void 0),
+    running: leaves.filter((c) => c.status === "running" || c.status === "launching").length
+  };
+}
+function pausesNote(run) {
+  const resumed = (run.pauses ?? []).filter((p) => p.resumedAt !== void 0);
+  if (!resumed.length)
+    return void 0;
+  const at = resumed.map((p) => p.nextChunk).filter(Boolean);
+  return `Paused and resumed ${resumed.length === 1 ? "once" : `${resumed.length} times`}; each Resume carried on at the next waiting chunk${at.length ? ` (${at.join(", ")})` : ""}, so nothing was searched twice or skipped.`;
+}
+
 // shared/validate.ts
 function findGapsAndOverlaps(run) {
   const leaves = leafChunks(run.chunks);
@@ -8406,7 +8451,7 @@ function validateRun(run) {
     id: "coverage",
     label: "Chunks cover the whole time range",
     state: gaps.length || overlaps.length ? "fail" : "pass",
-    detail: gaps.length || overlaps.length ? `${gaps.length} ${gaps.length === 1 ? "gap" : "gaps"} and ${overlaps.length} ${overlaps.length === 1 ? "overlap" : "overlaps"} found.` : `${n2(leaves.length)} back-to-back windows, no gaps or overlaps.`
+    detail: gaps.length || overlaps.length ? `${gaps.length} ${gaps.length === 1 ? "gap" : "gaps"} and ${overlaps.length} ${overlaps.length === 1 ? "overlap" : "overlaps"} found.` : `${n2(leaves.length)} back-to-back windows, no gaps or overlaps.${pausesNote(run) ? ` ${pausesNote(run)}` : ""}`
   });
   const notDone = leaves.filter((c) => c.status !== "completed");
   checks.push({
@@ -9029,6 +9074,7 @@ function summarize(run) {
     createdAt: run.createdAt,
     updatedAt: run.updatedAt,
     datasetId: run.config.lake?.datasetId ?? run.config.export?.datasetId,
+    writesTo: datasetsWrittenBy(run.config),
     target: deliveryTarget(run.config),
     ...run.config.splunk?.restore ? { restore: { indexes: run.config.splunk.restore.indexes, requestedAt: run.config.splunk.restore.requestedAt, ...run.restore ? { state: run.restore.state } : {} } } : {},
     query: run.config.query.slice(0, 2e3),
@@ -9448,6 +9494,7 @@ async function applyCommand(input, cmd, deps) {
         break;
       run.status = "paused";
       run.pausedAt = now;
+      run.pauses = [...run.pauses ?? [], { at: now }].slice(-20);
       const inFlight = run.chunks.filter((c) => c.status === "running" || c.status === "launching").length;
       log(run, now, "info", `Paused by ${cmd.by ?? "user"}. No new chunks start${inFlight ? `; ${inFlight} running ${inFlight === 1 ? "chunk finishes" : "chunks finish"} first` : ""}.`);
       break;
@@ -9458,7 +9505,11 @@ async function applyCommand(input, cmd, deps) {
       run.status = "running";
       delete run.pausedAt;
       const left = leafChunks(run.chunks).filter((c) => c.status === "pending").length;
-      log(run, now, "info", `Resumed by ${cmd.by ?? "user"}. ${left} ${left === 1 ? "chunk" : "chunks"} to go.`);
+      const at = pickUpPoint(run);
+      const mark = run.pauses?.[run.pauses.length - 1];
+      if (mark && mark.resumedAt === void 0)
+        Object.assign(mark, { resumedAt: now, nextChunk: at.next?.id, nextEarliest: at.next?.earliest, doneBefore: at.done });
+      log(run, now, "info", `Resumed by ${cmd.by ?? "user"}. ${left} ${left === 1 ? "chunk" : "chunks"} to go${at.next ? `, picking up at ${at.next.id} (from ${new Date(at.next.earliest * 1e3).toISOString()}); the ${at.done} finished ${at.done === 1 ? "chunk is" : "chunks are"} kept and nothing runs twice` : ""}.`);
       break;
     }
     case "resize": {
@@ -9519,12 +9570,20 @@ async function applyCommand(input, cmd, deps) {
       if (run.restore)
         delete run.restore.clearReminded;
       let n3 = 0;
+      const leaveStopped = cmd.skipStopped && stopPickUp(run) === "duplicates";
+      let left = 0;
       for (const c of run.chunks) {
+        if (leaveStopped && c.status === "canceled" && c.stoppedMidway !== void 0) {
+          left++;
+          continue;
+        }
         if (c.status === "failed" || c.status === "canceled" || c.status === "pending" || c.status === "launching") {
           resetChunk(c);
           n3++;
         }
       }
+      if (left)
+        log(run, now, "info", `Left ${left} ${left === 1 ? "chunk" : "chunks"} that Stop cut off part-way as stopped, so nothing ${left === 1 ? "it" : "they"} already delivered arrives twice. Re-run ${left === 1 ? "it" : "them"} from Validation when you're ready.`);
       if (run.cache) {
         for (const k of ["create", "verify"])
           if (run.cache[k] !== "completed" && run.cache[k] !== "skipped")
