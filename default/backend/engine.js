@@ -4349,7 +4349,7 @@ function flowWindowMs(run) {
   const avg = done.reduce((n3, c) => n3 + (c.completedAt - c.startedAt), 0) / done.length;
   return Math.min(FLOW_MAX_WINDOW_MS, Math.max(FLOW_MIN_WINDOW_MS, avg * 1.5));
 }
-var flowStartLimit = (concurrency) => Math.max(1, Math.ceil(concurrency / 2));
+var flowStartLimit = (concurrency) => Math.min(concurrency, Math.max(2, Math.ceil(concurrency / 2)));
 var flowStep = (limit) => Math.max(1, Math.round(limit / 4));
 function tuneFlow(run, now, pending) {
   const max = run.config.concurrency;
@@ -7652,8 +7652,9 @@ async function setupStreamRouting(run, deps) {
             await deps.checkpoint?.(run);
           }
           if (enable) {
-            await deps.api.saveStreamInput(s.group, { ...input, disabled: false });
             s.enabledSource = true;
+            await deps.checkpoint?.(run);
+            await deps.api.saveStreamInput(s.group, { ...input, disabled: false });
             log(run, deps.now(), "info", `Turned on the Cribl HTTP Source ${CRIBL_HTTP_ID} in Worker Group ${s.group}.`);
           }
           for (const l of lakeMissing) {
@@ -7665,9 +7666,11 @@ async function setupStreamRouting(run, deps) {
               }
             }
             const out = buildLakeOutput(l.datasetId);
-            await deps.api.putStreamOutput(s.group, out);
-            if (!s.createdOutputs?.includes(String(out.id)))
+            if (!s.createdOutputs?.includes(String(out.id))) {
               (s.createdOutputs ??= []).push(String(out.id));
+              await deps.checkpoint?.(run);
+            }
+            await deps.api.putStreamOutput(s.group, out);
             log(run, deps.now(), "info", `Added Cribl Lake Destination ${out.id} in Worker Group ${s.group}, writing to Lake dataset ${l.datasetId}. Cleanup removes it after the run unless something else sends to it; the Lake dataset stays (Cleanup page).`);
           }
           if (s.routerId)
@@ -7804,7 +7807,8 @@ async function cleanupStreamRouting(run, deps) {
     if (s.shared) {
       const want = s.cleanupMode ?? routingOf(run, s)?.reuseCleanup ?? "keep";
       const users = want !== "keep" && deps.routeInUse ? await deps.routeInUse(s.routeId, run.id).catch(() => void 0) : void 0;
-      if (want === "keep" || !deps.routeInUse || !users || users.length || s.state !== "ready") {
+      const ours = s.state === "ready" || !!s.written && !s.reused;
+      if (want === "keep" || !deps.routeInUse || !users || users.length || !ours) {
         s.cleanup = "skipped";
         if (s.state === "ready") {
           log(run, now, "info", want === "keep" ? `Kept the reusable Route ${s.routeId} in Worker Group ${s.group} for later runs. Remove it in Stream when no run needs it.` : users?.length ? `Kept the reusable Route ${s.routeId} in Worker Group ${s.group}: ${users.slice(0, 3).join(", ")}${users.length > 3 ? ` and ${users.length - 3} more` : ""} still ${users.length === 1 ? "uses" : "use"} it. Remove or disable it in Stream once they finish.` : `Kept the reusable Route ${s.routeId} in Worker Group ${s.group}: the app couldn't check whether another run still uses it.`);
@@ -7824,11 +7828,23 @@ async function cleanupStreamRouting(run, deps) {
     const release = await lockGroup(run, s, deps, now);
     if (release === false)
       continue;
+    if (s.shared && deps.routeInUse) {
+      const again = await deps.routeInUse(s.routeId, run.id).catch(() => void 0);
+      if (!again || again.length) {
+        await release?.();
+        s.cleanup = "skipped";
+        log(run, now, "info", again?.length ? `Kept the reusable Route ${s.routeId} in Worker Group ${s.group}: ${again.slice(0, 3).join(", ")} started using it.` : `Kept the reusable Route ${s.routeId} in Worker Group ${s.group}: the app couldn't check whether another run still uses it.`);
+        continue;
+      }
+    }
     s.cleanup = "running";
     try {
       try {
-        const theirs = pendingConflicts(await deps.api.versionStatus(s.group).catch(() => void 0), configFiles(s.group, { router: mode === "remove" && (!!s.routerId || !!s.createdOutputs?.length) }));
-        s.othersInFiles = theirs.length ? theirs : void 0;
+        const st = await deps.api.versionStatus(s.group).catch(() => void 0);
+        if (st) {
+          const theirs = pendingConflicts(st, configFiles(s.group, { router: mode === "remove" && (!!s.routerId || !!s.createdOutputs?.length) }));
+          s.othersInFiles = theirs.length ? theirs : void 0;
+        }
         const table = await deps.api.routesTable(s.group);
         if (hasRoute(table, s.routeId, false)) {
           await changeRoutingTable(deps, s.group, (t) => withoutRoute(t, s.routeId, mode), (t) => mode === "remove" ? !hasRoute(t, s.routeId, false) : hasRoute(t, s.routeId, false) && !hasRoute(t, s.routeId));
@@ -8215,6 +8231,12 @@ async function setupCollect(run, deps) {
     if (!cfg)
       throw new Refused("This Stream Replay run has no Collector set.");
     const g = cfg.group;
+    if (s.commit && !s.deployedAt) {
+      await deps.api.deployGroup(g, s.commit);
+      s.deployedAt = deps.now();
+      log(run, deps.now(), "info", `Deployed Worker Group ${g} (${s.commit.slice(0, 7)}), the commit with Collector ${s.jobId}.`);
+      return false;
+    }
     if (s.deployedAt) {
       const live = await deps.api.groupConfigVersion(g);
       if (sameVersion2(live, s.commit)) {
@@ -8248,24 +8270,27 @@ async function setupCollect(run, deps) {
         throw new Refused(`Worker Group ${g} runs on Azure, and Azure-based Workers have no AWS identity, so the S3 Collector couldn't sign in with a role. Save an S3 Collector with access keys (or a secret) in Stream and choose A saved Collector, or use an AWS-based group.`);
     }
     const want = buildCollector(cfg.source, `Saved by the Chunker app for Stream Replay (first used by run ${run.config.name}).`);
-    if (have && sameCollector(have, want)) {
+    const resumeCommit = !!s.saved && !!have && sameCollector(have, want);
+    if (have && sameCollector(have, want) && !resumeCommit) {
       ready(run, now, `Using Collector ${id}, saved by an earlier run, in Worker Group ${g}${target(cfg)}. Nothing changed in Stream.`);
       return true;
     }
     const before = await deps.api.versionStatus(g);
     const theirs = (before ? statusPaths(before) : []).filter((p) => p.startsWith(`groups/${g}/`));
-    if (theirs.some(isJobsFile))
+    if (!resumeCommit && theirs.some(isJobsFile))
       throw new Refused(`Worker Group ${g} has someone else's uncommitted Collector changes (${shortFiles(theirs.filter(isJobsFile), g)}). Commit or undo them in Stream, then start again: the app commits and deploys only its own Collector.`);
     s.baseVersion = await deps.api.groupConfigVersion(g);
     const changed = s.baseVersion ? await deps.api.filesChangedSince(g, s.baseVersion).catch(() => void 0) : void 0;
     const others = undeployedChanges(g, changed, before);
     if (others.length)
       throw new Refused(`Worker Group ${g} has changes committed but not deployed (${shortFiles(others, g)}). Deploying the Collector would make those live too, so the app didn't. Deploy or revert them in Stream, then start again.`);
-    await deps.api.saveCollector(g, want, !!have);
-    s.saved = true;
-    await deps.checkpoint?.(run);
+    if (!resumeCommit) {
+      s.saved = true;
+      await deps.checkpoint?.(run);
+      await deps.api.saveCollector(g, want, !!have);
+    }
     const after = await deps.api.versionStatus(g);
-    const ours = (after ? statusPaths(after) : []).filter((p) => p.startsWith(`groups/${g}/`) && !theirs.includes(p));
+    const ours = (after ? statusPaths(after) : []).filter((p) => p.startsWith(`groups/${g}/`) && isJobsFile(p) && (resumeCommit || !theirs.includes(p)));
     log(run, deps.now(), "info", `${have ? "Updated" : "Saved"} Collector ${id} in Worker Group ${g} (${cfg.source.kind === "lake" ? `Cribl Lake dataset ${cfg.source.dataset}` : `S3 bucket ${cfg.source.bucket}${cfg.source.path ? `, path ${cfg.source.path}` : ""}, ${cfg.source.assumeRoleArn ? "assuming the role you gave" : "with the Workers' IAM role"}`}).`);
     if (!ours.length) {
       ready(run, deps.now(), `Collector ${id} has nothing to commit in Worker Group ${g}; starting now.`);
@@ -8276,8 +8301,9 @@ async function setupCollect(run, deps) {
       ready(run, deps.now(), `Collector ${id} was already committed in Worker Group ${g}; starting now.`);
       return true;
     }
-    await deps.api.deployGroup(g, commit);
     s.commit = commit;
+    await deps.checkpoint?.(run);
+    await deps.api.deployGroup(g, commit);
     s.deployedAt = deps.now();
     delete s.error;
     delete s.errorSince;
@@ -9637,7 +9663,7 @@ async function applyCommand(input, cmd, deps) {
       let n3 = 0;
       for (const x of run.streamSetup ?? []) {
         if (x.shared) {
-          if (cmd.cleanupMode && x.state === "ready" && (x.cleanup === "skipped" || x.cleanup === "failed")) {
+          if (cmd.cleanupMode && (x.state === "ready" || x.written && !x.reused) && (x.cleanup === "skipped" || x.cleanup === "failed")) {
             x.cleanup = "pending";
             x.cleanupMode = cmd.cleanupMode;
             delete x.error;

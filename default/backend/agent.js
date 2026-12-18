@@ -6489,7 +6489,7 @@ async function applyCommand(input, cmd, deps2) {
       let n3 = 0;
       for (const x of run.streamSetup ?? []) {
         if (x.shared) {
-          if (cmd.cleanupMode && x.state === "ready" && (x.cleanup === "skipped" || x.cleanup === "failed")) {
+          if (cmd.cleanupMode && (x.state === "ready" || x.written && !x.reused) && (x.cleanup === "skipped" || x.cleanup === "failed")) {
             x.cleanup = "pending";
             x.cleanupMode = cmd.cleanupMode;
             delete x.error;
