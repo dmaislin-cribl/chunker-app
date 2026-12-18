@@ -1,0 +1,20 @@
+# Backend endpoints (Cribl App Platform backend functions, Cribl 4.20+).
+# Compute shape only. API grants live in config/policies.yml; schedules in config/schedules.yml.
+runtime: js
+
+endpoints:
+  - name: engine
+    script: backend/engine.js
+    description: "Advances Chunker runs server-side: polls chunk jobs, launches the
+      next chunks, verifies and sends the Lake cache. Called every minute by the
+      schedule and on demand by the UI."
+    # One tick works for up to ~50 s (backend/env.ts TICK_WORK_MS); leave headroom for the last pass.
+    timeout: 90
+    memory: 256
+  - name: agent
+    script: backend/agent.js
+    description: "Tools for AI assistants (Billy in the app, or Claude/Cursor with
+      the Chunker skill): list, plan, start and control runs and schedules.
+      Changes need confirm: true; nothing deletes."
+    timeout: 120
+    memory: 256
