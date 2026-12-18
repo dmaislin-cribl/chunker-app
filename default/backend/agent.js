@@ -1421,7 +1421,13 @@ var DEFAULT_SETTINGS = {
   exportWaitForEach: true,
   exportPauseSeconds: 10,
   // 60 until 1.3.80
-  exportMaxEvents: 5e5
+  exportMaxEvents: 5e5,
+  // Search sharing: the same as DEFAULT_SHARING in shared/sharing.ts (tests/sharing.test.ts checks).
+  sharingMode: "ask",
+  sharingBusyAt: 1,
+  sharingQuietMinutes: 5,
+  sharingAskSeconds: 30,
+  sharingFairShare: true
 };
 
 // shared/tags.ts
@@ -3561,6 +3567,47 @@ function filePaths(nodes, prefix = "") {
     const kids = n3.children;
     return Array.isArray(kids) && kids.length ? filePaths(kids, path) : [path];
   });
+}
+
+// shared/sharing.ts
+var SHARING_CHECK_MS = 2 * 6e4;
+var DECLINE_MS = 60 * 6e4;
+var STALE_SEARCH_MS = 6 * 60 * 6e4;
+function answer(sh, a, now) {
+  if (!sh)
+    return void 0;
+  const pend = sh.ask ?? sh.advice;
+  if (a === "apply") {
+    if (!pend)
+      return void 0;
+    const next2 = { state: pend.state, since: now, ...pend.limit !== void 0 ? { limit: pend.limit } : {}, why: pend.why, ...sh.others ? { others: sh.others } : {}, ...sh.peers !== void 0 ? { peers: sh.peers, share: sh.share } : {} };
+    return { sharing: next2, log: { level: "info", message: `Search sharing, applied by request: ${pend.why}` } };
+  }
+  const next = { ...sh, declinedUntil: now + DECLINE_MS };
+  delete next.ask;
+  delete next.advice;
+  delete next.relaxSince;
+  if (a === "full") {
+    next.state = "normal";
+    next.since = now;
+    delete next.limit;
+    delete next.why;
+    return { sharing: next, log: { level: "info", message: "Search sharing: keeping full speed for an hour by request, whatever else is searching." } };
+  }
+  return { sharing: next, log: { level: "info", message: "Search sharing: Not now. The run keeps its speed for an hour; after that it may ask again." } };
+}
+function sharingText(sh) {
+  if (!sh)
+    return void 0;
+  if (sh.state === "paused")
+    return "Paused for other searches";
+  if (sh.state === "lowered")
+    return `Slowed for other searches (${sh.limit ?? 1} at a time)`;
+  if (sh.ask)
+    return "Asking to make room for other searches";
+  if (sh.share !== void 0 && sh.peers)
+    return `Sharing with ${sh.peers} other ${sh.peers === 1 ? "run" : "runs"} (${sh.share} at a time)`;
+  return void 0;
 }
 
 // shared/chunkLimit.ts
@@ -6826,6 +6873,7 @@ function summarize(run) {
     part: run.part,
     concurrency: run.throttle?.limit ?? run.config.concurrency,
     startAt: run.startAt,
+    ...run.sharing && run.status === "running" && (run.sharing.state !== "normal" || run.sharing.ask || run.sharing.share !== void 0) ? { sharing: { state: run.sharing.state, text: sharingText(run.sharing), ...run.sharing.why ? { why: run.sharing.why } : {}, ...run.sharing.ask ? { ask: { why: run.sharing.ask.why, deadline: run.sharing.ask.deadline, at: run.sharing.ask.at } } : {} } } : {},
     stats: runStats2(run),
     ...streamHoldOf(run)
   };
@@ -7280,6 +7328,15 @@ async function applyCommand(input, cmd, deps2) {
       if (run.status !== "running" && run.status !== "paused")
         break;
       await skipChunks(run, deps2, now, cmd.chunkIds ?? [], cmd.by);
+      break;
+    }
+    case "sharing": {
+      const d = cmd.sharing && answer(run.sharing, cmd.sharing, now);
+      if (d) {
+        run.sharing = d.sharing;
+        if (d.log)
+          log(run, now, d.log.level, `${d.log.message}${cmd.by ? ` (${cmd.by})` : ""}`);
+      }
       break;
     }
     case "pause": {
@@ -10923,6 +10980,7 @@ var AGENT_TOOLS = [
         startsAt: run.startAt && run.startAt > now ? new Date(run.startAt).toISOString() : void 0,
         throttled: run.throttle ? `Launching at most ${run.throttle.limit} at a time after Cribl throttled searches.` : void 0,
         searchQueue: run.load?.noticedAt ? loadText(run.load, run.config.concurrency) : void 0,
+        searchSharing: run.sharing && (run.sharing.state !== "normal" || run.sharing.ask || run.sharing.advice || run.sharing.share !== void 0) ? [sharingText(run.sharing), run.sharing.why, (run.sharing.ask ?? run.sharing.advice)?.why].filter(Boolean).join(" ") : void 0,
         throughputTuning: run.flow ? `Running ${run.flow.limit} of up to ${run.config.concurrency} parallel searches at a time${run.flow.holdUntil ? " (held after more chunks stopped helping)" : ""}. Events per minute measured: ${Object.entries(run.flow.rates).map(([l, r]) => `${l} at a time ${Math.round(r)}`).join(", ") || "none yet"}.` : void 0,
         stalledChunks: run.chunks.filter((c) => c.stalls).length || void 0,
         log: run.log.slice(-10).map((l) => `${new Date(l.at).toISOString()} ${l.level}: ${l.message}`),
