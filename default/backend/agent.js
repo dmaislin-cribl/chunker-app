@@ -11337,7 +11337,7 @@ var AGENT_TOOLS = [
   {
     name: "create_copy",
     title: "Keep a copy",
-    description: "Keep a Lake/Lakehouse export copied window by window, each 10 min after it ends (Copies page). Failed windows are copied again. Pause: set_schedule_enabled.",
+    description: "Keep a Lake/Lakehouse export copied window by window, 10 min after each ends (Continuous Copy). Failed windows recopy. Pause: set_schedule_enabled.",
     readOnly: false,
     inputSchema: { type: "object", properties: {
       spec: SPEC_SCHEMA,
@@ -11383,7 +11383,7 @@ var AGENT_TOOLS = [
         ]);
       }
       await ctx.store.saveSchedule(s);
-      return ok({ copyId: s.id, copiedFrom: iso2(copy.copiedUntil) }, `Copy "${name}" saved; see Copies.`);
+      return ok({ copyId: s.id, copiedFrom: iso2(copy.copiedUntil) }, `Copy "${name}" saved; see Continuous Copy.`);
     }
   },
   {

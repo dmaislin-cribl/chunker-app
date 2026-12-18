@@ -11183,7 +11183,7 @@ function behindMessage(s, waiting, at) {
     id: `chunker-copy-${s.id}-behind-${at}`,
     severity: "warn",
     title: `Chunker copy "${s.name}" is behind`,
-    text: `${waiting} windows of ${windowLabel(s.copy.windowSeconds)} are complete but not copied yet (copied up to ${iso(s.copy.copiedUntil)} UTC). It catches up ${s.copy.catchUpWindows} windows per run; open Copies in Chunker to see why.`,
+    text: `${waiting} windows of ${windowLabel(s.copy.windowSeconds)} are complete but not copied yet (copied up to ${iso(s.copy.copiedUntil)} UTC). It catches up ${s.copy.catchUpWindows} windows per run; open Continuous Copy in Chunker to see why.`,
     time: at * 1e3
   };
 }
