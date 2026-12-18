@@ -8520,16 +8520,7 @@ function collectApi(api, run) {
   return a;
 }
 
-// node_modules/fflate/esm/index.mjs
-var import_module = require("module");
-var require2 = (0, import_module.createRequire)("/");
-var _a;
-var Worker;
-var isMarkedAsUntransferable;
-try {
-  _a = require2("worker_threads"), Worker = _a.Worker, isMarkedAsUntransferable = _a.isMarkedAsUntransferable;
-} catch (e) {
-}
+// node_modules/fflate/esm/browser.js
 var u8 = Uint8Array;
 var u16 = Uint16Array;
 var i32 = Int32Array;
