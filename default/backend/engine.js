@@ -146,6 +146,14 @@ async function readCapacity(api, memberIds, o = {}) {
 }
 var RUNNING_CHECK_JOBS = 100;
 
+// shared/text.ts
+function errMsg(e) {
+  return e instanceof Error ? e.message : String(e);
+}
+function plural(n4, one, many = `${one}s`) {
+  return `${n4.toLocaleString("en-US")} ${n4 === 1 ? one : many}`;
+}
+
 // shared/streamLoad.ts
 var GB_PER_DAY_PER_PROCESS = { arm: 480, x86: 200 };
 var GB = 1e9;
@@ -206,7 +214,7 @@ async function trackStreamPressure(run, now, api, inFlight, canSpend) {
     try {
       load = await api.streamGroupLoad(g.group, STREAM_WINDOW_S);
     } catch (e) {
-      w.unreadable = e instanceof Error ? e.message : String(e);
+      w.unreadable = errMsg(e);
       return [{ level: "info", message: `The app can't read Worker Group ${g.group}'s metrics (${w.unreadable}), so the run won't slow down when Stream backs up. Watch the group in Stream's Monitoring.` }];
     }
     if (first)
@@ -3099,7 +3107,7 @@ var CriblApi = class {
     try {
       jobId = await this.runCollectJob(group, body);
     } catch (e) {
-      note2("job", `Stream refused the Preview run: ${e instanceof Error ? e.message : String(e)}`, "error");
+      note2("job", `Stream refused the Preview run: ${errMsg(e)}`, "error");
       throw Object.assign(e instanceof Error ? e : new Error(String(e)), { sampleLog: log2 });
     }
     note2("job", `Job ${jobId} created (Stream starts a Preview job paused).`);
@@ -3117,7 +3125,7 @@ var CriblApi = class {
       try {
         note2("resume", `POST /m/${group}/jobs/${jobId}/resume: HTTP ${await this.resumeCollectJob(group, jobId)}`);
       } catch (e) {
-        note2("resume", `Couldn't resume the job: ${e instanceof Error ? e.message : String(e)}`, "error");
+        note2("resume", `Couldn't resume the job: ${errMsg(e)}`, "error");
       }
       const watch = (async () => {
         let last = "";
@@ -3201,7 +3209,7 @@ var CriblApi = class {
         delete body.id;
       id = await this.runCollectJob(group, body);
     } catch (e) {
-      const msg = e instanceof Error ? e.message : String(e);
+      const msg = errMsg(e);
       if (e instanceof ApiError && (e.status === 404 || e.status === 400) && /find saved job|not found/i.test(msg))
         return { state: "unknown", at: now(), message: `Stream wouldn't run a Collector that isn't saved yet (${msg}). Start the run: the app saves it, and the first chunk shows whether the Workers can read the bucket.` };
       return { state: "failed", at: now(), message: `Stream refused the list run: ${msg}`, advice: collectErrorAdvice(msg, ctx) };
@@ -4052,7 +4060,7 @@ async function cleanupAlertSearches(api, kv, now, maxCalls = Infinity) {
       await api.deleteSavedSearch(id);
       deleted.push(id);
     } catch (e) {
-      errors.push(`${id}: ${e instanceof Error ? e.message : String(e)}`);
+      errors.push(`${id}: ${errMsg(e)}`);
       if (e instanceof ApiError && e.status === 403 && left > 0) {
         left--;
         await kv.put(`${ALERT_FOREIGN_PREFIX}${id}`, { at: now }).catch(() => void 0);
@@ -4366,7 +4374,7 @@ function backoffMs(attempt, base = 5e3, cap = 12e4) {
   return Math.min(cap, base * 2 ** Math.max(0, attempt - 1));
 }
 function errMessage(e) {
-  return e instanceof Error ? e.message : String(e);
+  return errMsg(e);
 }
 function resetChunk(c) {
   c.tries = Math.max(c.tries ?? 0, c.attempts);
@@ -5032,12 +5040,12 @@ function alertLimit(alert) {
   };
 }
 function windowText(minutes) {
-  const plural2 = (n4, w) => `${n4} ${w}${n4 === 1 ? "" : "s"}`;
+  const plural3 = (n4, w) => `${n4} ${w}${n4 === 1 ? "" : "s"}`;
   if (minutes % 1440 === 0)
-    return plural2(minutes / 1440, "day");
+    return plural3(minutes / 1440, "day");
   if (minutes % 60 === 0)
-    return plural2(minutes / 60, "hour");
-  return plural2(minutes, "minute");
+    return plural3(minutes / 60, "hour");
+  return plural3(minutes, "minute");
 }
 function anyWindow(minutes) {
   return `any ${windowText(minutes).replace(/^1 /, "")}`;
@@ -5357,11 +5365,11 @@ function otherSearches(jobs, mine) {
   }
   return { outside, outsideQueued, app, users: [...users].slice(0, 5) };
 }
-var plural = (n4, one, many = `${one}es`) => `${n4.toLocaleString("en-US")} ${n4 === 1 ? one : many}`;
+var plural2 = (n4, one, many = `${one}es`) => plural(n4, one, many);
 function loadText(load, concurrency) {
-  const parts = [`${plural(load.queued, "search")} of this run ${load.queued === 1 ? "is" : "are"} waiting in the Cribl Search queue instead of running, so ${load.queued === 1 ? "it holds a slot" : "they hold slots"} of the run's ${concurrency} at a time without doing work.`];
+  const parts = [`${plural2(load.queued, "search")} of this run ${load.queued === 1 ? "is" : "are"} waiting in the Cribl Search queue instead of running, so ${load.queued === 1 ? "it holds a slot" : "they hold slots"} of the run's ${concurrency} at a time without doing work.`];
   if (load.outside !== void 0) {
-    parts.push(load.outside ? `Cribl Search is also running ${plural(load.outside, "other search", "other searches")} from outside this app${load.users?.length ? ` (${load.users.join(", ")})` : ""}${load.outsideQueued ? `, ${load.outsideQueued.toLocaleString("en-US")} of them queued too` : ""}${load.app ? `, and ${plural(load.app, "search", "searches")} from other runs of this app` : ""}.` : load.app ? `Other runs of this app have ${plural(load.app, "search", "searches")} going; nothing else visible to the app is running.` : "No other unfinished searches are visible to the app, so the queue is probably this run alone: its parallel searches at a time is above what your Usage Group allows.");
+    parts.push(load.outside ? `Cribl Search is also running ${plural2(load.outside, "other search", "other searches")} from outside this app${load.users?.length ? ` (${load.users.join(", ")})` : ""}${load.outsideQueued ? `, ${load.outsideQueued.toLocaleString("en-US")} of them queued too` : ""}${load.app ? `, and ${plural2(load.app, "search", "searches")} from other runs of this app` : ""}.` : load.app ? `Other runs of this app have ${plural2(load.app, "search", "searches")} going; nothing else visible to the app is running.` : "No other unfinished searches are visible to the app, so the queue is probably this run alone: its parallel searches at a time is above what your Usage Group allows.");
   }
   parts.push("To get going again: lower Parallel searches at a time (running searches are not interrupted), pause the run until the other searches finish, or wait; the queued searches start as slots free up.");
   return parts.join(" ");
@@ -9434,7 +9442,7 @@ async function noteObjects(kv, objs, run, now) {
 async function readGroup(api, group) {
   const partial = [];
   const soft = (what, p, d) => p.catch((e) => {
-    partial.push(`${what}: ${e instanceof Error ? e.message : String(e)}`);
+    partial.push(`${what}: ${errMsg(e)}`);
     return d;
   });
   const [routes, outputs, jobs, breakers, inputs, status] = await Promise.all([
@@ -9637,7 +9645,7 @@ async function cleanupGroup(api, group, targets, activeUse, ctx) {
           await ctx.kv.put(undoKey(group, t.kind, t.id), { group, kind: t.kind, id: t.id, at: ctx.now(), by: ctx.by, conf: undoCopy(conf) }).catch(() => void 0);
         await ctx.kv?.delete(recordKey(group, t.kind, t.id)).catch(() => void 0);
       } catch (e) {
-        res.skipped.push({ ...t, why: e instanceof Error ? e.message : String(e) });
+        res.skipped.push({ ...t, why: errMsg(e) });
       }
     }
     if (!res.removed.length)
@@ -9647,7 +9655,7 @@ async function cleanupGroup(api, group, targets, activeUse, ctx) {
     await ctx.kv?.put(`${HISTORY_PREFIX}${ctx.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`, { at: ctx.now(), by: ctx.by, action: "remove", group, objects: res.removed, commit: res.commit, files: res.files, deployed: res.deployed }).catch(() => void 0);
     return res;
   } catch (e) {
-    return { ...res, error: e instanceof Error ? e.message : String(e) };
+    return { ...res, error: errMsg(e) };
   } finally {
     await release?.();
   }
@@ -12233,7 +12241,7 @@ async function saveOrHalt(opts, run, saveOpts, stopping, now) {
     await opts.store.saveRun(run, saveOpts);
     return;
   } catch (e) {
-    const message = e instanceof Error ? e.message : String(e);
+    const message = errMsg(e);
     const kv = opts.store.kv;
     const key = `${SAVE_ERROR_PREFIX}${run.id}`;
     const prev = await kv.get(key).catch(() => void 0);
@@ -12516,7 +12524,7 @@ async function fireDueSchedules(store, opts) {
           await store.kv.put(`active/${run.engine}/${run.id}`, run.updatedAt);
         await store.kv.delete(d.key);
       } catch (e) {
-        out.errors.push(`${d.id}: ${e instanceof Error ? e.message : String(e)}`);
+        out.errors.push(`${d.id}: ${errMsg(e)}`);
       }
       continue;
     }
@@ -12571,7 +12579,7 @@ async function fireDueSchedules(store, opts) {
       await store.saveSchedule(next, prev);
       out.started.push(run.id);
     } catch (e) {
-      out.errors.push(`${d.id}: ${e instanceof Error ? e.message : String(e)}`);
+      out.errors.push(`${d.id}: ${errMsg(e)}`);
     } finally {
       await store.releaseLease(lease, opts.holder).catch(() => void 0);
     }
@@ -12664,20 +12672,25 @@ async function onRequest(request, context) {
   const holder = context.invocationId ?? `tick-${started}-${Math.random().toString(36).slice(2, 8)}`;
   const fired = await fireDueSchedules(store, { now: started, holder, leaseMs: LEASE_TTL_MS, canSpend: () => budget.remaining >= 16, notify: (m) => api.postSystemMessage(m) }).catch((e) => ({
     started: [],
-    errors: [`schedules: ${e instanceof Error ? e.message : String(e)}`]
+    errors: [`schedules: ${errMsg(e)}`]
   }));
   if (fired.started.length || fired.errors.length)
     console.info("schedules", fired);
   const HEALTH_WRITE_CALLS = 2;
   const cleanup = async () => {
     if (isSweepMinute(started)) {
-      await sweepStreamObjects(api, store, started, budget.remaining - HEALTH_WRITE_CALLS).then((r) => "removed" in r && (r.removed.length || r.hold || r.error) && console.info("stream cleanup", r)).catch((e) => console.warn("stream cleanup failed", { error: e instanceof Error ? e.message : String(e) }));
+      await sweepStreamObjects(api, store, started, budget.remaining - HEALTH_WRITE_CALLS).then((r) => "removed" in r && (r.removed.length || r.hold || r.error) && console.info("stream cleanup", r)).catch((e) => console.warn("stream cleanup failed", { error: errMsg(e) }));
     }
     if (!isAlertCleanupMinute(started))
       return;
-    await cleanupAlertSearches(api, store.kv, started, budget.remaining - HEALTH_WRITE_CALLS).then((r) => (r.deleted.length || r.errors.length) && console.info("alert searches cleanup", r)).catch((e) => console.warn("alert searches cleanup failed", { error: e instanceof Error ? e.message : String(e) }));
+    await cleanupAlertSearches(api, store.kv, started, budget.remaining - HEALTH_WRITE_CALLS).then((r) => (r.deleted.length || r.errors.length) && console.info("alert searches cleanup", r)).catch((e) => console.warn("alert searches cleanup failed", { error: errMsg(e) }));
   };
-  if (!(await store.activeRunIds("backend")).length) {
+  const active = await store.activeRunIds("backend").catch((e) => e instanceof Error ? e : new Error(String(e)));
+  if (active instanceof Error) {
+    await cleanup();
+    return json({ ok: false, error: `Could not list the runs: ${active.message}`, scheduled: fired.started, calls: budget.used }, 202);
+  }
+  if (!active.length) {
     await cleanup();
     return json({ ok: true, idle: true, scheduled: fired.started, calls: budget.used });
   }
@@ -12698,7 +12711,7 @@ async function onRequest(request, context) {
     peers.setRead(read);
     for (; ; ) {
       const ids = await store.activeRunIds("backend").catch((e) => {
-        errors.push(`listing active runs: ${e instanceof Error ? e.message : String(e)}`);
+        errors.push(`listing active runs: ${errMsg(e)}`);
         return [];
       });
       if (!ids.length)
@@ -12719,7 +12732,7 @@ async function onRequest(request, context) {
           else
             waiting.delete(id);
         } catch (e) {
-          const msg = e instanceof Error ? e.message : String(e);
+          const msg = errMsg(e);
           errors.push(`${id}: ${msg}`);
           console.error("engine pass failed", { runId: id, error: msg });
         }
@@ -12741,7 +12754,7 @@ async function onRequest(request, context) {
       const prev = await store.kv.get(HEALTH_KEY);
       await store.kv.put(HEALTH_KEY, nextHealth(prev, { at: Date.now(), tick, api: stats.byClass, waiting: [...waiting.values()], engineVersion: ENGINE_VERSION, newErrors: [...fired.errors, ...errors] }));
     } catch (e) {
-      console.error("health write failed", { error: e instanceof Error ? e.message : String(e) });
+      console.error("health write failed", { error: errMsg(e) });
     }
   }
   return json({ ok: errors.length === 0 && !fired.errors.length, passes, driven, scheduled: fired.started, calls: budget.used, errors: [...fired.errors, ...errors] });
@@ -12772,7 +12785,7 @@ async function jobAction(kind, ids, platformId) {
         results.push({ id, done: status === "gone" || isTerminalJobStatus(status), status });
       }
     } catch (e) {
-      results.push({ id, done: false, error: e instanceof Error ? e.message : String(e) });
+      results.push({ id, done: false, error: errMsg(e) });
     }
   }
   return { ok: true, results };

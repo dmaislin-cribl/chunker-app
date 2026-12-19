@@ -202,6 +202,26 @@ async function readCapacity(api, memberIds, o = {}) {
 }
 var RUNNING_CHECK_JOBS = 100;
 
+// shared/text.ts
+function errMsg(e) {
+  return e instanceof Error ? e.message : String(e);
+}
+function plural(n3, one, many = `${one}s`) {
+  return `${n3.toLocaleString("en-US")} ${n3 === 1 ? one : many}`;
+}
+function fmtBytes(n3) {
+  if (n3 < 1024)
+    return `${Math.round(n3)} B`;
+  const u = ["KB", "MB", "GB", "TB", "PB", "EB"];
+  let v = n3 / 1024;
+  let i = 0;
+  while (v >= 1024 && i < u.length - 1) {
+    v /= 1024;
+    i++;
+  }
+  return `${v >= 100 ? Math.round(v) : v.toFixed(1)} ${u[i]}`;
+}
+
 // shared/streamLoad.ts
 var GB_PER_DAY_PER_PROCESS = { arm: 480, x86: 200 };
 var MANAGED_RATES = [1024, 2048, 3072, 4096, 5120, 7168, 10240, 13312, 15360];
@@ -3092,7 +3112,7 @@ var CriblApi = class {
     try {
       jobId = await this.runCollectJob(group, body);
     } catch (e) {
-      note("job", `Stream refused the Preview run: ${e instanceof Error ? e.message : String(e)}`, "error");
+      note("job", `Stream refused the Preview run: ${errMsg(e)}`, "error");
       throw Object.assign(e instanceof Error ? e : new Error(String(e)), { sampleLog: log2 });
     }
     note("job", `Job ${jobId} created (Stream starts a Preview job paused).`);
@@ -3110,7 +3130,7 @@ var CriblApi = class {
       try {
         note("resume", `POST /m/${group}/jobs/${jobId}/resume: HTTP ${await this.resumeCollectJob(group, jobId)}`);
       } catch (e) {
-        note("resume", `Couldn't resume the job: ${e instanceof Error ? e.message : String(e)}`, "error");
+        note("resume", `Couldn't resume the job: ${errMsg(e)}`, "error");
       }
       const watch = (async () => {
         let last = "";
@@ -3194,7 +3214,7 @@ var CriblApi = class {
         delete body.id;
       id = await this.runCollectJob(group, body);
     } catch (e) {
-      const msg = e instanceof Error ? e.message : String(e);
+      const msg = errMsg(e);
       if (e instanceof ApiError && (e.status === 404 || e.status === 400) && /find saved job|not found/i.test(msg))
         return { state: "unknown", at: now(), message: `Stream wouldn't run a Collector that isn't saved yet (${msg}). Start the run: the app saves it, and the first chunk shows whether the Workers can read the bucket.` };
       return { state: "failed", at: now(), message: `Stream refused the list run: ${msg}`, advice: collectErrorAdvice(msg, ctx) };
@@ -4363,11 +4383,11 @@ var TOO_MANY_CHUNKS = /chunks, more than the [\d,]+ allowed per run/;
 
 // shared/searchLoad.ts
 var LOAD_CHECK_MS = 2 * 6e4;
-var plural = (n3, one, many = `${one}es`) => `${n3.toLocaleString("en-US")} ${n3 === 1 ? one : many}`;
+var plural2 = (n3, one, many = `${one}es`) => plural(n3, one, many);
 function loadText(load, concurrency) {
-  const parts = [`${plural(load.queued, "search")} of this run ${load.queued === 1 ? "is" : "are"} waiting in the Cribl Search queue instead of running, so ${load.queued === 1 ? "it holds a slot" : "they hold slots"} of the run's ${concurrency} at a time without doing work.`];
+  const parts = [`${plural2(load.queued, "search")} of this run ${load.queued === 1 ? "is" : "are"} waiting in the Cribl Search queue instead of running, so ${load.queued === 1 ? "it holds a slot" : "they hold slots"} of the run's ${concurrency} at a time without doing work.`];
   if (load.outside !== void 0) {
-    parts.push(load.outside ? `Cribl Search is also running ${plural(load.outside, "other search", "other searches")} from outside this app${load.users?.length ? ` (${load.users.join(", ")})` : ""}${load.outsideQueued ? `, ${load.outsideQueued.toLocaleString("en-US")} of them queued too` : ""}${load.app ? `, and ${plural(load.app, "search", "searches")} from other runs of this app` : ""}.` : load.app ? `Other runs of this app have ${plural(load.app, "search", "searches")} going; nothing else visible to the app is running.` : "No other unfinished searches are visible to the app, so the queue is probably this run alone: its parallel searches at a time is above what your Usage Group allows.");
+    parts.push(load.outside ? `Cribl Search is also running ${plural2(load.outside, "other search", "other searches")} from outside this app${load.users?.length ? ` (${load.users.join(", ")})` : ""}${load.outsideQueued ? `, ${load.outsideQueued.toLocaleString("en-US")} of them queued too` : ""}${load.app ? `, and ${plural2(load.app, "search", "searches")} from other runs of this app` : ""}.` : load.app ? `Other runs of this app have ${plural2(load.app, "search", "searches")} going; nothing else visible to the app is running.` : "No other unfinished searches are visible to the app, so the queue is probably this run alone: its parallel searches at a time is above what your Usage Group allows.");
   }
   parts.push("To get going again: lower Parallel searches at a time (running searches are not interrupted), pause the run until the other searches finish, or wait; the queued searches start as slots free up.");
   return parts.join(" ");
@@ -5368,7 +5388,7 @@ function isChunkTerminal(c) {
   return c.status === "completed" || c.status === "failed" || c.status === "canceled" || c.status === "split";
 }
 function errMessage(e) {
-  return e instanceof Error ? e.message : String(e);
+  return errMsg(e);
 }
 function resetChunk(c) {
   c.tries = Math.max(c.tries ?? 0, c.attempts);
@@ -8834,16 +8854,6 @@ var objectsWindowNote = (events, from, to) => `Most sampled windows were empty, 
 var looksSparse = (samples) => samples.length > 0 && samples.filter((x) => !(x.events > 0)).length * 2 >= samples.length;
 var unevenNote = (events, sampledEvents) => `Most sampled windows were empty, so the app counted the whole time range instead of scaling up the samples: ${events.toLocaleString("en-US")} events (the samples suggested ${sampledEvents.toLocaleString("en-US")}). Chunks are sized for the bursts.`;
 var sparseNote = (events) => `The sampled windows found no events, so the app counted the whole time range: ${events.toLocaleString("en-US")} events. The data is sparse (in bursts the samples missed), so chunks are sized for the bursts.`;
-function fmtBytes(n3) {
-  const units = ["bytes", "KB", "MB", "GB", "TB", "PB", "EB"];
-  let i = 0;
-  let v = n3;
-  while (v >= 1024 && i < units.length - 1) {
-    v /= 1024;
-    i++;
-  }
-  return `${v >= 100 || i === 0 ? Math.round(v) : v.toFixed(1)} ${units[i]}`;
-}
 function sizeForEvents(events, rate, range, busiest = 1) {
   if (!(events > 0) || !(rate > 0) || !(range > 0))
     return void 0;
@@ -9073,7 +9083,6 @@ function waitProgress(run, now) {
 // shared/runStages.ts
 var hhmm = (ms3) => new Date(ms3).toISOString().slice(11, 16) + " UTC";
 var TERMINAL2 = /* @__PURE__ */ new Set(["completed", "completed_with_errors", "failed", "canceled"]);
-var plural2 = (n3, one, many = `${one}s`) => `${n3.toLocaleString("en-US")} ${n3 === 1 ? one : many}`;
 function runStages(run, steps, validates = true) {
   const cfg = run.config;
   const out = [];
@@ -9089,7 +9098,7 @@ function runStages(run, steps, validates = true) {
       title: "Restore from DDAA",
       step: "data",
       state: r?.state === "ready" ? "done" : r?.state === "failed" ? "error" : r ? "waiting" : started ? "done" : halted ? "skipped" : "idle",
-      detail: r?.state === "ready" ? `Splunk restored the data${r.readyBy === "user" ? " (you chose Start copying now)" : r.readyBy === "status" ? " (Splunk reported it done)" : " (the count stopped growing)"}` : r?.state === "failed" ? `Restore failed: ${r.error ?? "see Activity"}` : r ? `Waiting for Splunk to restore ${n3 ? plural2(n3, "index", "indexes") : "the data"} from DDAA, checked ${plural2(r.checks, "time")}${r.nextAt ? `; next check ${hhmm(r.nextAt)}` : ""}` : "Asks Splunk to restore the archived data from DDAA, then waits for it",
+      detail: r?.state === "ready" ? `Splunk restored the data${r.readyBy === "user" ? " (you chose Start copying now)" : r.readyBy === "status" ? " (Splunk reported it done)" : " (the count stopped growing)"}` : r?.state === "failed" ? `Restore failed: ${r.error ?? "see Activity"}` : r ? `Waiting for Splunk to restore ${n3 ? plural(n3, "index", "indexes") : "the data"} from DDAA, checked ${plural(r.checks, "time")}${r.nextAt ? `; next check ${hhmm(r.nextAt)}` : ""}` : "Asks Splunk to restore the archived data from DDAA, then waits for it",
       plan: "restores the archived data from DDAA and waits until Splunk has it"
     });
   }
@@ -9179,7 +9188,7 @@ function runStages(run, steps, validates = true) {
       title: "Late recount",
       step: "check",
       state: !l ? halted ? "skipped" : "idle" : l.state === "completed" ? grew ? "warning" : "done" : l.state === "running" ? "active" : l.state === "failed" ? "error" : l.state === "skipped" ? "skipped" : "waiting",
-      detail: !l ? `Counts every chunk again ${cfg.lateRecountMinutes} minutes after the run ends` : l.state === "completed" ? grew ? `${plural2(grew, "window")} gained ${(l.lateEvents ?? 0).toLocaleString("en-US")} late events` : "No window gained events" : l.state === "running" ? `Recounting: ${(l.checked ?? 0).toLocaleString("en-US")} chunks so far` : l.state === "pending" ? `Recounts at ${hhmm(l.dueAt)}` : "Not recounted",
+      detail: !l ? `Counts every chunk again ${cfg.lateRecountMinutes} minutes after the run ends` : l.state === "completed" ? grew ? `${plural(grew, "window")} gained ${(l.lateEvents ?? 0).toLocaleString("en-US")} late events` : "No window gained events" : l.state === "running" ? `Recounting: ${(l.checked ?? 0).toLocaleString("en-US")} chunks so far` : l.state === "pending" ? `Recounts at ${hhmm(l.dueAt)}` : "Not recounted",
       plan: `counts every chunk again ${cfg.lateRecountMinutes} minutes later, for data that arrived late`
     });
   }
@@ -9230,7 +9239,7 @@ function runStatusLine(run, stages, now, etaMs) {
   else if (by("cleanup")?.state === "waiting")
     needsYou = { tone: "warning", title: "Finish the cleanup in Stream", text: by("cleanup").detail };
   else if (run.status === "completed_with_errors" && failed)
-    needsYou = { tone: "warning", title: `${plural2(failed, "chunk")} failed`, text: "Everything else finished. Validation lists them; Rerun runs just those again." };
+    needsYou = { tone: "warning", title: `${plural(failed, "chunk")} failed`, text: "Everything else finished. Validation lists them; Rerun runs just those again." };
   else if (run.alerted?.confirm && confirmSummary(run.alerted.confirm).state === "problem")
     needsYou = { tone: "warning", title: "The alert didn't reach everyone", text: `${confirmSummary(run.alerted.confirm).text}. Send alert can send it again, to the same or other targets.` };
   else if (by("arrival")?.state === "error")
@@ -9254,7 +9263,7 @@ function runStatusLine(run, stages, now, etaMs) {
   nowText = nowText.replace(/\.\.$/, ".");
   const running = run.status === "running";
   if (running && !needsYou)
-    nowText += failed ? ` ${plural2(failed, "chunk")} failed so far; the rest carry on.` : " Healthy: no chunk has failed.";
+    nowText += failed ? ` ${plural(failed, "chunk")} failed so far; the rest carry on.` : " Healthy: no chunk has failed.";
   if (running && etaMs !== void 0 && current?.id === "search")
     nowText += ` About ${fmtLeft(etaMs)} left.`;
   let next;
@@ -9264,7 +9273,7 @@ function runStatusLine(run, stages, now, etaMs) {
     if (later.length) {
       const first = later[0];
       const person = later.find((s) => s.needsPerson);
-      next = `Then it ${first.plan}${later.length > 1 ? `, and ${later.length === 2 ? `then ${later[1].plan}` : `${plural2(later.length - 1, "more stage")} after that`}` : ""}.`;
+      next = `Then it ${first.plan}${later.length > 1 ? `, and ${later.length === 2 ? `then ${later[1].plan}` : `${plural(later.length - 1, "more stage")} after that`}` : ""}.`;
       next += person ? person === first ? " That is where it needs you." : ` It needs you once more, when it ${person.plan}.` : " Nothing needs you before it finishes.";
     } else if (!ended)
       next = "Then it finishes.";
@@ -9287,14 +9296,14 @@ function handledForYou(run) {
   if (retried.length) {
     const ok2 = retried.filter((c) => c.status === "completed").length;
     const still = retried.filter((c) => c.status === "running" || c.status === "launching" || c.status === "pending").length;
-    out.push({ kind: "retry", text: `${plural2(retried.length, "chunk")} failed and ${retried.length === 1 ? "was" : "were"} retried: ${ok2.toLocaleString("en-US")} finished${still ? `, ${still.toLocaleString("en-US")} still going` : ""}.` });
+    out.push({ kind: "retry", text: `${plural(retried.length, "chunk")} failed and ${retried.length === 1 ? "was" : "were"} retried: ${ok2.toLocaleString("en-US")} finished${still ? `, ${still.toLocaleString("en-US")} still going` : ""}.` });
   }
   const split = run.chunks.filter((c) => c.status === "split").length;
   if (split)
-    out.push({ kind: "split", text: `${plural2(split, "chunk")} reached a limit and ${split === 1 ? "was" : "were"} split in half, then run again.` });
+    out.push({ kind: "split", text: `${plural(split, "chunk")} reached a limit and ${split === 1 ? "was" : "were"} split in half, then run again.` });
   const stalls = run.chunks.reduce((n3, c) => n3 + (c.stalls ?? 0), 0);
   if (stalls)
-    out.push({ kind: "stall", text: `${plural2(stalls, "search", "searches")} stopped making progress and ${stalls === 1 ? "was" : "were"} restarted.` });
+    out.push({ kind: "stall", text: `${plural(stalls, "search", "searches")} stopped making progress and ${stalls === 1 ? "was" : "were"} restarted.` });
   if (run.throttle)
     out.push({ kind: "throttle", text: `Cribl was busy, so it lowered to ${run.throttle.limit} searches at a time; it raises it again as launches succeed.` });
   if (run.stream?.limit !== void 0)
@@ -10615,7 +10624,7 @@ var OPS_TOOLS = [
       const limit = int(args.limit, 30, 1, 100);
       let criblNote;
       const fromCribl = ctx.where === "browser" ? ctx.api.runAndWait(appLogsQuery({ ...filter, limit: 1e3 }), Math.floor(since / 1e3), Math.floor(now / 1e3), 1e3, 9e4).then((r) => r.rows.map(parseLogRow)).catch((e) => {
-        criblNote = `cribl_internal_logs couldn't be read: ${e instanceof Error ? e.message : String(e)}`;
+        criblNote = `cribl_internal_logs couldn't be read: ${errMsg(e)}`;
         return [];
       }) : Promise.resolve((criblNote = "Only the runs' own logs: cribl_internal_logs is read in the app only.", []));
       const fromRuns = runsWhere(ctx, (s) => filter.runId ? s.id === filter.runId : s.updatedAt >= since, 25).then((runs) => runLogRows(runs, { ...filter, since }));
@@ -10945,7 +10954,7 @@ async function estimateRange(ctx, query, earliest, latest) {
     try {
       samples.push(await measure(ctx, query, w.earliest, w.latest));
     } catch (e) {
-      errors.push(e instanceof Error ? e.message : String(e));
+      errors.push(errMsg(e));
     }
   }
   const est = samples.length ? estimateFromSamples(samples, range) : void 0;
@@ -10961,8 +10970,8 @@ async function estimateRange(ctx, query, earliest, latest) {
         return { est: full, note: full.events === 0 ? "Counted over the whole range: no events match." : est.events > 0 ? unevenNote(full.events, est.events) : sparseNote(full.events) };
     } catch (e) {
       if (est.events > 0)
-        return { est, note: `Most sample windows were empty and the count over the whole range failed (${e instanceof Error ? e.message : String(e)}), so the estimate is a rough guess.` };
-      return { note: `The sampled windows found no events and the count over the whole range failed (${e instanceof Error ? e.message : String(e)}); sized from the time range only.` };
+        return { est, note: `Most sample windows were empty and the count over the whole range failed (${errMsg(e)}), so the estimate is a rough guess.` };
+      return { note: `The sampled windows found no events and the count over the whole range failed (${errMsg(e)}); sized from the time range only.` };
     }
   }
   return { est, note: sampled ? `Estimated from ${samples.length} sample windows${errors.length ? `; ${errors.length} failed` : ""}.` : "Counted over the whole range." };
@@ -11714,7 +11723,7 @@ var AGENT_TOOLS = [
         ctx.api.streamOutputs(group),
         ctx.api.streamPipelines(group).catch(() => void 0),
         ctx.api.savedCollectors(group).catch(() => void 0),
-        readPreflight(ctx.api, group).catch((e) => ({ error: e instanceof Error ? e.message : String(e) }))
+        readPreflight(ctx.api, group).catch((e) => ({ error: errMsg(e) }))
       ]);
       return ok({
         group,
@@ -12208,7 +12217,7 @@ async function callTool(ctx, name, args, confirm = false) {
   try {
     return await tool.run(ctx, a, { confirm: !tool.readOnly && c });
   } catch (e) {
-    return fail(e instanceof Error ? e.message : String(e));
+    return fail(errMsg(e));
   }
 }
 
