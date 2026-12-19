@@ -433,9 +433,18 @@ function collectorId(source) {
   const rules = collectorRulesets(source);
   return `${COLLECTOR_PREFIX}s3_${slug3(`${source.bucket}_${source.path ?? ""}`)}${rules.length ? `_b${rulesHash(rules)}` : ""}`;
 }
+var LAKE_RULESET = "Cribl";
+function needsLakeRuleset(job) {
+  if (job.collector?.type !== "cribl_lake")
+    return false;
+  const r = job.input?.breakerRulesets;
+  return !Array.isArray(r) || r.length === 0;
+}
 function runBody(job, cfg, earliest, latest, mode = "run") {
   const { history: _h, savedState: _s, ...rest } = job;
   const input = { ...job.input };
+  if (needsLakeRuleset(job))
+    input.breakerRulesets = [LAKE_RULESET];
   if (cfg.output) {
     input.sendToRoutes = false;
     input.output = cfg.output;
@@ -446,6 +455,8 @@ function runBody(job, cfg, earliest, latest, mode = "run") {
 function readCollectStats(stats) {
   const out = {};
   const n3 = (k) => typeof stats?.[k] === "number" ? stats[k] : void 0;
+  out.read = n3("discoveredEvents");
+  out.filtered = n3("filteredEvents");
   out.events = n3("collectedEvents");
   out.bytes = n3("collectedBytes");
   out.discovered = n3("totalResults");
@@ -466,7 +477,7 @@ function readCollectStats(stats) {
     }
   };
   walk(stats, "");
-  for (const k of ["events", "bytes", "discovered"])
+  for (const k of ["events", "bytes", "discovered", "read", "filtered"])
     if (out[k] === void 0)
       delete out[k];
   return out;
@@ -2157,6 +2168,8 @@ function jobLine(i) {
     parts.push(`${i.bytes.toLocaleString("en-US")} bytes read`);
   if (i.events !== void 0)
     parts.push(`${i.events.toLocaleString("en-US")} events`);
+  if (i.filtered)
+    parts.push(`${i.filtered.toLocaleString("en-US")} of ${(i.read ?? i.filtered).toLocaleString("en-US")} read dropped by the time range`);
   if (i.reason)
     parts.push(`reason: ${i.reason}`);
   return parts.join(", ");
@@ -3042,6 +3055,8 @@ var CriblApi = class {
     body.run.capture = { duration, maxEvents, level: 0 };
     if (!opts.saved)
       delete body.id;
+    if (needsLakeRuleset(job))
+      note("job", `The Lake Collector names no ruleset, so this run uses ${LAKE_RULESET} (Cribl's own NDJSON), which reads each event's _raw and _time.`);
     note("job", `POST /m/${group}/jobs ${JSON.stringify(maskSecrets(body))}`);
     let jobId;
     try {
