@@ -3951,6 +3951,24 @@ function planChunks(earliest, latest, size) {
   }
   return chunks;
 }
+function splitChunk(chunk, minSeconds) {
+  if (chunk.sourceJobId)
+    return void 0;
+  const width = chunk.latest - chunk.earliest;
+  const mid = chunk.earliest + Math.floor(width / 2);
+  if (mid - chunk.earliest < minSeconds || chunk.latest - mid < minSeconds)
+    return void 0;
+  const resume = {
+    ...chunk.part ? { part: { ...chunk.part } } : {},
+    ...chunk.skipTags?.length ? { skipTags: [...chunk.skipTags] } : {},
+    ...chunk.partOf || chunk.keptTags?.length ? { partOf: chunk.partOf ?? chunk.id } : {}
+  };
+  const base = { status: "pending", attempts: 0, splitFrom: chunk.id, ...resume };
+  return [
+    { ...base, id: `${chunk.id}a`, earliest: chunk.earliest, latest: mid, ...chunk.keptTags?.length ? { keptTags: [...chunk.keptTags] } : {} },
+    { ...base, id: `${chunk.id}b`, earliest: mid, latest: chunk.latest }
+  ];
+}
 function leafChunks(chunks) {
   return chunks.filter((c) => c.status !== "split").sort((a, b) => a.earliest - b.earliest);
 }
@@ -5312,6 +5330,25 @@ function resetChunk(c) {
   }
   if (c.skipTags?.length)
     c.resume = {};
+}
+function halveHeavy(run, c, now, when = "before its next attempt") {
+  if ((c.heavy ?? 0) < 2 || c.part)
+    return false;
+  const halves = splitChunk(c, run.config.minChunkSeconds);
+  if (!halves)
+    return false;
+  for (const h of halves)
+    if (h.skipTags?.length)
+      h.resume = {};
+  if (c.jobId)
+    c.lastJobId = c.jobId;
+  c.status = "split";
+  c.completedAt = now;
+  delete c.notBefore;
+  run.chunks.splice(run.chunks.indexOf(c) + 1, 0, ...halves);
+  const why = c.heavyOom ? "Its search ran a Cribl Search worker out of memory" : `Timed out or dropped by Cribl Search ${c.heavy} times`;
+  log(run, now, "info", `${why}, so it was split in half by time ${when} (${halves[0].id} and ${halves[1].id}); each half reads less.${halves.some((h) => h.skipTags?.length) ? " Each still writes only the events not written yet." : ""}`, c.id);
+  return true;
 }
 var CREATE_RETRY_MS = 15 * 6e4;
 
@@ -6795,6 +6832,16 @@ function refreshableChunks(run) {
   return leafChunks(run.chunks).filter((c) => c.status === "completed" && !!c.jobId).filter((c) => d === "direct" ? c.sentCount === void 0 : d === "export" ? c.sentCount === void 0 && c.eventCount === void 0 : d === "search" ? c.eventCount === void 0 : false).map((c) => c.id);
 }
 function rerunAdvice(run, chunkIds) {
+  const a = rerunAdviceAt(run, chunkIds);
+  if (!a.allowed)
+    return a;
+  const halved = leafChunks(run.chunks).filter((c) => a.ids.includes(c.id) && c.status !== "completed" && (c.heavy ?? 0) >= 2 && !c.part && !!splitChunk(c, run.config.minChunkSeconds));
+  if (!halved.length)
+    return a;
+  const names = halved.length === 1 ? `${halved[0].id} failed for being too heavy for Cribl Search, so it runs` : `${halved.length} of them failed for being too heavy for Cribl Search, so they run`;
+  return { ...a, text: `${a.text} ${names} as two halves by time, each reading half the window.` };
+}
+function rerunAdviceAt(run, chunkIds) {
   const want = new Set(chunkIds);
   const pick = leafChunks(run.chunks).filter((c) => want.has(c.id) && (c.status === "completed" || c.status === "failed" || c.status === "canceled"));
   const ids = pick.map((c) => c.id);
@@ -7887,16 +7934,19 @@ async function applyCommand(input, cmd, deps2) {
       let n3 = 0;
       const leaveStopped = cmd.skipStopped && stopPickUp(run) === "duplicates";
       let left = 0;
-      for (const c of run.chunks) {
+      const reset = [];
+      for (const c of [...run.chunks]) {
         if (leaveStopped && c.status === "canceled" && c.stoppedMidway !== void 0) {
           left++;
           continue;
         }
         if (c.status === "failed" || c.status === "canceled" || c.status === "pending" || c.status === "launching") {
           resetChunk(c);
+          reset.push(c);
           n3++;
         }
       }
+      halveAll(run, reset, now);
       if (left)
         log(run, now, "info", `Left ${left} ${left === 1 ? "chunk" : "chunks"} that Stop cut off part-way as stopped, so nothing ${left === 1 ? "it" : "they"} already delivered arrives twice. Re-run ${left === 1 ? "it" : "them"} from Validation when you're ready.`);
       if (run.cache) {
@@ -7926,6 +7976,7 @@ async function applyCommand(input, cmd, deps2) {
         break;
       for (const c of failed)
         resetChunk(c);
+      halveAll(run, failed, now);
       if (run.cache && run.cache.verify !== "completed" && run.cache.verify !== "skipped") {
         run.cache.verify = "pending";
         delete run.cache.verifyCount;
@@ -7953,14 +8004,18 @@ async function applyCommand(input, cmd, deps2) {
         log(run, now, "warn", `Re-run of ${pick.map((c) => c.id).join(", ")} refused: this run's cache was already sent, and sending again would send every chunk twice. Start a new run for the window instead.`);
         break;
       }
+      const unfinished = [];
       for (const c of pick) {
         if (c.jobId)
           c.lastJobId = c.jobId;
         const reruns = (c.reruns ?? 0) + (c.status === "completed" ? 1 : 0);
+        if (c.status !== "completed")
+          unfinished.push(c);
         resetChunk(c);
         if (reruns)
           c.reruns = reruns;
       }
+      halveAll(run, unfinished, now);
       if (run.cache && run.cache.verify !== "skipped") {
         run.cache.verify = "pending";
         delete run.cache.verifyCount;
@@ -8120,6 +8175,11 @@ async function applyCommand(input, cmd, deps2) {
 }
 function notifyKey2(t2) {
   return JSON.stringify(t2.map((x) => [x.id, x.type ?? "", normalizeRecipients(x.to)]));
+}
+function halveAll(run, chunks, now) {
+  for (const c of chunks)
+    if (c.status === "pending")
+      halveHeavy(run, c, now, "for this retry");
 }
 
 // shared/commands.ts

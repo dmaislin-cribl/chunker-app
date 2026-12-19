@@ -4180,6 +4180,94 @@ function retrySafe(run) {
   return run.config.delivery === "export" && !!run.config.export?.tag;
 }
 
+// shared/chunking.ts
+function chunkLabel(amount, unit) {
+  const singular = unit.slice(0, -1);
+  return `${amount} ${amount === 1 ? singular : unit}`;
+}
+function countChunks(earliest, latest, size) {
+  if (!(size > 0) || !(latest > earliest))
+    return 0;
+  return Math.ceil((latest - earliest) / size);
+}
+function planChunks(earliest, latest, size) {
+  const n4 = countChunks(earliest, latest, size);
+  const chunks = [];
+  for (let i = 0; i < n4; i++) {
+    const start = earliest + i * size;
+    chunks.push({
+      id: `c${i + 1}`,
+      earliest: start,
+      latest: Math.min(start + size, latest),
+      status: "pending",
+      attempts: 0
+    });
+  }
+  return chunks;
+}
+function launchOrder(chunks, order) {
+  const sorted = [...chunks].sort((a, b) => a.earliest - b.earliest);
+  return order === "newest" ? sorted.reverse() : sorted;
+}
+function splitChunk(chunk, minSeconds) {
+  if (chunk.sourceJobId)
+    return void 0;
+  const width = chunk.latest - chunk.earliest;
+  const mid = chunk.earliest + Math.floor(width / 2);
+  if (mid - chunk.earliest < minSeconds || chunk.latest - mid < minSeconds)
+    return void 0;
+  const resume = {
+    ...chunk.part ? { part: { ...chunk.part } } : {},
+    ...chunk.skipTags?.length ? { skipTags: [...chunk.skipTags] } : {},
+    ...chunk.partOf || chunk.keptTags?.length ? { partOf: chunk.partOf ?? chunk.id } : {}
+  };
+  const base = { status: "pending", attempts: 0, splitFrom: chunk.id, ...resume };
+  return [
+    { ...base, id: `${chunk.id}a`, earliest: chunk.earliest, latest: mid, ...chunk.keptTags?.length ? { keptTags: [...chunk.keptTags] } : {} },
+    { ...base, id: `${chunk.id}b`, earliest: mid, latest: chunk.latest }
+  ];
+}
+function leafChunks(chunks) {
+  return chunks.filter((c) => c.status !== "split").sort((a, b) => a.earliest - b.earliest);
+}
+function isUnstarted(c) {
+  return c.status === "pending" && c.attempts === 0 && !c.jobId && !c.lastJobId && !c.part && !c.skipTags?.length && !c.keptTags?.length;
+}
+function replanUnstarted(chunks, size, prefix) {
+  if (!(size > 0) || chunks.some((c) => c.sourceJobId))
+    return { chunks, removed: 0, added: 0 };
+  const leaves = leafChunks(chunks);
+  const stretches = [];
+  let cur;
+  for (const c of leaves) {
+    if (isUnstarted(c) && cur && cur.latest === c.earliest) {
+      cur.latest = c.latest;
+      cur.ids.add(c.id);
+    } else if (isUnstarted(c)) {
+      cur = { earliest: c.earliest, latest: c.latest, ids: /* @__PURE__ */ new Set([c.id]) };
+      stretches.push(cur);
+    } else
+      cur = void 0;
+  }
+  const drop = new Set(stretches.flatMap((s) => [...s.ids]));
+  const taken = new Set(chunks.map((c) => c.id));
+  let n4 = 0;
+  const nextId = () => {
+    let id;
+    do
+      id = `${prefix}${++n4}`;
+    while (taken.has(id));
+    taken.add(id);
+    return id;
+  };
+  const added = [];
+  for (const s of stretches)
+    for (const c of planChunks(s.earliest, s.latest, size))
+      added.push({ ...c, id: nextId() });
+  const out = [...chunks.filter((c) => !drop.has(c.id)), ...added].sort((a, b) => a.earliest - b.earliest || (a.status === "split" ? -1 : 0));
+  return { chunks: out, removed: drop.size, added: added.length };
+}
+
 // shared/engine/core.ts
 var LAUNCH_GRACE_MS = 2 * 6e4;
 var VERIFY_INTERVAL_MS = 3e4;
@@ -4242,11 +4330,41 @@ function resetChunk(c) {
     c.resume = {};
 }
 function isHeavyFailure(reason) {
-  return /unable to connect to host|internal_service_error|timed? ?out|timeout/i.test(reason);
+  return isOutOfMemory(reason) || /unable to connect to host|internal_service_error|timed? ?out|timeout/i.test(reason);
+}
+function isOutOfMemory(reason) {
+  return /last few GCs|mark-compact|heap out of memory|javascript heap|out of memory|allocation failure|\bOOM\b/i.test(reason);
+}
+function noteHeavy(c, reason) {
+  if (!isHeavyFailure(reason))
+    return;
+  const oom = isOutOfMemory(reason);
+  c.heavy = Math.max((c.heavy ?? 0) + 1, oom ? 2 : 0);
+  if (oom)
+    c.heavyOom = true;
+  else
+    delete c.heavyOom;
+}
+function halveHeavy(run, c, now, when = "before its next attempt") {
+  if ((c.heavy ?? 0) < 2 || c.part)
+    return false;
+  const halves = splitChunk(c, run.config.minChunkSeconds);
+  if (!halves)
+    return false;
+  for (const h of halves)
+    if (h.skipTags?.length)
+      h.resume = {};
+  if (c.jobId)
+    c.lastJobId = c.jobId;
+  c.status = "split";
+  c.completedAt = now;
+  delete c.notBefore;
+  run.chunks.splice(run.chunks.indexOf(c) + 1, 0, ...halves);
+  const why = c.heavyOom ? "Its search ran a Cribl Search worker out of memory" : `Timed out or dropped by Cribl Search ${c.heavy} times`;
+  log(run, now, "info", `${why}, so it was split in half by time ${when} (${halves[0].id} and ${halves[1].id}); each half reads less.${halves.some((h) => h.skipTags?.length) ? " Each still writes only the events not written yet." : ""}`, c.id);
+  return true;
 }
 function failMaybeWrote(run, c, now, reason) {
-  if (isHeavyFailure(reason))
-    c.heavy = (c.heavy ?? 0) + 1;
   if (resumable(run.config) && c.cacheTag) {
     const tag = c.cacheTag;
     c.skipTags = [.../* @__PURE__ */ new Set([...c.skipTags ?? [], tag])];
@@ -4270,6 +4388,7 @@ function failAttempt(run, c, now, reason, retryable = true) {
   delete c.provisioning;
   delete c.provisionedMs;
   delete c.provisionCheckedAt;
+  noteHeavy(c, reason);
   if (retryable && c.attempts < maxAttempts) {
     if (c.splunk) {
       if (c.splunk.phase === "page" && (c.splunk.pages ?? 0) > 0 && !retrySafe(run))
@@ -4281,6 +4400,8 @@ function failAttempt(run, c, now, reason, retryable = true) {
     c.notBefore = now + backoffMs(c.attempts, 2e3, 6e4);
     c.error = clip(`Attempt ${c.attempts} failed: ${reason} Retrying.`);
     log(run, now, "warn", `Attempt ${c.attempts} failed: ${reason} Retrying.`, c.id);
+    if (!c.skipTags?.length)
+      halveHeavy(run, c, now);
   } else {
     c.status = "failed";
     c.error = clip(reason);
@@ -4391,94 +4512,6 @@ function noteCanceledOutside(run, now, what, jobId, reason, chunkId) {
     return false;
   run.canceledOutside ??= { at: now, jobId, what, ...reason ? { reason } : {}, ...chunkId ? { chunkId } : {} };
   return true;
-}
-
-// shared/chunking.ts
-function chunkLabel(amount, unit) {
-  const singular = unit.slice(0, -1);
-  return `${amount} ${amount === 1 ? singular : unit}`;
-}
-function countChunks(earliest, latest, size) {
-  if (!(size > 0) || !(latest > earliest))
-    return 0;
-  return Math.ceil((latest - earliest) / size);
-}
-function planChunks(earliest, latest, size) {
-  const n4 = countChunks(earliest, latest, size);
-  const chunks = [];
-  for (let i = 0; i < n4; i++) {
-    const start = earliest + i * size;
-    chunks.push({
-      id: `c${i + 1}`,
-      earliest: start,
-      latest: Math.min(start + size, latest),
-      status: "pending",
-      attempts: 0
-    });
-  }
-  return chunks;
-}
-function launchOrder(chunks, order) {
-  const sorted = [...chunks].sort((a, b) => a.earliest - b.earliest);
-  return order === "newest" ? sorted.reverse() : sorted;
-}
-function splitChunk(chunk, minSeconds) {
-  if (chunk.sourceJobId)
-    return void 0;
-  const width = chunk.latest - chunk.earliest;
-  const mid = chunk.earliest + Math.floor(width / 2);
-  if (mid - chunk.earliest < minSeconds || chunk.latest - mid < minSeconds)
-    return void 0;
-  const resume = {
-    ...chunk.part ? { part: { ...chunk.part } } : {},
-    ...chunk.skipTags?.length ? { skipTags: [...chunk.skipTags] } : {},
-    ...chunk.partOf || chunk.keptTags?.length ? { partOf: chunk.partOf ?? chunk.id } : {}
-  };
-  const base = { status: "pending", attempts: 0, splitFrom: chunk.id, ...resume };
-  return [
-    { ...base, id: `${chunk.id}a`, earliest: chunk.earliest, latest: mid, ...chunk.keptTags?.length ? { keptTags: [...chunk.keptTags] } : {} },
-    { ...base, id: `${chunk.id}b`, earliest: mid, latest: chunk.latest }
-  ];
-}
-function leafChunks(chunks) {
-  return chunks.filter((c) => c.status !== "split").sort((a, b) => a.earliest - b.earliest);
-}
-function isUnstarted(c) {
-  return c.status === "pending" && c.attempts === 0 && !c.jobId && !c.lastJobId && !c.part && !c.skipTags?.length && !c.keptTags?.length;
-}
-function replanUnstarted(chunks, size, prefix) {
-  if (!(size > 0) || chunks.some((c) => c.sourceJobId))
-    return { chunks, removed: 0, added: 0 };
-  const leaves = leafChunks(chunks);
-  const stretches = [];
-  let cur;
-  for (const c of leaves) {
-    if (isUnstarted(c) && cur && cur.latest === c.earliest) {
-      cur.latest = c.latest;
-      cur.ids.add(c.id);
-    } else if (isUnstarted(c)) {
-      cur = { earliest: c.earliest, latest: c.latest, ids: /* @__PURE__ */ new Set([c.id]) };
-      stretches.push(cur);
-    } else
-      cur = void 0;
-  }
-  const drop = new Set(stretches.flatMap((s) => [...s.ids]));
-  const taken = new Set(chunks.map((c) => c.id));
-  let n4 = 0;
-  const nextId = () => {
-    let id;
-    do
-      id = `${prefix}${++n4}`;
-    while (taken.has(id));
-    taken.add(id);
-    return id;
-  };
-  const added = [];
-  for (const s of stretches)
-    for (const c of planChunks(s.earliest, s.latest, size))
-      added.push({ ...c, id: nextId() });
-  const out = [...chunks.filter((c) => !drop.has(c.id)), ...added].sort((a, b) => a.earliest - b.earliest || (a.status === "split" ? -1 : 0));
-  return { chunks: out, removed: drop.size, added: added.length };
 }
 
 // shared/deliver.ts
@@ -7268,21 +7301,6 @@ function finalize(run, status, now) {
 }
 
 // shared/engine/resume.ts
-function halveHeavy(run, c, now) {
-  if ((c.heavy ?? 0) < 2 || c.part)
-    return false;
-  const halves = splitChunk(c, run.config.minChunkSeconds);
-  if (!halves)
-    return false;
-  for (const h of halves)
-    if (h.skipTags?.length)
-      h.resume = {};
-  c.status = "split";
-  c.completedAt = now;
-  run.chunks.splice(run.chunks.indexOf(c) + 1, 0, ...halves);
-  log(run, now, "info", `Timed out or dropped by Cribl Search ${c.heavy} times, so it was split in half by time (${halves[0].id} and ${halves[1].id}); each half reads less.${halves.some((h) => h.skipTags?.length) ? " Each still writes only the events not written yet." : ""}`, c.id);
-  return true;
-}
 function settled(run, c, n4, now) {
   delete c.resume;
   delete c.notBefore;
@@ -11801,16 +11819,19 @@ async function applyCommand(input, cmd, deps) {
       let n4 = 0;
       const leaveStopped = cmd.skipStopped && stopPickUp(run) === "duplicates";
       let left = 0;
-      for (const c of run.chunks) {
+      const reset = [];
+      for (const c of [...run.chunks]) {
         if (leaveStopped && c.status === "canceled" && c.stoppedMidway !== void 0) {
           left++;
           continue;
         }
         if (c.status === "failed" || c.status === "canceled" || c.status === "pending" || c.status === "launching") {
           resetChunk(c);
+          reset.push(c);
           n4++;
         }
       }
+      halveAll(run, reset, now);
       if (left)
         log(run, now, "info", `Left ${left} ${left === 1 ? "chunk" : "chunks"} that Stop cut off part-way as stopped, so nothing ${left === 1 ? "it" : "they"} already delivered arrives twice. Re-run ${left === 1 ? "it" : "them"} from Validation when you're ready.`);
       if (run.cache) {
@@ -11840,6 +11861,7 @@ async function applyCommand(input, cmd, deps) {
         break;
       for (const c of failed)
         resetChunk(c);
+      halveAll(run, failed, now);
       if (run.cache && run.cache.verify !== "completed" && run.cache.verify !== "skipped") {
         run.cache.verify = "pending";
         delete run.cache.verifyCount;
@@ -11867,14 +11889,18 @@ async function applyCommand(input, cmd, deps) {
         log(run, now, "warn", `Re-run of ${pick.map((c) => c.id).join(", ")} refused: this run's cache was already sent, and sending again would send every chunk twice. Start a new run for the window instead.`);
         break;
       }
+      const unfinished = [];
       for (const c of pick) {
         if (c.jobId)
           c.lastJobId = c.jobId;
         const reruns = (c.reruns ?? 0) + (c.status === "completed" ? 1 : 0);
+        if (c.status !== "completed")
+          unfinished.push(c);
         resetChunk(c);
         if (reruns)
           c.reruns = reruns;
       }
+      halveAll(run, unfinished, now);
       if (run.cache && run.cache.verify !== "skipped") {
         run.cache.verify = "pending";
         delete run.cache.verifyCount;
@@ -12034,6 +12060,11 @@ async function applyCommand(input, cmd, deps) {
 }
 function notifyKey2(t) {
   return JSON.stringify(t.map((x) => [x.id, x.type ?? "", normalizeRecipients(x.to)]));
+}
+function halveAll(run, chunks, now) {
+  for (const c of chunks)
+    if (c.status === "pending")
+      halveHeavy(run, c, now, "for this retry");
 }
 
 // shared/driver.ts
