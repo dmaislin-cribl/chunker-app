@@ -389,6 +389,7 @@ var KINDS = {
   csv: { label: "CSV files", match: /\.csv(\.gz)?$|\.csv\//, rule: (r) => r.type === "csv" || /csv/i.test(r.name), shipped: ["CSV Ruleset"], build: "a rule of type CSV", defaultOk: false },
   ndjson: { label: "NDJSON", match: /\.ndjson|\.jsonl/, rule: (r) => r.type === "json" || /ndjson/i.test(r.name), shipped: ["Cribl"], build: "", defaultOk: true }
 };
+var WINDOW_SECONDS = { "24h": 86400, "7d": 7 * 86400, "30d": 30 * 86400 };
 var slug = (t) => t.toLowerCase().replace(/[^a-z0-9]+/g, "_").replace(/^_+|_+$/g, "").slice(0, 30) || "x";
 function appRulesetId(spec) {
   return `chunker_json_array_${slug(spec.arrayField)}${spec.timeField ? `_${slug(spec.timeField)}` : ""}`;
@@ -2152,6 +2153,28 @@ function cleanKql(text) {
 // shared/api.ts
 var SAMPLE_EVENTS = 200;
 var SAMPLE_SECONDS = 20;
+function jobLine(i) {
+  const t = i.tasks;
+  const parts = [`state ${i.state}`];
+  if (t)
+    parts.push(`tasks ${t.finished ?? 0} finished, ${t.inFlight ?? 0} running, ${t.failed ?? 0} failed of ${t.count ?? 0}`);
+  if (i.discovered !== void 0)
+    parts.push(`${i.discovered.toLocaleString("en-US")} files found`);
+  if (i.bytes !== void 0)
+    parts.push(`${i.bytes.toLocaleString("en-US")} bytes read`);
+  if (i.events !== void 0)
+    parts.push(`${i.events.toLocaleString("en-US")} events`);
+  if (i.reason)
+    parts.push(`reason: ${i.reason}`);
+  return parts.join(", ");
+}
+function maskSecrets(v) {
+  if (Array.isArray(v))
+    return v.map(maskSecrets);
+  if (!v || typeof v !== "object")
+    return v;
+  return Object.fromEntries(Object.entries(v).map(([k, x]) => [k, /secret|password|token|apikey|accesskey|externalid|credential/i.test(k) && x !== void 0 && x !== "" ? "(hidden)" : maskSecrets(x)]));
+}
 var ApiError = class extends Error {
   constructor(status, message, retryAfterMs2) {
     super(message);
@@ -2929,53 +2952,170 @@ var CriblApi = class {
   }
   /**
    * A live capture (POST /m/<group>/system/capture): a copy of the events passing one stage, for at
-   * most `duration` seconds or `maxEvents` events. NDJSON back; Cribl reports a refused capture as an
-   * error line, which throws here rather than reading as "no events". Read-only toward Stream.
+   * most `duration` seconds or `maxEvents` events. NDJSON back, read as it streams, so `signal` can end
+   * it early and keep what came so far. Cribl reports a refused capture as an error line, which throws
+   * here rather than reading as "no events". Read-only toward Stream.
    */
   async captureEvents(group, opts) {
-    const res = await this.call(this.gp(group, "/system/capture"), { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ filter: opts.filter, level: opts.level ?? 0, duration: opts.duration, maxEvents: opts.maxEvents, workerThreshold: 0 }) });
-    if (!res.ok)
-      return toError(res);
     const out = [];
-    for (const line2 of (await res.text()).split("\n")) {
+    const take = (line2) => {
       if (!line2.trim())
-        continue;
+        return;
       let v;
       try {
         v = JSON.parse(line2);
       } catch {
-        continue;
+        return;
       }
       if (!v || typeof v !== "object" || Array.isArray(v))
-        continue;
+        return;
       const o = v;
       if (o.status === "error" && typeof o.message === "string" && !("_raw" in o))
         throw new Error(`Stream refused the capture: ${o.message}`);
       out.push(o);
+    };
+    let res;
+    try {
+      res = await this.call(this.gp(group, "/system/capture"), { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ filter: opts.filter, level: opts.level ?? 0, duration: opts.duration, maxEvents: opts.maxEvents, workerThreshold: 0 }), ...opts.signal ? { signal: opts.signal } : {} });
+    } catch (e) {
+      if (opts.signal?.aborted)
+        return out;
+      throw e;
+    }
+    if (!res.ok)
+      return toError(res);
+    const reader = res.body?.getReader?.();
+    if (!reader) {
+      for (const line2 of (await res.text()).split("\n"))
+        take(line2);
+      return out;
+    }
+    const dec = new TextDecoder();
+    let rest = "";
+    try {
+      for (; ; ) {
+        const { done, value } = await reader.read();
+        if (done)
+          break;
+        rest += dec.decode(value, { stream: true });
+        const lines = rest.split("\n");
+        rest = lines.pop() ?? "";
+        lines.forEach(take);
+      }
+      take(rest + dec.decode());
+    } catch (e) {
+      if (!opts.signal?.aborted)
+        throw e;
     }
     return out;
   }
   /**
-   * The sample check (1.3.91): a Preview run of the Collector over [earliest, latest), the way Stream's
-   * Run > Preview does it. Stream runs the job in preview mode, which sends nothing to Routes or
-   * Destinations, and the app captures the job's events before any pipeline (`__inputId ==
-   * 'collection:<job>'`) for up to `duration` seconds (under the app's 30-second request limit), then
-   * cancels the job. `saved`: run the saved Collector by id; otherwise the inline body without an id
-   * (an ad-hoc job, as Check access does). Nothing is saved, committed or deployed.
+   * Resumes a paused Collector job. Stream starts a Preview job paused (Jobs.ts sets `initialState:
+   * paused` for run.mode 'preview'), so nothing is read until it is resumed; Stream's own Preview
+   * starts the capture first and resumes the job then. POST is current, PATCH the older form.
+   */
+  async resumeCollectJob(group, id) {
+    const path = this.gp(group, `/jobs/${encodeURIComponent(id)}/resume`);
+    let res = await this.call(path, { method: "POST" });
+    if (res.status === 404 || res.status === 405)
+      res = await this.call(path, { method: "PATCH" });
+    if (!res.ok)
+      return toError(res);
+    return res.status;
+  }
+  /**
+   * The sample check (1.3.91, fixed 1.3.94): a Preview run of the Collector over [earliest, latest),
+   * the way Stream's Run > Preview does it. Stream starts the job paused and sends nothing anywhere;
+   * the app starts a capture of the job's events before any pipeline (`__inputId ==
+   * 'collection:<job>'`, up to `duration` seconds, under the app's 30-second request limit), resumes
+   * the job, watches it, and ends the capture early once the job has ended. Then it reads the job's
+   * stats and errors and cancels it. `saved`: run the saved Collector by id; otherwise the inline body
+   * without an id (an ad-hoc job, as Check access does). Nothing is saved, committed or deployed.
+   * `onLog` gets each step as it happens (the panel's Debug log); the same lines are returned.
    */
   async sampleCollect(group, job, earliest, latest, opts = {}) {
     const maxEvents = opts.maxEvents ?? SAMPLE_EVENTS;
     const duration = opts.duration ?? SAMPLE_SECONDS;
+    const now = opts.now ?? Date.now;
+    const sleep2 = opts.sleep ?? ((ms2) => new Promise((r) => setTimeout(r, ms2)));
+    const t0 = now();
+    const log2 = [];
+    const note2 = (step, text, level = "info") => {
+      const l = { ms: now() - t0, step, text, level };
+      log2.push(l);
+      opts.onLog?.(l);
+    };
     const body = runBody(job, {}, earliest, latest, "preview");
     body.run.capture = { duration, maxEvents, level: 0 };
     if (!opts.saved)
       delete body.id;
-    const jobId = await this.runCollectJob(group, body);
+    note2("job", `POST /m/${group}/jobs ${JSON.stringify(maskSecrets(body))}`);
+    let jobId;
     try {
-      const events = await this.captureEvents(group, { filter: `__inputId=='collection:${jobId.replace(/['\\]/g, "")}'`, level: 0, duration, maxEvents });
-      return { jobId, events };
+      jobId = await this.runCollectJob(group, body);
+    } catch (e) {
+      note2("job", `Stream refused the Preview run: ${e instanceof Error ? e.message : String(e)}`, "error");
+      throw Object.assign(e instanceof Error ? e : new Error(String(e)), { sampleLog: log2 });
+    }
+    note2("job", `Job ${jobId} created (Stream starts a Preview job paused).`);
+    let info;
+    let capturing = true;
+    const ctl = typeof AbortController === "function" ? new AbortController() : void 0;
+    try {
+      const filter = `__inputId=='collection:${jobId.replace(/['\\]/g, "")}'`;
+      note2("capture", `POST /m/${group}/system/capture ${JSON.stringify({ filter, level: 0, duration, maxEvents, workerThreshold: 0 })}`);
+      const cap = this.captureEvents(group, { filter, level: 0, duration, maxEvents, signal: ctl?.signal }).finally(() => {
+        capturing = false;
+      });
+      cap.catch(() => void 0);
+      await sleep2(opts.resumeAfterMs ?? 1e3);
+      try {
+        note2("resume", `POST /m/${group}/jobs/${jobId}/resume: HTTP ${await this.resumeCollectJob(group, jobId)}`);
+      } catch (e) {
+        note2("resume", `Couldn't resume the job: ${e instanceof Error ? e.message : String(e)}`, "error");
+      }
+      const watch = (async () => {
+        let last = "";
+        while (capturing) {
+          await sleep2(opts.pollMs ?? 2e3);
+          if (!capturing)
+            break;
+          try {
+            info = await this.collectJob(group, jobId);
+          } catch {
+            continue;
+          }
+          const line2 = jobLine(info);
+          if (line2 !== last)
+            note2("status", line2);
+          last = line2;
+          if (["finished", "failed", "cancelled", "orphaned"].includes(info.state)) {
+            await sleep2(1e3);
+            ctl?.abort();
+            break;
+          }
+        }
+      })();
+      const events = await cap;
+      await watch;
+      note2("capture", `${events.length.toLocaleString("en-US")} event${events.length === 1 ? "" : "s"} captured${ctl?.signal.aborted ? " (stopped when the job ended)" : ""}.`, events.length ? "info" : "warn");
+      info = await this.collectJob(group, jobId).catch(() => info);
+      if (info)
+        note2("status", jobLine(info));
+      let errors;
+      if (info && (info.state === "failed" || (info.tasks?.failed ?? 0) > 0 || !events.length)) {
+        errors = await this.collectJobErrors(group, jobId);
+        if (errors)
+          note2("errors", errors, "error");
+        else if (!events.length)
+          note2("errors", "The job reported no task errors.");
+      }
+      return { jobId, events, ...info ? { job: info } : {}, ...errors ? { errors } : {}, log: log2 };
     } finally {
-      await this.cancelCollectJob(group, jobId);
+      if (!info || !["finished", "failed", "cancelled", "orphaned"].includes(info.state)) {
+        const ok = await this.cancelCollectJob(group, jobId).catch(() => false);
+        note2("cancel", ok ? `Job ${jobId} cancelled.` : `Couldn't cancel job ${jobId}; Stream ends Preview jobs by themselves after 60 seconds.`, ok ? "info" : "warn");
+      }
     }
   }
   /** Cribl Search's S3 datasets as Cribl returns them (bucket templates, paths, regions). */
