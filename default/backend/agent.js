@@ -1487,7 +1487,15 @@ var DEFAULT_SETTINGS = {
   sharingBusyAt: 1,
   sharingQuietMinutes: 5,
   sharingAskSeconds: 30,
-  sharingFairShare: true
+  sharingFairShare: true,
+  // Stream cleanup: the same as DEFAULT_CLEANUP in shared/streamObjects.ts (tests/streamObjects.test.ts checks).
+  objectCleanupMode: "press",
+  cleanupCollectors: "unused",
+  cleanupRulesets: "unused",
+  cleanupRoutes: "keep",
+  cleanupUnusedDays: 7,
+  cleanupQuietStart: 22,
+  cleanupQuietEnd: 6
 };
 
 // shared/tags.ts
@@ -2863,6 +2871,46 @@ var CriblApi = class {
     if (!res.ok)
       return toError(res);
     return (await res.json())?.items?.[0];
+  }
+  // ---- Stream map and cleanup (1.3.93, shared/streamObjects.ts) ----
+  /** Every saved job in a group, as Stream keeps it (Collectors and others). Read-only. */
+  async streamJobs(group) {
+    const res = await this.call(this.gp(group, "/lib/jobs"));
+    if (!res.ok)
+      return toError(res);
+    return (await res.json())?.items ?? [];
+  }
+  /** Every Event Breaker ruleset in a group, as Stream keeps it. Read-only. */
+  async streamBreakerConfs(group) {
+    const res = await this.call(this.gp(group, "/lib/breakers"));
+    if (!res.ok)
+      return toError(res);
+    return (await res.json())?.items ?? [];
+  }
+  /** Every Source in a group (without its status). Read-only. */
+  async streamInputs(group) {
+    const res = await this.call(this.gp(group, "/system/inputs"));
+    if (!res.ok)
+      return toError(res);
+    return ((await res.json())?.items ?? []).map(({ status: _s, ...i }) => i);
+  }
+  /** Deletes one of the app's own saved Collectors (chunker_* only). Missing counts as deleted. */
+  async deleteCollector(group, id) {
+    assertAppId(id, "Collector", "delete");
+    const res = await this.call(this.gp(group, `/lib/jobs/${encodeURIComponent(id)}`), { method: "DELETE" });
+    if (res.status === 404)
+      return;
+    if (!res.ok)
+      return toError(res);
+  }
+  /** Deletes one of the app's own Event Breaker rulesets (chunker_* only). Missing counts as deleted. */
+  async deleteBreaker(group, id) {
+    assertAppId(id, "Event Breaker ruleset", "delete");
+    const res = await this.call(this.gp(group, `/lib/breakers/${encodeURIComponent(id)}`), { method: "DELETE" });
+    if (res.status === 404)
+      return;
+    if (!res.ok)
+      return toError(res);
   }
   /** Saves the app's own Event Breaker ruleset (1.3.92): creates it, or updates the one with the same id. Only `chunker_*` ids. */
   async saveBreaker(group, ruleset, exists) {
