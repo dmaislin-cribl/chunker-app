@@ -2581,8 +2581,17 @@ var CriblApi = class {
     };
     try {
       for (let first = true; ; first = false) {
-        if (!first || opts.firstPollDelay)
-          await new Promise((r) => setTimeout(r, pollMs));
+        if (!first || opts.firstPollDelay) {
+          await new Promise((r) => {
+            const t2 = setTimeout(done, pollMs);
+            function done() {
+              clearTimeout(t2);
+              opts.signal?.removeEventListener("abort", done);
+              r();
+            }
+            opts.signal?.addEventListener("abort", done, { once: true });
+          });
+        }
         if (!isCurrent())
           return false;
         const { status: st, provisioning } = await this.jobState(id);
@@ -2606,16 +2615,24 @@ var CriblApi = class {
       show(void 0);
     }
   }
-  /** Runs a short search and waits for it (UI helpers only). Cancels it on failure or timeout. */
-  async runAndWait(query, earliest, latest, limit, timeoutMs = 9e4, pollMs = 1e3) {
+  /**
+   * Runs a short search and waits for it (UI helpers only). Cancels it on failure or timeout, and when
+   * `signal` aborts (1.3.96: Stop, or the user picking another range), throwing an AbortError.
+   */
+  async runAndWait(query, earliest, latest, limit, timeoutMs = 9e4, pollMs = 1e3, signal) {
+    const aborted = () => Object.assign(new Error("Stopped."), { name: "AbortError" });
     for (let attempt = 1; ; attempt++) {
+      if (signal?.aborted)
+        throw aborted();
       const id = await this.createJob(query, earliest, latest);
       try {
-        await this.waitForJob(id, { timeoutMs, pollMs });
+        await this.waitForJob(id, { timeoutMs, pollMs, isCurrent: () => !signal?.aborted, signal });
+        if (signal?.aborted)
+          throw aborted();
         return await this.results(id, limit);
       } catch (e) {
         await this.cancelJob(id);
-        if (e instanceof ProvisioningError && attempt < 2)
+        if (e instanceof ProvisioningError && attempt < 2 && !signal?.aborted)
           continue;
         throw e;
       }
@@ -9602,23 +9619,23 @@ async function findExtent(api, datasets, opts = {}) {
     } else if (m === "search") {
       if (!opts.allowSearch)
         return void 0;
-      const r = await api.runAndWait(searchExtentQuery(`dataset=${kqlString(d.id)}`), 0, now, 1, timeout);
+      const r = await api.runAndWait(searchExtentQuery(`dataset=${kqlString(d.id)}`), 0, now, 1, timeout, void 0, opts.signal);
       out.push(parseSearchExtent(r.rows[0]));
     }
   }
   if (lake.length) {
-    const r = await api.runAndWait(lakeExtentQuery(lake), 0, now, 1, timeout);
+    const r = await api.runAndWait(lakeExtentQuery(lake), 0, now, 1, timeout, void 0, opts.signal);
     const x = parseLakeExtent(r.rows[0]);
     if (!x.empty && x.first === void 0) {
       if (!opts.allowSearch)
         return void 0;
       const q = lake.length === 1 ? `dataset=${kqlString(lake[0])}` : `(${lake.map((id) => `dataset=${kqlString(id)}`).join(" or ")})`;
-      out.push(parseSearchExtent((await api.runAndWait(searchExtentQuery(q), 0, now, 1, timeout)).rows[0]));
+      out.push(parseSearchExtent((await api.runAndWait(searchExtentQuery(q), 0, now, 1, timeout, void 0, opts.signal)).rows[0]));
     } else
       out.push(x);
   }
   if (bucket.length) {
-    const r = await api.runAndWait(objectsExtentQuery(bucket), 0, now, 1, timeout);
+    const r = await api.runAndWait(objectsExtentQuery(bucket), 0, now, 1, timeout, void 0, opts.signal);
     const x = parseExtent(r.rows[0]);
     out.push(x.objects ? { method: "bucket", ...x.first !== void 0 ? { first: x.first - 86400 } : {}, ...x.last !== void 0 ? { last: x.last } : {} } : { method: "bucket", empty: true });
   }

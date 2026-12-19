@@ -2588,8 +2588,17 @@ var CriblApi = class {
     };
     try {
       for (let first = true; ; first = false) {
-        if (!first || opts.firstPollDelay)
-          await new Promise((r) => setTimeout(r, pollMs));
+        if (!first || opts.firstPollDelay) {
+          await new Promise((r) => {
+            const t = setTimeout(done, pollMs);
+            function done() {
+              clearTimeout(t);
+              opts.signal?.removeEventListener("abort", done);
+              r();
+            }
+            opts.signal?.addEventListener("abort", done, { once: true });
+          });
+        }
         if (!isCurrent())
           return false;
         const { status: st, provisioning } = await this.jobState(id);
@@ -2613,16 +2622,24 @@ var CriblApi = class {
       show(void 0);
     }
   }
-  /** Runs a short search and waits for it (UI helpers only). Cancels it on failure or timeout. */
-  async runAndWait(query, earliest, latest, limit, timeoutMs = 9e4, pollMs = 1e3) {
+  /**
+   * Runs a short search and waits for it (UI helpers only). Cancels it on failure or timeout, and when
+   * `signal` aborts (1.3.96: Stop, or the user picking another range), throwing an AbortError.
+   */
+  async runAndWait(query, earliest, latest, limit, timeoutMs = 9e4, pollMs = 1e3, signal) {
+    const aborted = () => Object.assign(new Error("Stopped."), { name: "AbortError" });
     for (let attempt = 1; ; attempt++) {
+      if (signal?.aborted)
+        throw aborted();
       const id = await this.createJob(query, earliest, latest);
       try {
-        await this.waitForJob(id, { timeoutMs, pollMs });
+        await this.waitForJob(id, { timeoutMs, pollMs, isCurrent: () => !signal?.aborted, signal });
+        if (signal?.aborted)
+          throw aborted();
         return await this.results(id, limit);
       } catch (e) {
         await this.cancelJob(id);
-        if (e instanceof ProvisioningError && attempt < 2)
+        if (e instanceof ProvisioningError && attempt < 2 && !signal?.aborted)
           continue;
         throw e;
       }
