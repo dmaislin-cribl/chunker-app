@@ -6817,6 +6817,9 @@ function rerunAdvice(run, chunkIds) {
     };
   }
   const where = d === "export" ? `the dataset ${run.config.export?.datasetId ?? ""}`.trim() : "the Stream Destination";
+  if (!anyDone && pick.every((c) => !c.jobId && !c.lastJobId && !c.resume && !c.sentCount && !c.eventCount)) {
+    return { ids, allowed: true, duplicates: false, title: `Re-run ${which}?`, text: `${ids.length === 1 ? "This chunk" : "These chunks"} never started a search in Cribl (it refused to start ${ids.length === 1 ? "it" : "them"}), so nothing was ${d === "export" ? "written to" : "sent to"} ${where} and there are no duplicates. ${ids.length === 1 ? "It starts" : "They start"} again with the run's other chunks.` };
+  }
   return {
     ids,
     allowed: true,
