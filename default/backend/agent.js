@@ -9305,6 +9305,8 @@ function modelFromRun(run, opts) {
     check,
     destinations: destinations.slice(0, MAX_DESTS).map((d) => ({ ...d, label: short(d.label, 24) })),
     moreDestinations: Math.max(0, destinations.length - MAX_DESTS),
+    allSources: shown,
+    allDestinations: destinations.map(({ label, kind }) => ({ label, kind })),
     notify,
     notifyLine,
     notifyAll,
