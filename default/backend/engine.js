@@ -351,13 +351,103 @@ function collectErrorAdvice(message, ctx = {}) {
   return void 0;
 }
 
+// shared/breakers.ts
+var DEFAULT_MAX_EVENT_BYTES = 51200;
+var str = (v) => typeof v === "string" && v ? v : void 0;
+function parseRulesets(items) {
+  if (!Array.isArray(items))
+    return [];
+  const out = [];
+  for (const it of items) {
+    const id = str(it?.id);
+    if (!id)
+      continue;
+    const rules = (Array.isArray(it.rules) ? it.rules : []).map((r) => ({
+      name: str(r?.name) ?? "(unnamed rule)",
+      ...str(r?.type) ? { type: str(r.type) } : {},
+      ...str(r?.condition) ? { condition: str(r.condition) } : {},
+      ...str(r?.jsonArrayField) ? { jsonArrayField: str(r.jsonArrayField) } : {},
+      ...r?.disabled === true ? { disabled: true } : {}
+    }));
+    out.push({ id, ...str(it.description) ? { description: str(it.description) } : {}, rules });
+  }
+  return out.sort((a, b) => a.id.localeCompare(b.id));
+}
+var named = (re) => (r) => re.test(r.name);
+var KINDS = {
+  cloudtrail: {
+    label: "AWS CloudTrail",
+    match: /cloudtrail/,
+    rule: (r) => r.type === "json_array" && /^records$/i.test(r.jsonArrayField ?? "") || /cloudtrail/i.test(r.name),
+    shipped: ["AWS Ruleset"],
+    build: "a rule of type JSON Array with Array field Records (timestamp field eventTime)"
+  },
+  vpcflow: { label: "AWS VPC Flow Logs", match: /vpc[-_ ]?flow|flowlogs|vpcflowlogs/, rule: named(/vpc/i), shipped: ["AWS Ruleset"], build: "a rule for VPC Flow Logs (one record per line, with the header line skipped)", defaultOk: true },
+  alb: { label: "AWS ALB access logs", match: /elasticloadbalancing.*app\.|(^|[^a-z])alb([^a-z]|$)/, rule: named(/alb/i), shipped: ["AWS Ruleset"], build: "a rule for ALB access logs", defaultOk: true },
+  elb: { label: "AWS ELB access logs", match: /elasticloadbalancing|(^|[^a-z])elb([^a-z]|$)/, rule: named(/elb/i), shipped: ["AWS Ruleset"], build: "a rule for ELB access logs", defaultOk: true },
+  cloudfront: { label: "AWS CloudFront logs", match: /cloudfront/, rule: named(/cloudfront/i), shipped: ["AWS Ruleset"], build: "a rule for CloudFront logs (header lines start with #)", defaultOk: true },
+  csv: { label: "CSV files", match: /\.csv(\.gz)?$|\.csv\//, rule: (r) => r.type === "csv" || /csv/i.test(r.name), shipped: ["CSV Ruleset"], build: "a rule of type CSV", defaultOk: false },
+  ndjson: { label: "NDJSON", match: /\.ndjson|\.jsonl/, rule: (r) => r.type === "json" || /ndjson/i.test(r.name), shipped: ["Cribl"], build: "", defaultOk: true }
+};
+var slug = (t) => t.toLowerCase().replace(/[^a-z0-9]+/g, "_").replace(/^_+|_+$/g, "").slice(0, 30) || "x";
+function appRulesetId(spec) {
+  return `chunker_json_array_${slug(spec.arrayField)}${spec.timeField ? `_${slug(spec.timeField)}` : ""}`;
+}
+function buildAppRuleset(spec) {
+  return {
+    id: appRulesetId(spec),
+    lib: "custom",
+    description: `Made by the Chunker app for Stream Replay: one event per item of ${spec.arrayField}.`,
+    tags: "chunker",
+    rules: [{
+      name: `JSON Array ${spec.arrayField}`,
+      condition: "true",
+      type: "json_array",
+      timestampAnchorRegex: "/^/",
+      timestamp: { type: "auto", length: 150 },
+      timestampTimezone: "utc",
+      maxEventBytes: DEFAULT_MAX_EVENT_BYTES,
+      jsonExtractAll: false,
+      eventBreakerRegex: "/[\\n\\r]+(?!\\s)/",
+      jsonArrayField: spec.arrayField,
+      ...spec.timeField ? { jsonTimeField: spec.timeField } : {},
+      disabled: false
+    }]
+  };
+}
+function sameRuleset(have, want) {
+  if (!have)
+    return false;
+  const key = (r) => JSON.stringify((Array.isArray(r.rules) ? r.rules : []).map((x) => [x.type, x.condition, x.jsonArrayField, x.jsonTimeField ?? null, x.maxEventBytes, x.disabled === true]));
+  return key(have) === key(want);
+}
+var isBreakersFile = (path) => /(^|\/)breakers\.yml$/.test(path);
+function collectorRulesets(source) {
+  if (source.kind !== "s3")
+    return [];
+  const own = source.newRuleset ? [appRulesetId(source.newRuleset)] : [];
+  return [...own, ...(source.breakerRulesets ?? []).filter((r) => !own.includes(r))];
+}
+function rulesHash(ids) {
+  let h = 2166136261;
+  const t = ids.join("|");
+  for (let i = 0; i < t.length; i++) {
+    h ^= t.charCodeAt(i);
+    h = Math.imul(h, 16777619) >>> 0;
+  }
+  return h.toString(36).slice(0, 6);
+}
+
 // shared/collect.ts
 var COLLECTOR_PREFIX = "chunker_";
 function collectorId(source) {
   if (source.kind === "saved")
     return source.id;
-  const slug = (t) => t.toLowerCase().replace(/[^a-z0-9]+/g, "_").replace(/^_+|_+$/g, "").slice(0, 60);
-  return source.kind === "lake" ? `${COLLECTOR_PREFIX}lake_${slug(source.dataset)}` : `${COLLECTOR_PREFIX}s3_${slug(`${source.bucket}_${source.path ?? ""}`)}`;
+  const slug2 = (t) => t.toLowerCase().replace(/[^a-z0-9]+/g, "_").replace(/^_+|_+$/g, "").slice(0, 60);
+  if (source.kind === "lake")
+    return `${COLLECTOR_PREFIX}lake_${slug2(source.dataset)}`;
+  const rules = collectorRulesets(source);
+  return `${COLLECTOR_PREFIX}s3_${slug2(`${source.bucket}_${source.path ?? ""}`)}${rules.length ? `_b${rulesHash(rules)}` : ""}`;
 }
 var jsString = (t) => `'${t.replace(/\\/g, "\\\\").replace(/'/g, "\\'")}'`;
 function buildCollector(source, description) {
@@ -386,7 +476,7 @@ function buildCollector(source, description) {
     streamtags: ["chunker"],
     workerAffinity: false,
     collector,
-    input: { type: "collection", staleChannelFlushMs: 1e4, sendToRoutes: true, preprocess: { disabled: true }, throttleRatePerSec: "0", ...source.kind === "s3" && source.breakerRulesets?.length ? { breakerRulesets: source.breakerRulesets } : {} }
+    input: { type: "collection", staleChannelFlushMs: 1e4, sendToRoutes: true, preprocess: { disabled: true }, throttleRatePerSec: "0", ...collectorRulesets(source).length ? { breakerRulesets: collectorRulesets(source) } : {} }
   };
 }
 function sameCollector(have, want) {
@@ -485,44 +575,6 @@ function validateCollectTarget(cfg) {
     out.push("Stream Replay: a Pipeline needs a Destination to send to.");
   return out;
 }
-
-// shared/breakers.ts
-var str = (v) => typeof v === "string" && v ? v : void 0;
-function parseRulesets(items) {
-  if (!Array.isArray(items))
-    return [];
-  const out = [];
-  for (const it of items) {
-    const id = str(it?.id);
-    if (!id)
-      continue;
-    const rules = (Array.isArray(it.rules) ? it.rules : []).map((r) => ({
-      name: str(r?.name) ?? "(unnamed rule)",
-      ...str(r?.type) ? { type: str(r.type) } : {},
-      ...str(r?.condition) ? { condition: str(r.condition) } : {},
-      ...str(r?.jsonArrayField) ? { jsonArrayField: str(r.jsonArrayField) } : {},
-      ...r?.disabled === true ? { disabled: true } : {}
-    }));
-    out.push({ id, ...str(it.description) ? { description: str(it.description) } : {}, rules });
-  }
-  return out.sort((a, b) => a.id.localeCompare(b.id));
-}
-var named = (re) => (r) => re.test(r.name);
-var KINDS = {
-  cloudtrail: {
-    label: "AWS CloudTrail",
-    match: /cloudtrail/,
-    rule: (r) => r.type === "json_array" && /^records$/i.test(r.jsonArrayField ?? "") || /cloudtrail/i.test(r.name),
-    shipped: ["AWS Ruleset"],
-    build: "a rule of type JSON Array with Array field Records (timestamp field eventTime)"
-  },
-  vpcflow: { label: "AWS VPC Flow Logs", match: /vpc[-_ ]?flow|flowlogs|vpcflowlogs/, rule: named(/vpc/i), shipped: ["AWS Ruleset"], build: "a rule for VPC Flow Logs (one record per line, with the header line skipped)", defaultOk: true },
-  alb: { label: "AWS ALB access logs", match: /elasticloadbalancing.*app\.|(^|[^a-z])alb([^a-z]|$)/, rule: named(/alb/i), shipped: ["AWS Ruleset"], build: "a rule for ALB access logs", defaultOk: true },
-  elb: { label: "AWS ELB access logs", match: /elasticloadbalancing|(^|[^a-z])elb([^a-z]|$)/, rule: named(/elb/i), shipped: ["AWS Ruleset"], build: "a rule for ELB access logs", defaultOk: true },
-  cloudfront: { label: "AWS CloudFront logs", match: /cloudfront/, rule: named(/cloudfront/i), shipped: ["AWS Ruleset"], build: "a rule for CloudFront logs (header lines start with #)", defaultOk: true },
-  csv: { label: "CSV files", match: /\.csv(\.gz)?$|\.csv\//, rule: (r) => r.type === "csv" || /csv/i.test(r.name), shipped: ["CSV Ruleset"], build: "a rule of type CSV", defaultOk: false },
-  ndjson: { label: "NDJSON", match: /\.ndjson|\.jsonl/, rule: (r) => r.type === "json" || /ndjson/i.test(r.name), shipped: ["Cribl"], build: "", defaultOk: true }
-};
 
 // shared/ids.ts
 var APP_PREFIX = "chunker_";
@@ -2807,6 +2859,23 @@ var CriblApi = class {
     if (!res.ok)
       return toError(res);
     return parseRulesets((await res.json())?.items);
+  }
+  /** One Event Breaker ruleset as saved (undefined when the group has none of that id). */
+  async streamBreaker(group, id) {
+    const res = await this.call(this.gp(group, `/lib/breakers/${encodeURIComponent(id)}`));
+    if (res.status === 404)
+      return void 0;
+    if (!res.ok)
+      return toError(res);
+    return (await res.json())?.items?.[0];
+  }
+  /** Saves the app's own Event Breaker ruleset (1.3.92): creates it, or updates the one with the same id. Only `chunker_*` ids. */
+  async saveBreaker(group, ruleset, exists) {
+    assertAppId(ruleset.id, "Event Breaker ruleset");
+    const init = { headers: { "content-type": "application/json" }, body: JSON.stringify(ruleset) };
+    const res = exists ? await this.call(this.gp(group, `/lib/breakers/${encodeURIComponent(String(ruleset.id))}`), { method: "PATCH", ...init }) : await this.call(this.gp(group, "/lib/breakers"), { method: "POST", ...init });
+    if (!res.ok)
+      return toError(res);
   }
   /**
    * A live capture (POST /m/<group>/system/capture): a copy of the events passing one stage, for at
@@ -8690,6 +8759,22 @@ async function watchStream(run, deps) {
 // shared/engine/collect.ts
 var Refused = class extends Error {
 };
+var COLLECT_HOLD_POLL_MS = 3e4;
+function hold(run, s, now, why, holdFor) {
+  if (s.hold !== why)
+    log(run, now, "warn", `On hold: ${why} Checked again every ${COLLECT_HOLD_POLL_MS / 1e3} seconds; Stop the run to give up.`);
+  s.hold = why;
+  s.holdFor = holdFor;
+  s.holdSince ??= now;
+  s.retryAt = now + COLLECT_HOLD_POLL_MS;
+  return false;
+}
+function endHold(run, s, now) {
+  log(run, now, "info", "No longer on hold: nothing of anyone else's is in the way in Stream now.");
+  delete s.hold;
+  delete s.holdSince;
+  delete s.holdFor;
+}
 function collectPending(run) {
   return run.config.delivery === "collect" && run.collect?.state === "pending";
 }
@@ -8747,33 +8832,58 @@ async function setupCollect(run, deps) {
         throw new Refused(`Worker Group ${g} runs on Azure, and Azure-based Workers have no AWS identity, so the S3 Collector couldn't sign in with a role. Save an S3 Collector with access keys (or a secret) in Stream and choose A saved Collector, or use an AWS-based group.`);
     }
     const want = buildCollector(cfg.source, `Saved by the Chunker app for Stream Replay (first used by run ${run.config.name}).`);
-    const resumeCommit = !!s.saved && !!have && sameCollector(have, want);
-    if (have && sameCollector(have, want) && !resumeCommit) {
-      ready(run, now, `Using Collector ${id}, saved by an earlier run, in Worker Group ${g}${target(cfg)}. Nothing changed in Stream.`);
+    const spec = cfg.source.kind === "s3" ? cfg.source.newRuleset : void 0;
+    const wantRs = spec ? buildAppRuleset(spec) : void 0;
+    const haveRs = wantRs ? await deps.api.streamBreaker(g, String(wantRs.id)) : void 0;
+    const rsSame = !wantRs || sameRuleset(haveRs, wantRs);
+    const resumeCommit = (!!s.saved || !!s.rulesetSaved) && !!have && sameCollector(have, want) && rsSame;
+    if (have && sameCollector(have, want) && rsSame && !resumeCommit) {
+      if (s.hold)
+        endHold(run, s, now);
+      ready(run, now, `Using Collector ${id}${wantRs ? ` and Event Breaker ruleset ${String(wantRs.id)}` : ""}, saved by an earlier run, in Worker Group ${g}${target(cfg)}. Nothing changed in Stream.`);
       return true;
     }
+    const writesJobs = !have || !sameCollector(have, want) || !!s.saved;
+    const writesRules = !rsSame || !!s.rulesetSaved;
+    const mine = (p) => writesJobs && isJobsFile(p) || writesRules && isBreakersFile(p);
+    const wroteBefore = (p) => !!s.saved && isJobsFile(p) || !!s.rulesetSaved && isBreakersFile(p);
     const before = await deps.api.versionStatus(g);
     const theirs = (before ? statusPaths(before) : []).filter((p) => p.startsWith(`groups/${g}/`));
-    if (!resumeCommit && theirs.some(isJobsFile))
-      throw new Refused(`Worker Group ${g} has someone else's uncommitted Collector changes (${shortFiles(theirs.filter(isJobsFile), g)}). Commit or undo them in Stream, then start again: the app commits and deploys only its own Collector.`);
+    const shared = theirs.filter((p) => !wroteBefore(p) && (mine(p) || !!wantRs && isBreakersFile(p)));
+    if (shared.length)
+      return hold(run, s, now, `Worker Group ${g} has someone else's uncommitted changes in ${shortFiles(shared, g)}, the file${shared.length === 1 ? "" : "s"} the app would commit ${wantRs && writesJobs ? "its Collector and Event Breaker ruleset" : wantRs ? "its Event Breaker ruleset" : "its Collector"} in. Cribl commits whole files, so committing now would take their change along. Commit or undo it in Stream and the run carries on by itself.`, "commit");
     s.baseVersion = await deps.api.groupConfigVersion(g);
     const changed = s.baseVersion ? await deps.api.filesChangedSince(g, s.baseVersion).catch(() => void 0) : void 0;
     const others = undeployedChanges(g, changed, before);
     if (others.length)
-      throw new Refused(`Worker Group ${g} has changes committed but not deployed (${shortFiles(others, g)}). Deploying the Collector would make those live too, so the app didn't. Deploy or revert them in Stream, then start again.`);
+      return hold(run, s, now, `Worker Group ${g} has changes committed but not deployed (${shortFiles(others, g)}). A deploy makes every commit up to it live, so deploying the Collector would make those live too. Deploy or revert them in Stream and the run carries on by itself.`, "deploy");
+    if (s.hold)
+      endHold(run, s, now);
     if (!resumeCommit) {
-      s.saved = true;
+      const rulesNow = !!wantRs && !rsSame;
+      const jobsNow = !have || !sameCollector(have, want);
+      if (rulesNow)
+        s.rulesetSaved = true;
+      if (jobsNow)
+        s.saved = true;
       await deps.checkpoint?.(run);
-      await deps.api.saveCollector(g, want, !!have);
+      if (wantRs && rulesNow) {
+        await deps.api.saveBreaker(g, wantRs, !!haveRs);
+        log(run, deps.now(), "info", `${haveRs ? "Updated" : "Made"} Event Breaker ruleset ${String(wantRs.id)} in Worker Group ${g} (one event per item of ${spec.arrayField}${spec.timeField ? `, time from ${spec.timeField}` : ""}).`);
+      }
+      if (jobsNow)
+        await deps.api.saveCollector(g, want, !!have);
     }
     const after = await deps.api.versionStatus(g);
-    const ours = (after ? statusPaths(after) : []).filter((p) => p.startsWith(`groups/${g}/`) && isJobsFile(p) && (resumeCommit || !theirs.includes(p)));
-    log(run, deps.now(), "info", `${have ? "Updated" : "Saved"} Collector ${id} in Worker Group ${g} (${cfg.source.kind === "lake" ? `Cribl Lake dataset ${cfg.source.dataset}` : `S3 bucket ${cfg.source.bucket}${cfg.source.path ? `, path ${cfg.source.path}` : ""}, ${cfg.source.assumeRoleArn ? "assuming the role you gave" : "with the Workers' IAM role"}`}).`);
+    const ours = (after ? statusPaths(after) : []).filter((p) => p.startsWith(`groups/${g}/`) && mine(p) && (wroteBefore(p) || !theirs.includes(p)));
+    const leftAlone = (after ? statusPaths(after) : []).filter((p) => p.startsWith(`groups/${g}/`) && !ours.includes(p));
+    if (!resumeCommit && (!have || !sameCollector(have, want)))
+      log(run, deps.now(), "info", `${have ? "Updated" : "Saved"} Collector ${id} in Worker Group ${g} (${cfg.source.kind === "lake" ? `Cribl Lake dataset ${cfg.source.dataset}` : `S3 bucket ${cfg.source.bucket}${cfg.source.path ? `, path ${cfg.source.path}` : ""}, ${cfg.source.assumeRoleArn ? "assuming the role you gave" : "with the Workers' IAM role"}`}${collectorRulesets(cfg.source).length ? `, Event Breakers ${collectorRulesets(cfg.source).join(", ")}` : ""}).`);
     if (!ours.length) {
       ready(run, deps.now(), `Collector ${id} has nothing to commit in Worker Group ${g}; starting now.`);
       return true;
     }
-    const commit = await deps.api.commitFiles(g, ours, `Chunker: Collector ${id} for Stream Replay run ${run.config.name}`);
+    const commit = await deps.api.commitFiles(g, ours, `Chunker: ${writesJobs ? `Collector ${id}` : ""}${writesJobs && wantRs && writesRules ? " and " : ""}${wantRs && writesRules ? `Event Breaker ruleset ${String(wantRs.id)}` : ""} for Stream Replay run ${run.config.name}`);
     if (!commit) {
       ready(run, deps.now(), `Collector ${id} was already committed in Worker Group ${g}; starting now.`);
       return true;
@@ -8785,7 +8895,7 @@ async function setupCollect(run, deps) {
     delete s.error;
     delete s.errorSince;
     delete s.retries;
-    log(run, deps.now(), "info", `Committed ${shortFiles(ours, g)} and deployed Worker Group ${g} (${commit.slice(0, 7)}). The run starts once the group runs it.`);
+    log(run, deps.now(), "info", `Committed only ${shortFiles(ours, g)} and deployed Worker Group ${g} (${commit.slice(0, 7)}).${leftAlone.length ? ` Left ${leftAlone.length === 1 ? "1 other uncommitted file" : `${leftAlone.length} other uncommitted files`} in ${g} as ${leftAlone.length === 1 ? "it was" : "they were"} (${shortFiles(leftAlone.slice(0, 3), g)}${leftAlone.length > 3 ? ", \u2026" : ""}).` : ""} The run starts once the group runs it.`);
     return false;
   } catch (e) {
     if (!(e instanceof Refused) && isTransient(e)) {
@@ -10414,10 +10524,13 @@ function summarize(run) {
   };
 }
 function streamHoldOf(run) {
-  const hold = (run.streamSetup ?? []).flatMap((s) => s.state === "pending" && s.awaiting && run.status === "running" ? [{ group: s.group, awaiting: s.awaiting }] : []);
+  const hold2 = (run.streamSetup ?? []).flatMap((s) => s.state === "pending" && s.awaiting && run.status === "running" ? [{ group: s.group, awaiting: s.awaiting }] : []);
+  const c = run.collect;
+  if (c?.state === "pending" && c.hold && run.status === "running" && run.config.collect)
+    hold2.push({ group: run.config.collect.group, awaiting: c.holdFor ?? "commit" });
   const FIN = /* @__PURE__ */ new Set(["completed", "completed_with_errors", "failed", "canceled"]);
   const cleanup = FIN.has(run.status) ? [...new Set((run.streamSetup ?? []).filter((s) => s.cleanupUncommitted && s.cleanup === "completed").map((s) => s.group))] : [];
-  return { ...hold.length ? { streamHold: hold } : {}, ...cleanup.length ? { streamCleanup: cleanup } : {} };
+  return { ...hold2.length ? { streamHold: hold2 } : {}, ...cleanup.length ? { streamCleanup: cleanup } : {} };
 }
 var LATE_WAKE_PREFIX = "late.";
 var lateWakeId = (runId) => `${LATE_WAKE_PREFIX}${runId}`;
@@ -11379,6 +11492,8 @@ function waitingReason(run, now) {
     if (s.error)
       return s.error;
   }
+  if (run.collect?.state === "pending" && run.collect.hold)
+    return `On hold: ${run.collect.hold}`;
   const cleanup = (run.streamSetup ?? []).find((s) => s.cleanupUncommitted && s.cleanup === "completed");
   if (cleanup && run.status !== "running" && run.status !== "paused" && run.status !== "waiting_to_send")
     return `Cleanup: commit and deploy Worker Group ${cleanup.group} in Stream to make the cleanup live.`;
