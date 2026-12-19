@@ -6022,7 +6022,7 @@ async function launchChunks(run, deps) {
   if (waitsForEach(run.config)) {
     if (inFlight || run.chunks.some((c) => c.resume?.jobId))
       return;
-    if ((run.lastFinishedAt ?? 0) + pauseAfterEach(run.config) * 1e3 > now0)
+    if (!run.startNow && (run.lastFinishedAt ?? 0) + pauseAfterEach(run.config) * 1e3 > now0)
       return;
     limit = 1;
   }
@@ -6030,7 +6030,8 @@ async function launchChunks(run, deps) {
   if (!slots)
     return;
   const gapMs = (run.config.launchGapSeconds ?? 0) * 1e3;
-  slots = Math.min(slots, launchAllowance(gapMs, run.lastLaunchAt, now0));
+  if (!run.startNow)
+    slots = Math.min(slots, launchAllowance(gapMs, run.lastLaunchAt, now0));
   if (!slots)
     return;
   const batch = [];
@@ -6038,7 +6039,7 @@ async function launchChunks(run, deps) {
   for (const c of launchOrder(run.chunks, run.config.order)) {
     if (batch.length >= slots)
       break;
-    if (c.status !== "pending" || (c.notBefore ?? 0) > now0 || c.resume)
+    if (c.status !== "pending" || !run.startNow && (c.notBefore ?? 0) > now0 || c.resume)
       continue;
     if (deps.canSpend && !deps.canSpend(calls + (batch.length ? 1 : 4)))
       break;
@@ -6047,6 +6048,7 @@ async function launchChunks(run, deps) {
   }
   if (!batch.length)
     return;
+  delete run.startNow;
   const paged = run.config.splunk?.mode === "paged";
   const continuing = /* @__PURE__ */ new Set();
   for (const c of batch) {
@@ -11746,6 +11748,7 @@ async function applyCommand(input, cmd, deps) {
         break;
       run.status = "running";
       delete run.pausedAt;
+      run.startNow = true;
       const left = leafChunks(run.chunks).filter((c) => c.status === "pending").length;
       const at = pickUpPoint(run);
       const mark = run.pauses?.[run.pauses.length - 1];
@@ -12062,9 +12065,15 @@ function notifyKey2(t) {
   return JSON.stringify(t.map((x) => [x.id, x.type ?? "", normalizeRecipients(x.to)]));
 }
 function halveAll(run, chunks, now) {
-  for (const c of chunks)
-    if (c.status === "pending")
-      halveHeavy(run, c, now, "for this retry");
+  for (const c of chunks) {
+    if (c.status !== "pending")
+      continue;
+    if ((c.heavy ?? 0) < 2 && run.log.some((l) => l.chunkId === c.id && l.level !== "info" && isOutOfMemory(l.message))) {
+      c.heavy = 2;
+      c.heavyOom = true;
+    }
+    halveHeavy(run, c, now, "for this retry");
+  }
 }
 
 // shared/driver.ts

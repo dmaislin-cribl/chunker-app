@@ -5331,6 +5331,9 @@ function resetChunk(c) {
   if (c.skipTags?.length)
     c.resume = {};
 }
+function isOutOfMemory(reason) {
+  return /last few GCs|mark-compact|heap out of memory|javascript heap|out of memory|allocation failure|\bOOM\b/i.test(reason);
+}
 function halveHeavy(run, c, now, when = "before its next attempt") {
   if ((c.heavy ?? 0) < 2 || c.part)
     return false;
@@ -6835,11 +6838,14 @@ function rerunAdvice(run, chunkIds) {
   const a = rerunAdviceAt(run, chunkIds);
   if (!a.allowed)
     return a;
-  const halved = leafChunks(run.chunks).filter((c) => a.ids.includes(c.id) && c.status !== "completed" && (c.heavy ?? 0) >= 2 && !c.part && !!splitChunk(c, run.config.minChunkSeconds));
+  const halved = leafChunks(run.chunks).filter((c) => a.ids.includes(c.id) && c.status !== "completed" && wasTooHeavy(run, c) && !c.part && !!splitChunk(c, run.config.minChunkSeconds));
   if (!halved.length)
     return a;
   const names = halved.length === 1 ? `${halved[0].id} failed for being too heavy for Cribl Search, so it runs` : `${halved.length} of them failed for being too heavy for Cribl Search, so they run`;
   return { ...a, text: `${a.text} ${names} as two halves by time, each reading half the window.` };
+}
+function wasTooHeavy(run, c) {
+  return (c.heavy ?? 0) >= 2 || run.log.some((l) => l.chunkId === c.id && l.level !== "info" && isOutOfMemory(l.message));
 }
 function rerunAdviceAt(run, chunkIds) {
   const want = new Set(chunkIds);
@@ -7861,6 +7867,7 @@ async function applyCommand(input, cmd, deps2) {
         break;
       run.status = "running";
       delete run.pausedAt;
+      run.startNow = true;
       const left = leafChunks(run.chunks).filter((c) => c.status === "pending").length;
       const at = pickUpPoint(run);
       const mark = run.pauses?.[run.pauses.length - 1];
@@ -8177,9 +8184,15 @@ function notifyKey2(t2) {
   return JSON.stringify(t2.map((x) => [x.id, x.type ?? "", normalizeRecipients(x.to)]));
 }
 function halveAll(run, chunks, now) {
-  for (const c of chunks)
-    if (c.status === "pending")
-      halveHeavy(run, c, now, "for this retry");
+  for (const c of chunks) {
+    if (c.status !== "pending")
+      continue;
+    if ((c.heavy ?? 0) < 2 && run.log.some((l) => l.chunkId === c.id && l.level !== "info" && isOutOfMemory(l.message))) {
+      c.heavy = 2;
+      c.heavyOom = true;
+    }
+    halveHeavy(run, c, now, "for this retry");
+  }
 }
 
 // shared/commands.ts
