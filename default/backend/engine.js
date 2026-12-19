@@ -1562,6 +1562,7 @@ var DEFAULT_SETTINGS = {
   exportPauseSeconds: 10,
   // 60 until 1.3.80
   exportMaxEvents: 5e5,
+  runControl: "auto",
   // Search sharing: the same as DEFAULT_SHARING in shared/sharing.ts (tests/sharing.test.ts checks).
   sharingMode: "ask",
   sharingBusyAt: 1,
@@ -2332,6 +2333,8 @@ function jobError(item) {
   }).join(" ");
 }
 function toJobInfo(item) {
+  const owner = item.appOwner;
+  const appId = typeof item.appId === "string" && item.appId ? item.appId : typeof owner?.appId === "string" && owner.appId ? owner.appId : void 0;
   return {
     id: String(item.id ?? ""),
     query: String(item.query ?? ""),
@@ -2340,8 +2343,8 @@ function toJobInfo(item) {
     status: String(item.status ?? "unknown"),
     user: typeof item.user === "string" ? item.user : typeof item.userName === "string" ? item.userName : void 0,
     displayUser: typeof item.displayUsername === "string" && item.displayUsername !== "unknown" ? item.displayUsername : void 0,
-    appId: typeof item.appId === "string" ? item.appId : void 0,
-    appOwned: typeof item.appId === "string" && item.appId !== "" && item.user === item.appId,
+    appId,
+    appOwned: !!appId && item.user === appId,
     created: ms(item.timeCreated),
     started: ms(item.timeStarted),
     completed: ms(item.timeCompleted),
@@ -7417,6 +7420,36 @@ async function countResumes(run, deps) {
   }
 }
 
+// shared/searchKinds.ts
+var STALE_MS = 6 * 60 * 6e4;
+
+// shared/runControl.ts
+function controlMode(cfg) {
+  return cfg.control ?? (cfg.tuneConcurrency ? "auto" : "manual");
+}
+function effectiveSharing(cfg, s) {
+  if (!s || cfg.control !== "manual" || s.mode === "off" || s.mode === "advise")
+    return s;
+  return { ...s, mode: "advise" };
+}
+function setControl(run, mode, now) {
+  const was = controlMode(run.config);
+  run.config.control = mode;
+  if (mode === was)
+    return void 0;
+  if (mode === "auto") {
+    run.config.tuneConcurrency = true;
+    const at = Math.max(1, Math.min(run.config.concurrency, run.flow?.limit ?? run.config.concurrency));
+    run.flow = { limit: at, since: now, movedAtStart: movedEvents(run), rates: {} };
+    return `Auto: the app now sets parallel searches (up to ${run.config.concurrency}) and slows down for other searches by itself, starting from ${at} at a time.`;
+  }
+  run.config.tuneConcurrency = false;
+  delete run.flow;
+  if (run.sharing?.state && run.sharing.state !== "normal")
+    delete run.sharing;
+  return `Manual: ${run.config.concurrency} at a time, as set; the app only suggests changes (Cribl throttling, dropped searches and Stream backing up still slow it down).`;
+}
+
 // shared/engine/sharing.ts
 function sharingApplies(run, s) {
   return !!s && s.mode !== "off" && !run.config.noSharing && run.config.delivery !== "collect";
@@ -7436,7 +7469,7 @@ async function readOthers(run, deps) {
   }
 }
 async function shareSearches(run, deps) {
-  const s = deps.sharing;
+  const s = effectiveSharing(run.config, deps.sharing);
   const now = deps.now();
   if (!sharingApplies(run, s) || !run.chunks.some((c) => c.status === "pending")) {
     if (run.sharing && run.sharing.state !== "normal")
@@ -11719,6 +11752,11 @@ async function applyCommand(input, cmd, deps) {
       }
       if (parts.length)
         log(run, now, "info", `Changed by ${cmd.by ?? "user"}: ${parts.join("; ")}. Finished and running chunks are unchanged.`);
+      if (cmd.control === "auto" || cmd.control === "manual") {
+        const said = setControl(run, cmd.control, now);
+        if (said)
+          log(run, now, "info", `${said} (changed by ${cmd.by ?? "user"})`);
+      }
       break;
     }
     case "retry": {

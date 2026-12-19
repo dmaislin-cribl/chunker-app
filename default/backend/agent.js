@@ -1494,6 +1494,7 @@ var DEFAULT_SETTINGS = {
   exportPauseSeconds: 10,
   // 60 until 1.3.80
   exportMaxEvents: 5e5,
+  runControl: "auto",
   // Search sharing: the same as DEFAULT_SHARING in shared/sharing.ts (tests/sharing.test.ts checks).
   sharingMode: "ask",
   sharingBusyAt: 1,
@@ -2325,6 +2326,8 @@ function jobError(item) {
   }).join(" ");
 }
 function toJobInfo(item) {
+  const owner = item.appOwner;
+  const appId = typeof item.appId === "string" && item.appId ? item.appId : typeof owner?.appId === "string" && owner.appId ? owner.appId : void 0;
   return {
     id: String(item.id ?? ""),
     query: String(item.query ?? ""),
@@ -2333,8 +2336,8 @@ function toJobInfo(item) {
     status: String(item.status ?? "unknown"),
     user: typeof item.user === "string" ? item.user : typeof item.userName === "string" ? item.userName : void 0,
     displayUser: typeof item.displayUsername === "string" && item.displayUsername !== "unknown" ? item.displayUsername : void 0,
-    appId: typeof item.appId === "string" ? item.appId : void 0,
-    appOwned: typeof item.appId === "string" && item.appId !== "" && item.user === item.appId,
+    appId,
+    appOwned: !!appId && item.user === appId,
     created: ms(item.timeCreated),
     started: ms(item.timeStarted),
     completed: ms(item.timeCompleted),
@@ -3923,83 +3926,6 @@ function filePaths(nodes, prefix = "") {
   });
 }
 
-// shared/sharing.ts
-var SHARING_CHECK_MS = 2 * 6e4;
-var DECLINE_MS = 60 * 6e4;
-var STALE_SEARCH_MS = 6 * 60 * 6e4;
-function answer(sh, a, now) {
-  if (!sh)
-    return void 0;
-  const pend = sh.ask ?? sh.advice;
-  if (a === "apply") {
-    if (!pend)
-      return void 0;
-    const next2 = { state: pend.state, since: now, ...pend.limit !== void 0 ? { limit: pend.limit } : {}, why: pend.why, ...sh.others ? { others: sh.others } : {}, ...sh.peers !== void 0 ? { peers: sh.peers, share: sh.share } : {} };
-    return { sharing: next2, log: { level: "info", message: `Search sharing, applied by request: ${pend.why}` } };
-  }
-  const next = { ...sh, declinedUntil: now + DECLINE_MS };
-  delete next.ask;
-  delete next.advice;
-  delete next.relaxSince;
-  if (a === "full") {
-    next.state = "normal";
-    next.since = now;
-    delete next.limit;
-    delete next.why;
-    return { sharing: next, log: { level: "info", message: "Search sharing: keeping full speed for an hour by request, whatever else is searching." } };
-  }
-  return { sharing: next, log: { level: "info", message: "Search sharing: Not now. The run keeps its speed for an hour; after that it may ask again." } };
-}
-function sharingText(sh) {
-  if (!sh)
-    return void 0;
-  if (sh.state === "paused")
-    return "Paused for other searches";
-  if (sh.state === "lowered")
-    return `Slowed for other searches (${sh.limit ?? 1} at a time)`;
-  if (sh.ask)
-    return "Asking to make room for other searches";
-  if (sh.share !== void 0 && sh.peers)
-    return `Sharing with ${sh.peers} other ${sh.peers === 1 ? "run" : "runs"} (${sh.share} at a time)`;
-  return void 0;
-}
-
-// shared/chunkLimit.ts
-var MAX_CHUNKS_CAP = 5e3;
-var DEFAULT_HISTORY_MARGIN = 10;
-var fmt = (n3) => n3.toLocaleString("en-US");
-function chunkLimit(s) {
-  const jobs = s.criblHistoryMaxJobs && s.criblHistoryMaxJobs > 0 ? Math.floor(s.criblHistoryMaxJobs) : void 0;
-  const margin = Math.min(90, Math.max(0, s.historyMarginPct ?? DEFAULT_HISTORY_MARGIN));
-  if ((s.maxChunksMode ?? "history") === "history" && jobs) {
-    const raw = Math.max(1, Math.floor(jobs * (100 - margin) / 100));
-    const max2 = Math.min(MAX_CHUNKS_CAP, raw);
-    const capped = raw > MAX_CHUNKS_CAP ? `, and never more than ${fmt(MAX_CHUNKS_CAP)}` : "";
-    return { max: max2, historyJobs: jobs, why: `${margin}% under Cribl Search's Search history job limit of ${fmt(jobs)}${capped}, so a run doesn't push its own or anyone else's jobs out of Search history` };
-  }
-  const fixed = Math.min(MAX_CHUNKS_CAP, Math.max(1, Math.floor(s.maxChunks)));
-  const over = jobs && fixed > jobs ? `; that is more than Cribl Search's Search history job limit of ${fmt(jobs)}, so a run that long pushes its first jobs out of Search history` : "";
-  return { max: fixed, ...jobs ? { historyJobs: jobs } : {}, why: (s.maxChunksMode ?? "history") === "history" ? `Settings' maximum: Cribl Search's Search history job limit couldn't be read` : `the fixed maximum in Settings${over}` };
-}
-var maxChunksOf = (s) => chunkLimit(s).max;
-var chunkLimitText = (s) => {
-  const l = chunkLimit(s);
-  return `${fmt(l.max)} allowed per run (${l.why})`;
-};
-var TOO_MANY_CHUNKS = /chunks, more than the [\d,]+ allowed per run/;
-
-// shared/searchLoad.ts
-var LOAD_CHECK_MS = 2 * 6e4;
-var plural = (n3, one, many = `${one}es`) => `${n3.toLocaleString("en-US")} ${n3 === 1 ? one : many}`;
-function loadText(load, concurrency) {
-  const parts = [`${plural(load.queued, "search")} of this run ${load.queued === 1 ? "is" : "are"} waiting in the Cribl Search queue instead of running, so ${load.queued === 1 ? "it holds a slot" : "they hold slots"} of the run's ${concurrency} at a time without doing work.`];
-  if (load.outside !== void 0) {
-    parts.push(load.outside ? `Cribl Search is also running ${plural(load.outside, "other search", "other searches")} from outside this app${load.users?.length ? ` (${load.users.join(", ")})` : ""}${load.outsideQueued ? `, ${load.outsideQueued.toLocaleString("en-US")} of them queued too` : ""}${load.app ? `, and ${plural(load.app, "search", "searches")} from other runs of this app` : ""}.` : load.app ? `Other runs of this app have ${plural(load.app, "search", "searches")} going; nothing else visible to the app is running.` : "No other unfinished searches are visible to the app, so the queue is probably this run alone: its parallel searches at a time is above what your Usage Group allows.");
-  }
-  parts.push("To get going again: lower Parallel searches at a time (running searches are not interrupted), pause the run until the other searches finish, or wait; the queued searches start as slots free up.");
-  return parts.join(" ");
-}
-
 // shared/chunking.ts
 function chunkLabel(amount, unit) {
   const singular = unit.slice(0, -1);
@@ -4064,6 +3990,292 @@ function replanUnstarted(chunks, size, prefix) {
       added.push({ ...c, id: nextId() });
   const out = [...chunks.filter((c) => !drop.has(c.id)), ...added].sort((a, b) => a.earliest - b.earliest || (a.status === "split" ? -1 : 0));
   return { chunks: out, removed: drop.size, added: added.length };
+}
+
+// shared/schema.ts
+function splitStages(query) {
+  const stages = [];
+  let depth = 0;
+  let quote;
+  let start = 0;
+  for (let i = 0; i < query.length; i++) {
+    const ch = query[i];
+    if (quote) {
+      if (ch === "\\")
+        i++;
+      else if (ch === quote)
+        quote = void 0;
+    } else if (ch === '"' || ch === "'")
+      quote = ch;
+    else if (ch === "(" || ch === "[" || ch === "{")
+      depth++;
+    else if (ch === ")" || ch === "]" || ch === "}")
+      depth = Math.max(0, depth - 1);
+    else if (ch === "|" && depth === 0) {
+      stages.push(query.slice(start, i).trim());
+      start = i + 1;
+    }
+  }
+  stages.push(query.slice(start).trim());
+  return stages;
+}
+var REF = String.raw`(?:\[\s*"(?:[^"\\]|\\.)*"\s*\]|[A-Za-z_][A-Za-z0-9_.]*)`;
+var DS_EQ = String.raw`dataset\s*==\s*("(?:[^"\\]|\\.)*")`;
+var CASE_ITEM = new RegExp(String.raw`^(${REF})\s*=\s*case\(\s*((?:${DS_EQ}\s*,\s*${REF}\s*,\s*)+)dynamic\(null\)\s*\)$`, "i");
+var IFF_ITEM = new RegExp(String.raw`^(${REF})\s*=\s*iff\(\s*((?:${DS_EQ}\s*(?:or\s+)?)+)\s*,\s*(${REF})\s*,\s*dynamic\(null\)\s*\)$`, "i");
+var COPY_ITEM = new RegExp(String.raw`^(${REF})\s*=\s*(${REF})$`);
+
+// shared/jobs.ts
+var WRITE_STAGE = /^\s*(export|send)\b/i;
+function readOnlyQuery(query) {
+  const stages = splitStages(query);
+  const removed = stages.filter((s, i) => i > 0 && WRITE_STAGE.test(s)).map((s) => s.trim());
+  const kept = stages.filter((s, i) => i === 0 || !WRITE_STAGE.test(s)).map((s) => s.trim());
+  return { query: kept.join(" | "), removed };
+}
+var APP_JOBS_SCAN = 600;
+var APP_JOBS_SCAN_PAGE = 100;
+function appJobs(scanned, tracked, trackedFound, appId) {
+  const ids = new Set(Array.isArray(appId) ? appId : [appId]);
+  const byId = /* @__PURE__ */ new Map();
+  for (const j of scanned)
+    if (j.appId && ids.has(j.appId))
+      byId.set(j.id, j);
+  const found = new Map([...scanned, ...trackedFound].map((j) => [j.id, j]));
+  for (const t2 of tracked) {
+    if (byId.has(t2.id))
+      continue;
+    byId.set(t2.id, found.get(t2.id) ?? { id: t2.id, query: t2.query, status: "expired", appOwned: false, created: t2.at, raw: {} });
+  }
+  return [...byId.values()].sort((a, b) => (b.created ?? b.started ?? 0) - (a.created ?? a.started ?? 0));
+}
+function appIdsOf(platformId, fallback = "chunker") {
+  return [.../* @__PURE__ */ new Set([platformId ?? fallback, (platformId ?? fallback).replace(/^__dev__/, ""), fallback])];
+}
+
+// shared/optimize.ts
+var CENTRALIZING = /* @__PURE__ */ new Set(["sort", "order", "top", "summarize", "join", "limit", "take", "dedup", "distinct", "timestats", "count", "union"]);
+function centralizingStages(query) {
+  return [...new Set(splitPipes(query.trim()).slice(1).map(opOf).filter((o) => CENTRALIZING.has(o)))];
+}
+function splitPipes(query) {
+  const out = [];
+  let cur = "";
+  let quote;
+  let depth = 0;
+  for (let i = 0; i < query.length; i++) {
+    const ch = query[i];
+    if (quote) {
+      cur += ch;
+      if (ch === "\\") {
+        cur += query[++i] ?? "";
+      } else if (ch === quote)
+        quote = void 0;
+      continue;
+    }
+    if (ch === '"' || ch === "'" || ch === "`")
+      quote = ch;
+    else if (ch === "(" || ch === "[" || ch === "{")
+      depth++;
+    else if (ch === ")" || ch === "]" || ch === "}")
+      depth = Math.max(0, depth - 1);
+    if (ch === "|" && depth === 0) {
+      out.push(cur.trim());
+      cur = "";
+      continue;
+    }
+    cur += ch;
+  }
+  out.push(cur.trim());
+  return out;
+}
+var opOf = (stage) => stage.match(/^([a-z][a-z-]*)/i)?.[1]?.toLowerCase() ?? "";
+
+// shared/flow.ts
+var DEFAULT_STALL_MINUTES = 15;
+var DEFAULT_LAUNCH_GAP_SECONDS = 10;
+var FLOW_MIN_WINDOW_MS = 5 * 6e4;
+var FLOW_MAX_WINDOW_MS = 30 * 6e4;
+var FLOW_HOLD_MS = 15 * 6e4;
+var PROGRESS_FIRST_MS = 2 * 6e4;
+function movedEvents(run) {
+  return leafChunks(run.chunks).reduce((n3, c) => n3 + (c.status === "completed" ? c.eventCount ?? c.sentCount ?? 0 : 0), 0);
+}
+
+// shared/sharing.ts
+var SHARING_CHECK_MS = 2 * 6e4;
+var DECLINE_MS = 60 * 6e4;
+var STALE_SEARCH_MS = 6 * 60 * 6e4;
+function sharingLimit(sh) {
+  if (!sh)
+    return Infinity;
+  const own = sh.state === "paused" ? 0 : sh.state === "lowered" ? sh.limit ?? 1 : Infinity;
+  return Math.min(own, sh.share ?? Infinity);
+}
+function answer(sh, a, now) {
+  if (!sh)
+    return void 0;
+  const pend = sh.ask ?? sh.advice;
+  if (a === "apply") {
+    if (!pend)
+      return void 0;
+    const next2 = { state: pend.state, since: now, ...pend.limit !== void 0 ? { limit: pend.limit } : {}, why: pend.why, ...sh.others ? { others: sh.others } : {}, ...sh.peers !== void 0 ? { peers: sh.peers, share: sh.share } : {} };
+    return { sharing: next2, log: { level: "info", message: `Search sharing, applied by request: ${pend.why}` } };
+  }
+  const next = { ...sh, declinedUntil: now + DECLINE_MS };
+  delete next.ask;
+  delete next.advice;
+  delete next.relaxSince;
+  if (a === "full") {
+    next.state = "normal";
+    next.since = now;
+    delete next.limit;
+    delete next.why;
+    return { sharing: next, log: { level: "info", message: "Search sharing: keeping full speed for an hour by request, whatever else is searching." } };
+  }
+  return { sharing: next, log: { level: "info", message: "Search sharing: Not now. The run keeps its speed for an hour; after that it may ask again." } };
+}
+function sharingText(sh) {
+  if (!sh)
+    return void 0;
+  if (sh.state === "paused")
+    return "Paused for other searches";
+  if (sh.state === "lowered")
+    return `Slowed for other searches (${sh.limit ?? 1} at a time)`;
+  if (sh.ask)
+    return "Asking to make room for other searches";
+  if (sh.share !== void 0 && sh.peers)
+    return `Sharing with ${sh.peers} other ${sh.peers === 1 ? "run" : "runs"} (${sh.share} at a time)`;
+  return void 0;
+}
+
+// shared/searchKinds.ts
+var STALE_MS = 6 * 60 * 6e4;
+function mixWords(m) {
+  const parts = m.kinds.filter((k) => k.kind !== "this").sort((a, b) => b.running + b.queued - (a.running + a.queued)).map((k) => {
+    const n3 = k.running + k.queued;
+    const noun = {
+      this: ["search", "searches"],
+      chunker: ["other Chunker search", "other Chunker searches"],
+      adhoc: ["ad hoc search", "ad hoc searches"],
+      scheduled: ["scheduled search", "scheduled searches"],
+      dashboard: ["dashboard search", "dashboard searches"],
+      notebook: ["notebook search", "notebook searches"],
+      agentic: ["agent search", "agent searches"],
+      api: ["API or MCP search", "API or MCP searches"],
+      app: ["search from another app", "searches from other apps"]
+    };
+    return `${n3.toLocaleString("en-US")} ${noun[k.kind][n3 === 1 ? 0 : 1]}`;
+  });
+  if (!parts.length)
+    return "nothing else";
+  return parts.length === 1 ? parts[0] : `${parts.slice(0, -1).join(", ")} and ${parts[parts.length - 1]}`;
+}
+
+// shared/pacing.ts
+function waitsForEach(config) {
+  return config.waitForEach ?? config.delivery === "export";
+}
+
+// shared/runControl.ts
+function controlMode(cfg) {
+  return cfg.control ?? (cfg.tuneConcurrency ? "auto" : "manual");
+}
+function setControl(run, mode, now) {
+  const was = controlMode(run.config);
+  run.config.control = mode;
+  if (mode === was)
+    return void 0;
+  if (mode === "auto") {
+    run.config.tuneConcurrency = true;
+    const at = Math.max(1, Math.min(run.config.concurrency, run.flow?.limit ?? run.config.concurrency));
+    run.flow = { limit: at, since: now, movedAtStart: movedEvents(run), rates: {} };
+    return `Auto: the app now sets parallel searches (up to ${run.config.concurrency}) and slows down for other searches by itself, starting from ${at} at a time.`;
+  }
+  run.config.tuneConcurrency = false;
+  delete run.flow;
+  if (run.sharing?.state && run.sharing.state !== "normal")
+    delete run.sharing;
+  return `Manual: ${run.config.concurrency} at a time, as set; the app only suggests changes (Cribl throttling, dropped searches and Stream backing up still slow it down).`;
+}
+function runSpeed(run, mix, room) {
+  const cfg = run.config;
+  const mode = controlMode(cfg);
+  const set = cfg.concurrency;
+  const reasons = [];
+  const add = (what, limit2, text2) => {
+    if (limit2 !== void 0 && Number.isFinite(limit2) && limit2 < set)
+      reasons.push({ what, limit: Math.max(0, limit2), text: text2 });
+  };
+  if (cfg.delivery !== "collect" && run.searchCap?.limit)
+    add("cap", run.searchCap.limit, `Cribl Search allows ${run.searchCap.limit} at once${run.searchCap.setBy ? ` (${run.searchCap.setBy})` : ""}`);
+  if (run.throttle)
+    add("throttle", run.throttle.limit, cfg.delivery === "collect" ? "Stream refused new Collector jobs, so the app eased off" : "Cribl Search throttled new searches, so the app eased off (it adds one back every two minutes)");
+  if (run.flow)
+    add("tuning", run.flow.limit, `Auto is measuring ${run.flow.limit} at a time to find the fastest number`);
+  if (run.stream?.limit !== void 0)
+    add("stream", run.stream.limit, "Stream is backing up");
+  const sh = sharingLimit(run.sharing);
+  if (run.sharing && Number.isFinite(sh))
+    add("sharing", sh, run.sharing.why ?? (sh === 0 ? "Paused for other searches" : "Making room for other searches"));
+  if (waitsForEach(cfg))
+    add("wait", 1, `Pacing waits for each chunk${cfg.pauseSeconds ? `, then ${cfg.pauseSeconds} s` : ""}`);
+  reasons.sort((a, b) => a.limit - b.limit);
+  const limit = reasons.length ? reasons[0].limit : set;
+  const running = run.chunks.filter((c) => c.status === "running" || c.status === "launching").length;
+  const others = mix && mix.others ? `; ${mixWords(mix)} ${mix.others === 1 ? "is" : "are"} searching too${mix.othersQueued ? `, ${mix.othersQueued} queued` : ""}` : "";
+  let text;
+  if (run.status === "paused")
+    text = "Paused: nothing new starts until Resume. Running searches finish.";
+  else if (run.status !== "running")
+    text = "The run is not running.";
+  else if (!run.chunks.some((c) => c.status === "pending"))
+    text = `No chunks left to start; ${running} still running.`;
+  else if (limit < set)
+    text = `Up to ${limit} of ${set} at once: ${reasons[0].text}${others}.`;
+  else {
+    const free = room?.available;
+    const quiet = !mix || mix.others === 0;
+    const headroom = free !== void 0 && free > 0 && quiet ? mode === "auto" ? ` Cribl Search has ${free} free: raise Parallel searches to let Auto go higher.` : ` Cribl Search has ${free} free, so you could raise it.` : "";
+    text = `Up to ${set} at once, as set${others}.${headroom}`;
+  }
+  return { mode, set, limit, running, reasons, text };
+}
+
+// shared/chunkLimit.ts
+var MAX_CHUNKS_CAP = 5e3;
+var DEFAULT_HISTORY_MARGIN = 10;
+var fmt = (n3) => n3.toLocaleString("en-US");
+function chunkLimit(s) {
+  const jobs = s.criblHistoryMaxJobs && s.criblHistoryMaxJobs > 0 ? Math.floor(s.criblHistoryMaxJobs) : void 0;
+  const margin = Math.min(90, Math.max(0, s.historyMarginPct ?? DEFAULT_HISTORY_MARGIN));
+  if ((s.maxChunksMode ?? "history") === "history" && jobs) {
+    const raw = Math.max(1, Math.floor(jobs * (100 - margin) / 100));
+    const max2 = Math.min(MAX_CHUNKS_CAP, raw);
+    const capped = raw > MAX_CHUNKS_CAP ? `, and never more than ${fmt(MAX_CHUNKS_CAP)}` : "";
+    return { max: max2, historyJobs: jobs, why: `${margin}% under Cribl Search's Search history job limit of ${fmt(jobs)}${capped}, so a run doesn't push its own or anyone else's jobs out of Search history` };
+  }
+  const fixed = Math.min(MAX_CHUNKS_CAP, Math.max(1, Math.floor(s.maxChunks)));
+  const over = jobs && fixed > jobs ? `; that is more than Cribl Search's Search history job limit of ${fmt(jobs)}, so a run that long pushes its first jobs out of Search history` : "";
+  return { max: fixed, ...jobs ? { historyJobs: jobs } : {}, why: (s.maxChunksMode ?? "history") === "history" ? `Settings' maximum: Cribl Search's Search history job limit couldn't be read` : `the fixed maximum in Settings${over}` };
+}
+var maxChunksOf = (s) => chunkLimit(s).max;
+var chunkLimitText = (s) => {
+  const l = chunkLimit(s);
+  return `${fmt(l.max)} allowed per run (${l.why})`;
+};
+var TOO_MANY_CHUNKS = /chunks, more than the [\d,]+ allowed per run/;
+
+// shared/searchLoad.ts
+var LOAD_CHECK_MS = 2 * 6e4;
+var plural = (n3, one, many = `${one}es`) => `${n3.toLocaleString("en-US")} ${n3 === 1 ? one : many}`;
+function loadText(load, concurrency) {
+  const parts = [`${plural(load.queued, "search")} of this run ${load.queued === 1 ? "is" : "are"} waiting in the Cribl Search queue instead of running, so ${load.queued === 1 ? "it holds a slot" : "they hold slots"} of the run's ${concurrency} at a time without doing work.`];
+  if (load.outside !== void 0) {
+    parts.push(load.outside ? `Cribl Search is also running ${plural(load.outside, "other search", "other searches")} from outside this app${load.users?.length ? ` (${load.users.join(", ")})` : ""}${load.outsideQueued ? `, ${load.outsideQueued.toLocaleString("en-US")} of them queued too` : ""}${load.app ? `, and ${plural(load.app, "search", "searches")} from other runs of this app` : ""}.` : load.app ? `Other runs of this app have ${plural(load.app, "search", "searches")} going; nothing else visible to the app is running.` : "No other unfinished searches are visible to the app, so the queue is probably this run alone: its parallel searches at a time is above what your Usage Group allows.");
+  }
+  parts.push("To get going again: lower Parallel searches at a time (running searches are not interrupted), pause the run until the other searches finish, or wait; the queued searches start as slots free up.");
+  return parts.join(" ");
 }
 
 // shared/streamRouting.ts
@@ -4993,11 +5205,6 @@ function retrySafe(run) {
   return run.config.delivery === "export" && !!run.config.export?.tag;
 }
 
-// shared/pacing.ts
-function waitsForEach(config) {
-  return config.waitForEach ?? config.delivery === "export";
-}
-
 // shared/pickUp.ts
 function stoppedChunks(run) {
   return leafChunks(run.chunks).filter((c) => c.status === "canceled" && c.stoppedMidway !== void 0);
@@ -5049,113 +5256,6 @@ function confirmSummary(c) {
   const never = c.targets.map((t2) => t2.id).filter((id) => !sent.includes(id) && !off.includes(id));
   return { state: "problem", text: [off.length ? `${off.join(", ")} turned off in Cribl` : "", never.length ? `not sent to ${never.join(", ")}` : "", sent.length ? `sent to ${sent.join(", ")}` : ""].filter(Boolean).join("; ") };
 }
-
-// shared/schema.ts
-function splitStages(query) {
-  const stages = [];
-  let depth = 0;
-  let quote;
-  let start = 0;
-  for (let i = 0; i < query.length; i++) {
-    const ch = query[i];
-    if (quote) {
-      if (ch === "\\")
-        i++;
-      else if (ch === quote)
-        quote = void 0;
-    } else if (ch === '"' || ch === "'")
-      quote = ch;
-    else if (ch === "(" || ch === "[" || ch === "{")
-      depth++;
-    else if (ch === ")" || ch === "]" || ch === "}")
-      depth = Math.max(0, depth - 1);
-    else if (ch === "|" && depth === 0) {
-      stages.push(query.slice(start, i).trim());
-      start = i + 1;
-    }
-  }
-  stages.push(query.slice(start).trim());
-  return stages;
-}
-var REF = String.raw`(?:\[\s*"(?:[^"\\]|\\.)*"\s*\]|[A-Za-z_][A-Za-z0-9_.]*)`;
-var DS_EQ = String.raw`dataset\s*==\s*("(?:[^"\\]|\\.)*")`;
-var CASE_ITEM = new RegExp(String.raw`^(${REF})\s*=\s*case\(\s*((?:${DS_EQ}\s*,\s*${REF}\s*,\s*)+)dynamic\(null\)\s*\)$`, "i");
-var IFF_ITEM = new RegExp(String.raw`^(${REF})\s*=\s*iff\(\s*((?:${DS_EQ}\s*(?:or\s+)?)+)\s*,\s*(${REF})\s*,\s*dynamic\(null\)\s*\)$`, "i");
-var COPY_ITEM = new RegExp(String.raw`^(${REF})\s*=\s*(${REF})$`);
-
-// shared/jobs.ts
-var WRITE_STAGE = /^\s*(export|send)\b/i;
-function readOnlyQuery(query) {
-  const stages = splitStages(query);
-  const removed = stages.filter((s, i) => i > 0 && WRITE_STAGE.test(s)).map((s) => s.trim());
-  const kept = stages.filter((s, i) => i === 0 || !WRITE_STAGE.test(s)).map((s) => s.trim());
-  return { query: kept.join(" | "), removed };
-}
-var APP_JOBS_SCAN = 600;
-var APP_JOBS_SCAN_PAGE = 100;
-function appJobs(scanned, tracked, trackedFound, appId) {
-  const ids = new Set(Array.isArray(appId) ? appId : [appId]);
-  const byId = /* @__PURE__ */ new Map();
-  for (const j of scanned)
-    if (j.appId && ids.has(j.appId))
-      byId.set(j.id, j);
-  const found = new Map([...scanned, ...trackedFound].map((j) => [j.id, j]));
-  for (const t2 of tracked) {
-    if (byId.has(t2.id))
-      continue;
-    byId.set(t2.id, found.get(t2.id) ?? { id: t2.id, query: t2.query, status: "expired", appOwned: false, created: t2.at, raw: {} });
-  }
-  return [...byId.values()].sort((a, b) => (b.created ?? b.started ?? 0) - (a.created ?? a.started ?? 0));
-}
-function appIdsOf(platformId, fallback = "chunker") {
-  return [.../* @__PURE__ */ new Set([platformId ?? fallback, (platformId ?? fallback).replace(/^__dev__/, ""), fallback])];
-}
-
-// shared/optimize.ts
-var CENTRALIZING = /* @__PURE__ */ new Set(["sort", "order", "top", "summarize", "join", "limit", "take", "dedup", "distinct", "timestats", "count", "union"]);
-function centralizingStages(query) {
-  return [...new Set(splitPipes(query.trim()).slice(1).map(opOf).filter((o) => CENTRALIZING.has(o)))];
-}
-function splitPipes(query) {
-  const out = [];
-  let cur = "";
-  let quote;
-  let depth = 0;
-  for (let i = 0; i < query.length; i++) {
-    const ch = query[i];
-    if (quote) {
-      cur += ch;
-      if (ch === "\\") {
-        cur += query[++i] ?? "";
-      } else if (ch === quote)
-        quote = void 0;
-      continue;
-    }
-    if (ch === '"' || ch === "'" || ch === "`")
-      quote = ch;
-    else if (ch === "(" || ch === "[" || ch === "{")
-      depth++;
-    else if (ch === ")" || ch === "]" || ch === "}")
-      depth = Math.max(0, depth - 1);
-    if (ch === "|" && depth === 0) {
-      out.push(cur.trim());
-      cur = "";
-      continue;
-    }
-    cur += ch;
-  }
-  out.push(cur.trim());
-  return out;
-}
-var opOf = (stage) => stage.match(/^([a-z][a-z-]*)/i)?.[1]?.toLowerCase() ?? "";
-
-// shared/flow.ts
-var DEFAULT_STALL_MINUTES = 15;
-var DEFAULT_LAUNCH_GAP_SECONDS = 10;
-var FLOW_MIN_WINDOW_MS = 5 * 6e4;
-var FLOW_MAX_WINDOW_MS = 30 * 6e4;
-var FLOW_HOLD_MS = 15 * 6e4;
-var PROGRESS_FIRST_MS = 2 * 6e4;
 
 // shared/engine/core.ts
 var LAUNCH_GRACE_MS = 2 * 6e4;
@@ -7765,6 +7865,11 @@ async function applyCommand(input, cmd, deps2) {
       }
       if (parts.length)
         log(run, now, "info", `Changed by ${cmd.by ?? "user"}: ${parts.join("; ")}. Finished and running chunks are unchanged.`);
+      if (cmd.control === "auto" || cmd.control === "manual") {
+        const said = setControl(run, cmd.control, now);
+        if (said)
+          log(run, now, "info", `${said} (changed by ${cmd.by ?? "user"})`);
+      }
       break;
     }
     case "retry": {
@@ -11341,6 +11446,9 @@ var AGENT_TOOLS = [
         startsAt: run.startAt && run.startAt > now ? new Date(run.startAt).toISOString() : void 0,
         throttled: run.throttle ? `Launching at most ${run.throttle.limit} at a time after Cribl throttled searches.` : void 0,
         searchQueue: run.load?.noticedAt ? loadText(run.load, run.config.concurrency) : void 0,
+        // 1.3.98: who sets the speed and why it is what it is (the run page's Controls panel says the same).
+        control: controlMode(run.config),
+        speed: runSpeed(run).text,
         searchSharing: run.sharing && (run.sharing.state !== "normal" || run.sharing.ask || run.sharing.advice || run.sharing.share !== void 0) ? [sharingText(run.sharing), run.sharing.why, (run.sharing.ask ?? run.sharing.advice)?.why].filter(Boolean).join(" ") : void 0,
         throughputTuning: run.flow ? `Running ${run.flow.limit} of up to ${run.config.concurrency} parallel searches at a time${run.flow.holdUntil ? " (held after more chunks stopped helping)" : ""}. Events per minute measured: ${Object.entries(run.flow.rates).map(([l, r]) => `${l} at a time ${Math.round(r)}`).join(", ") || "none yet"}.` : void 0,
         stalledChunks: run.chunks.filter((c) => c.stalls).length || void 0,
@@ -11412,7 +11520,7 @@ var AGENT_TOOLS = [
   {
     name: "stream_capacity",
     title: "Check a Worker Group's capacity for a replay",
-    description: "A Worker Group's size (Workers, Worker Processes, ARM or x86, Cribl-managed), capacity (managed: its size's ingest; hybrid: 480 GB/day in+out per ARM process, 200 per x86), last 15 minutes of load and Destination health. With bytes (plan_run's streamBytes) and seconds: fits, tight (over 70%) or over, a suggested concurrency and, managed, nextSize. Read-only. Runs to Stream also slow down while the group backs up (streamPressure).",
+    description: "A Worker Group's size (Workers, Worker Processes, ARM or x86, Cribl-managed), capacity (managed: its size's ingest; hybrid: 480 GB/day in+out per ARM process, 200 per x86), last 15 minutes of load and Destination health. With bytes (plan_run's streamBytes) and seconds: fits, tight (over 70%) or over, a suggested concurrency and, managed, nextSize. Read-only. Runs slow while it backs up (streamPressure).",
     readOnly: true,
     inputSchema: {
       type: "object",
@@ -11572,7 +11680,7 @@ var AGENT_TOOLS = [
   {
     name: "start_from_template",
     title: "Start a run from a template",
-    description: "Start a run with a saved template's settings (list_templates). The range defaults to the template's saved length ending at the last whole hour; give earliest/latest (ISO, epoch seconds or -30d) for another. Same checks as start_run: approve, acknowledgeOverlap and acknowledgeSecrets when asked; splitParts when it needs more chunks than one run allows.",
+    description: "Start a run with a saved template's settings (list_templates). The range defaults to the template's saved length ending at the last whole hour; or give earliest/latest. Same checks as start_run: approve, acknowledgeOverlap and acknowledgeSecrets when asked; splitParts when it needs more chunks than one run allows.",
     readOnly: false,
     inputSchema: {
       type: "object",
@@ -11648,7 +11756,7 @@ var AGENT_TOOLS = [
   {
     name: "create_notification_target",
     title: "Create a Cribl notification target",
-    description: "Create a Slack, Webhook, PagerDuty, Amazon SNS or Email (smtp) notification target in Cribl, for run alerts (spec.alertTargets) and Cribl Search alerts. Shared across the org; never edited or deleted. Fields: slack {url}; webhook {url, method, format json_array|ndjson, authType none|basic|token, username, password, token}; pager_duty {routingKey, severity}; sns {region, destinationType topic|phoneNumber, topicArn, topicType standard|fifo, messageGroupId, phoneNumber, awsAuthenticationMethod auto|manual, awsApiKey, awsSecretKey}; smtp {host, port, from, encryptionOption, smtpUsername, smtpPassword}. URLs, keys and passwords are secrets: ask the user, never invent or repeat them.",
+    description: "Create a Slack, Webhook, PagerDuty, Amazon SNS or Email (smtp) notification target for run alerts (spec.alertTargets) and Search alerts. Org-wide; never edited or deleted. Fields: slack {url}; webhook {url, method, format json_array|ndjson, authType none|basic|token, username, password, token}; pager_duty {routingKey, severity}; sns {region, destinationType topic|phoneNumber, topicArn, topicType standard|fifo, messageGroupId, phoneNumber, awsAuthenticationMethod auto|manual, awsApiKey, awsSecretKey}; smtp {host, port, from, encryptionOption, smtpUsername, smtpPassword}. URLs, keys and passwords are secrets: ask the user, never invent or repeat them.",
     readOnly: false,
     inputSchema: { type: "object", required: ["id", "type"], properties: { id: { type: "string" }, type: { type: "string", enum: ["slack", "webhook", "pager_duty", "sns", "smtp"] } }, additionalProperties: true },
     async run(ctx, args, { confirm }) {
@@ -11671,9 +11779,9 @@ var AGENT_TOOLS = [
   {
     name: "resize_run",
     title: "Pacing: chunk size, parallel searches, wait and pause",
-    description: "Pacing of a running or paused run: re-plan unstarted chunks (chunk e.g. 30m, or targetEvents), concurrency, waitForEach, pauseSeconds.",
+    description: "Pacing of a running or paused run: re-plan unstarted chunks (chunk e.g. 30m, or targetEvents), concurrency, waitForEach, pauseSeconds; control auto (app tunes) or manual (as set).",
     readOnly: false,
-    inputSchema: { type: "object", required: ["runId"], properties: { runId: { type: "string" }, chunk: { type: "string" }, targetEvents: { type: "number" }, concurrency: { type: "number" }, waitForEach: { type: "boolean" }, pauseSeconds: { type: "number" } } },
+    inputSchema: { type: "object", required: ["runId"], properties: { runId: { type: "string" }, chunk: { type: "string" }, targetEvents: { type: "number" }, concurrency: { type: "number" }, waitForEach: { type: "boolean" }, pauseSeconds: { type: "number" }, control: { enum: ["auto", "manual"] } } },
     async run(ctx, args, { confirm }) {
       const run = await loadRun(ctx, args);
       if (isOutcome(run))
@@ -11725,8 +11833,12 @@ var AGENT_TOOLS = [
         extra.pauseSeconds = Math.min(3600, Math.round(args.pauseSeconds));
         lines.push(`Pause ${extra.pauseSeconds} seconds after each chunk${extra.waitForEach ?? waitsForEach(run.config) ? "" : " (applies while waiting for each chunk is on)"}.`);
       }
+      if ((args.control === "auto" || args.control === "manual") && args.control !== controlMode(run.config)) {
+        extra.control = args.control;
+        lines.push(args.control === "auto" ? "Auto: the app tunes parallel searches (up to the number set) and makes room for other searches by itself." : "Manual: the numbers set stand; the app only suggests changes. Safety backoffs stay.");
+      }
       if (!lines.length)
-        return fail("Give chunk, targetEvents, concurrency, waitForEach or pauseSeconds.");
+        return fail("Give chunk, targetEvents, concurrency, waitForEach, pauseSeconds or control.");
       lines.unshift(`Change "${run.config.name}":`);
       if (!confirm)
         return confirmFirst(lines, { runId: run.id, ...extra });

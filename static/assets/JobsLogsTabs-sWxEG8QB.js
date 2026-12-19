@@ -1,1 +1,0 @@
-import{z as e}from"./capra-BNwBMRtW.js";import{t}from"./react-DsDUoChv.js";var n=t();function r({active:t}){return(0,n.jsx)(e,{"aria-label":`Jobs and logs`,activeKey:t,items:[{key:`jobs`,name:`Search jobs`,href:`/jobs`},{key:`logs`,name:`Logs`,href:`/logs`}]})}export{r as t};
