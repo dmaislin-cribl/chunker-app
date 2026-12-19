@@ -3755,6 +3755,73 @@ var CriblApi = class {
     }
     return true;
   }
+  // ---- Event size (1.3.103, shared/eventSize.ts) ------------------------------------------------
+  /** A Search dataset's raw config (paths and their datatypes, breaker rulesets); undefined when it isn't one (a view, a 404). */
+  async searchDatasetConfig(id) {
+    const res = await this.call(`/m/${SEARCH_GROUP}/search/datasets/${encodeURIComponent(id)}`);
+    if (res.status === 404)
+      return void 0;
+    if (!res.ok)
+      return toError(res);
+    const item = (await res.json())?.items?.[0];
+    return item && typeof item === "object" ? item : void 0;
+  }
+  /** Cribl Search's datatypes (v2), Cribl's own and custom ones. Read-only. */
+  async searchDatatypes() {
+    const res = await this.call(`/m/${SEARCH_GROUP}/search/datatypes`);
+    if (!res.ok)
+      return toError(res);
+    return (await res.json())?.items ?? [];
+  }
+  /** The Search group's v1 rulesets. Read-only. */
+  async searchRulesets() {
+    const res = await this.call(`/m/${SEARCH_GROUP}/lib/breakers`);
+    if (!res.ok)
+      return toError(res);
+    return (await res.json())?.items ?? [];
+  }
+  /**
+   * Raises the Max Event Bytes of a custom datatype, keeping everything else as it is. Only on the
+   * user's confirmed press of Raise the limit (shared/eventSize.ts). Cribl's own datatypes can't be
+   * changed: use copySearchDatatype.
+   */
+  async setDatatypeMaxBytes(id, bytes) {
+    const all = await this.searchDatatypes();
+    const dt = all.find((d) => d.id === id);
+    if (!dt)
+      throw new Error(`Datatype ${id} wasn't found in Cribl Search.`);
+    if (dt.lib !== "custom")
+      throw new Error(`${id} is one of Cribl's datatypes and can't be changed; a copy is made instead.`);
+    const res = await this.call(`/m/${SEARCH_GROUP}/search/datatypes/${encodeURIComponent(id)}`, { method: "PATCH", headers: { "content-type": "application/json" }, body: JSON.stringify({ ...dt, maxEventBytes: bytes }) });
+    if (!res.ok)
+      return toError(res);
+  }
+  /** Copies one of Cribl's datatypes as a custom one (`copy`) with a higher Max Event Bytes, or raises the copy if it exists. */
+  async copySearchDatatype(id, copy, bytes) {
+    const all = await this.searchDatatypes();
+    if (all.some((d) => d.id === copy))
+      return this.setDatatypeMaxBytes(copy, bytes);
+    const dt = all.find((d) => d.id === id);
+    if (!dt)
+      throw new Error(`Datatype ${id} wasn't found in Cribl Search.`);
+    const body = { ...dt, id: copy, lib: "custom", maxEventBytes: bytes, description: `Copy of ${id} with Max Event Bytes ${bytes}, made by Chunker` };
+    const res = await this.call(`/m/${SEARCH_GROUP}/search/datatypes`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
+    if (!res.ok)
+      return toError(res);
+  }
+  /** Points every path filter of a dataset that uses datatype `from` at `to`; nothing else changes. */
+  async repointDatasetDatatype(datasetId, from, to) {
+    const ds3 = await this.searchDatasetConfig(datasetId);
+    if (!ds3)
+      throw new Error(`Dataset ${datasetId} wasn't found in Cribl Search.`);
+    const paths = (Array.isArray(ds3.paths) ? ds3.paths : []).map((p) => ({
+      ...p,
+      ...Array.isArray(p.filters) ? { filters: p.filters.map((f) => f.dataTypeId === from ? { ...f, dataTypeId: to } : f) } : {}
+    }));
+    const res = await this.call(`/m/${SEARCH_GROUP}/search/datasets/${encodeURIComponent(datasetId)}`, { method: "PATCH", headers: { "content-type": "application/json" }, body: JSON.stringify({ ...ds3, paths }) });
+    if (!res.ok)
+      return toError(res);
+  }
   /** Deletes a Search (Lakehouse) dataset with all of its data. Cannot be undone. */
   async deleteSearchDataset(id) {
     const res = await this.call(`/m/${SEARCH_GROUP}/search/datasets/${encodeURIComponent(id)}`, { method: "DELETE" });
