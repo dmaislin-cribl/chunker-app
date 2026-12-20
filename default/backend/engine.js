@@ -24,6 +24,390 @@ __export(engine_exports, {
 });
 module.exports = __toCommonJS(engine_exports);
 
+// shared/billy.ts
+function agentRequest(messages, sessionId, turnId) {
+  return { messages, sessionId, turnId, stream: false, context: { resources: { availableDatasets: [] }, files: {} }, tools: [] };
+}
+function xContext(appId) {
+  const json2 = JSON.stringify({ uiMode: "search", app: { id: appId } });
+  return btoa(json2);
+}
+function kqlRequest(prompt, datasets, currentKqlQuery, fields = []) {
+  return {
+    messages: [{ role: "user", content: prompt }],
+    datasets: datasets.map((id) => ({ id })),
+    fieldDescriptions: Object.fromEntries(fields.slice(0, 200).map((f) => [f, {}])),
+    currentKqlQuery
+  };
+}
+function replyText(body) {
+  const t = body.trim();
+  if (!t)
+    return "";
+  const pick = (o) => {
+    if (!o || typeof o !== "object")
+      return typeof o === "string" ? o : void 0;
+    const r = o;
+    const delta = r.delta;
+    const choice = r.choices?.[0];
+    const v = r.content ?? r.text ?? r.kql ?? r.query ?? r.translatedQuery ?? delta?.content ?? choice?.message?.content ?? choice?.delta?.content;
+    return typeof v === "string" ? v : void 0;
+  };
+  try {
+    const one = pick(JSON.parse(t));
+    if (one !== void 0)
+      return one;
+  } catch {
+  }
+  let last = "";
+  let deltas = "";
+  let parsed = false;
+  for (const raw of t.split("\n")) {
+    const line2 = raw.replace(/^data:\s*/, "").trim();
+    if (!line2 || line2 === "[DONE]")
+      continue;
+    let o;
+    try {
+      o = JSON.parse(line2);
+    } catch {
+      continue;
+    }
+    parsed = true;
+    const role = o?.role;
+    if (role === "tool" || o?.tool_calls)
+      continue;
+    const v = pick(o);
+    if (!v)
+      continue;
+    if (role === "assistant")
+      last = v;
+    else if (role === void 0)
+      deltas += v;
+  }
+  return last || deltas || (parsed ? "" : t);
+}
+function cleanKql(text) {
+  let k = text.trim();
+  const fence = /```(?:kql|kusto)?\s*\n?([\s\S]*?)```/i.exec(k);
+  if (fence)
+    k = fence[1].trim();
+  return k.replace(/^cribl\s*\|\s*/i, "").trim();
+}
+
+// shared/api/core.ts
+var SAMPLE_EVENTS = 200;
+var SAMPLE_SECONDS = 20;
+function jobLine(i) {
+  const t = i.tasks;
+  const parts = [`state ${i.state}`];
+  if (t)
+    parts.push(`tasks ${t.finished ?? 0} finished, ${t.inFlight ?? 0} running, ${t.failed ?? 0} failed of ${t.count ?? 0}`);
+  if (i.discovered !== void 0)
+    parts.push(`${i.discovered.toLocaleString("en-US")} files found`);
+  if (i.bytes !== void 0)
+    parts.push(`${i.bytes.toLocaleString("en-US")} bytes read`);
+  if (i.events !== void 0)
+    parts.push(`${i.events.toLocaleString("en-US")} events`);
+  if (i.filtered)
+    parts.push(`${i.filtered.toLocaleString("en-US")} of ${(i.read ?? i.filtered).toLocaleString("en-US")} read dropped by the time range`);
+  if (i.reason)
+    parts.push(`reason: ${i.reason}`);
+  return parts.join(", ");
+}
+function maskSecrets(v) {
+  if (Array.isArray(v))
+    return v.map(maskSecrets);
+  if (!v || typeof v !== "object")
+    return v;
+  return Object.fromEntries(Object.entries(v).map(([k, x]) => [k, /secret|password|token|apikey|accesskey|externalid|credential/i.test(k) && x !== void 0 && x !== "" ? "(hidden)" : maskSecrets(x)]));
+}
+var ApiError = class extends Error {
+  constructor(status, message, retryAfterMs2) {
+    super(message);
+    this.name = "ApiError";
+    this.status = status;
+    if (retryAfterMs2 !== void 0)
+      this.retryAfterMs = retryAfterMs2;
+  }
+};
+var SEARCH_GROUP = "default_search";
+function isTerminalJobStatus(s) {
+  return s === "completed" || s === "failed" || s === "canceled";
+}
+function toEngine(e) {
+  return {
+    id: String(e.id),
+    tierSize: typeof e.tierSize === "string" ? e.tierSize : void 0,
+    status: typeof e.status === "string" ? e.status.toLowerCase() : void 0,
+    description: typeof e.description === "string" ? e.description : void 0,
+    deleting: typeof e.deletionStartedAt === "number" && e.deletionStartedAt > 0
+  };
+}
+var DATASET_VIEW_TYPE = "dataset_view";
+var LAKEHOUSE_TYPES = /^(cribl_search|cribl_local)$/i;
+var MIGRATABLE_TYPES = /^(cribl_lake|s3|aws_s3|s3_.*|cribl_lake_.*)$/i;
+var CallBudget = class {
+  constructor(limit, opts = {}) {
+    this.used = 0;
+    this.limit = limit;
+    this.hard = !!opts.hard;
+  }
+  get remaining() {
+    return this.limit - this.used;
+  }
+  take() {
+    if (this.hard && this.used >= this.limit) {
+      throw new ApiError(429, `This request used its ${this.limit} Cribl API calls. Try again in a minute; the app shares its call limit with the run engine.`);
+    }
+    this.used++;
+  }
+};
+async function toError(res) {
+  const text = await res.text().catch(() => "");
+  let message = text;
+  try {
+    const body = JSON.parse(text);
+    if (body?.message)
+      message = body.message;
+    else if (typeof body?.error === "string")
+      message = body.error;
+    const details = body?.details ?? body?.errors;
+    if (details)
+      message = `${message ? `${message} ` : ""}${JSON.stringify(details).slice(0, 400)}`;
+  } catch {
+  }
+  throw new ApiError(res.status, `${message.trim() || "No details returned"} (HTTP ${res.status})`, retryAfterMs(res.headers?.get?.("retry-after") ?? null));
+}
+function retryAfterMs(v, now = Date.now()) {
+  if (!v)
+    return void 0;
+  const secs = Number(v);
+  if (Number.isFinite(secs))
+    return Math.max(0, secs * 1e3);
+  const at = Date.parse(v);
+  return Number.isFinite(at) ? Math.max(0, at - now) : void 0;
+}
+function parseResults(text) {
+  const rows = [];
+  let total;
+  for (const line2 of text.split("\n")) {
+    const t = line2.trim();
+    if (!t)
+      continue;
+    const obj = JSON.parse(t);
+    if (obj && typeof obj === "object" && "isFinished" in obj && "job" in obj) {
+      const n4 = obj.totalEventCount ?? obj.persistedEventCount;
+      if (typeof n4 === "number")
+        total = n4;
+    } else {
+      rows.push(obj);
+    }
+  }
+  return { rows, total };
+}
+function resultsHeader(text) {
+  const head = text.split("\n").find((l) => l.includes('"isFinished"'));
+  if (!head)
+    return {};
+  try {
+    const h = JSON.parse(head);
+    return {
+      finished: Boolean(h.isFinished),
+      stored: typeof h.persistedEventCount === "number" ? h.persistedEventCount : void 0,
+      matched: typeof h.totalEventCount === "number" ? h.totalEventCount : void 0,
+      limited: Array.isArray(h.warnings) && h.warnings.some((w) => w?.type === "MAX_RESULTS_PER_SEARCH")
+    };
+  } catch {
+    return {};
+  }
+}
+var ms = (v) => typeof v === "number" && v > 0 ? v : void 0;
+var PROVISIONING_GRACE_MS = 5 * 6e4;
+function provisioningOf(body) {
+  const b = body;
+  const p = b?.pendingComputeNodeStatuses ?? b?.items?.[0]?.pendingComputeNodeStatuses;
+  if (!p)
+    return void 0;
+  if ((p.countCold ?? 0) > 0)
+    return "cold";
+  if ((p.countWarm ?? 0) > 0)
+    return "warm";
+  return void 0;
+}
+function isProvisioningFailure(item) {
+  const errs = item?.errorStateConfig?.errors;
+  return Array.isArray(errs) && errs.some((e) => typeof e?.category === "string" && (e.category === "compute_provisioning_error" || e.category.startsWith("cpe_")));
+}
+var PROVISIONING_FAILED = "Cribl Search couldn't provision compute for this search. This is usually brief: try again in a minute.";
+var ProvisioningError = class extends Error {
+  constructor(message) {
+    super(message);
+    this.name = "ProvisioningError";
+  }
+};
+function isCanceledInfo(info) {
+  return /\bcancel+(ed|ation)\b|queue limit reached/i.test(info);
+}
+function jobError(item) {
+  const info = item?.completionInfo;
+  if (info !== void 0 && info !== null && info !== "")
+    return typeof info === "string" ? info : JSON.stringify(info);
+  const errs = item?.errorStateConfig?.errors;
+  const msgs = Array.isArray(errs) ? errs.map((e) => typeof e?.message === "string" ? e.message.replace(/^Error running search:\s*/, "") : "").filter(Boolean) : [];
+  if (!msgs.length)
+    return void 0;
+  return [...new Set(msgs)].map((m) => {
+    const unset = m.match(/must be set to exact values by Provider\s+(\S+):\s*(.+)$/);
+    if (!unset)
+      return m;
+    const names = unset[2].split(/\s*,\s*/).filter(Boolean);
+    return `${m}. The query must set ${names.join(" and ")} for provider ${unset[1]}, for example ${names.map((n4) => `${n4}='\u2026'`).join(" ")}.`;
+  }).join(" ");
+}
+function toJobInfo(item) {
+  const owner = item.appOwner;
+  const appId = typeof item.appId === "string" && item.appId ? item.appId : typeof owner?.appId === "string" && owner.appId ? owner.appId : void 0;
+  return {
+    id: String(item.id ?? ""),
+    query: String(item.query ?? ""),
+    earliest: item.earliest,
+    latest: item.latest,
+    status: String(item.status ?? "unknown"),
+    user: typeof item.user === "string" ? item.user : typeof item.userName === "string" ? item.userName : void 0,
+    displayUser: typeof item.displayUsername === "string" && item.displayUsername !== "unknown" ? item.displayUsername : void 0,
+    appId,
+    appOwned: !!appId && item.user === appId,
+    created: ms(item.timeCreated),
+    started: ms(item.timeStarted),
+    completed: ms(item.timeCompleted),
+    completionInfo: jobError(item),
+    raw: item
+  };
+}
+function taskErrorText(body) {
+  const items = [];
+  const take = (v) => {
+    if (!v || typeof v !== "object")
+      return;
+    const o = v;
+    if (Array.isArray(o.items))
+      items.push(...o.items);
+    else
+      items.push(v);
+  };
+  try {
+    take(JSON.parse(body));
+  } catch {
+    for (const line2 of body.split("\n")) {
+      try {
+        if (line2.trim())
+          take(JSON.parse(line2));
+      } catch {
+      }
+    }
+  }
+  const msgs = [...new Set(items.map((e) => (typeof e.error?.reason === "string" ? e.error.reason : e.error?.reason?.message) ?? e.error?.message).filter((m) => !!m).map(trimAwsLink))];
+  return msgs.length ? msgs.slice(0, 3).join("; ") : void 0;
+}
+function trimAwsLink(m) {
+  return m.replace(/\.?\s*Go to https:\/\/\S+ for complete details, or call the GetRequestAuthorizationDetails API with the following authorization id: (\S+)/, " (AWS authorization id $1)").trim();
+}
+
+// shared/api/util.ts
+function parseExportStats(rows) {
+  const num2 = (r, re) => {
+    for (const [k, v] of Object.entries(r)) {
+      if (re.test(k) && typeof v === "number" && Number.isFinite(v))
+        return v;
+      if (re.test(k) && typeof v === "string" && /^\d+$/.test(v))
+        return Number(v);
+    }
+    return void 0;
+  };
+  let sum = 0;
+  let dropped;
+  let seen = false;
+  let deltas = false;
+  let totals = 0;
+  for (const r of rows) {
+    const delta = num2(r, /^eventsOut$/);
+    const total = num2(r, /^totalEventsOut$/);
+    if (delta === void 0 && total === void 0)
+      continue;
+    seen = true;
+    if (delta !== void 0) {
+      sum += delta;
+      deltas = true;
+    } else if (/complete|stopped/i.test(String(r.status ?? "")))
+      totals += total;
+    const d = num2(r, /^(events_?dropped|dropped(_?events)?|totalEventsDropped)$/i);
+    if (d !== void 0)
+      dropped = Math.max(dropped ?? 0, d);
+  }
+  if (seen)
+    return { sent: deltas ? sum : totals, dropped };
+  for (const r of rows) {
+    const sent = num2(r, /^(events_?sent|events_?out|sent|events_?written|written)$/i);
+    if (sent === void 0)
+      continue;
+    return { sent, dropped: num2(r, /^(events_?dropped|dropped(_?events)?)$/i) };
+  }
+  return void 0;
+}
+function newUuid() {
+  const c = globalThis.crypto;
+  if (c?.randomUUID)
+    return c.randomUUID();
+  return "xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx".replace(/[xy]/g, (ch) => {
+    const r = Math.random() * 16 | 0;
+    return (ch === "x" ? r : r & 3 | 8).toString(16);
+  });
+}
+var CHANGED_LOG_WINDOW = 100;
+var MAX_CHANGED_COMMITS = 25;
+function diffLines(diffJson) {
+  if (typeof diffJson === "string")
+    return diffJson.split("\n");
+  if (!Array.isArray(diffJson))
+    return void 0;
+  const out = [];
+  for (const f of diffJson) {
+    for (const b of f?.blocks ?? []) {
+      if (b.header)
+        out.push(b.header);
+      for (const l of b.lines ?? []) {
+        const c = String(l.content ?? "");
+        out.push(/^[+\- ]/.test(c) ? c : `${l.type === "insert" ? "+" : l.type === "delete" ? "-" : " "}${c}`);
+      }
+    }
+  }
+  return out;
+}
+function sameCommit(a, b) {
+  return !!a && !!b && (a.startsWith(b) || b.startsWith(a));
+}
+function gitDate(d) {
+  if (!d)
+    return void 0;
+  const iso2 = d.trim().replace(/^(\d{4}-\d{2}-\d{2}) /, "$1T").replace(/ ?([+-]\d{2})(\d{2})$/, "$1:$2");
+  const t = Date.parse(iso2);
+  return Number.isFinite(t) ? t : void 0;
+}
+function filePaths(nodes, prefix = "") {
+  if (!Array.isArray(nodes))
+    return [];
+  return nodes.flatMap((n4) => {
+    if (typeof n4 === "string")
+      return [prefix ? `${prefix}/${n4}` : n4];
+    const name = n4?.name;
+    if (typeof name !== "string" || !name)
+      return [];
+    const path = prefix ? `${prefix}/${name}` : name;
+    const kids = n4.children;
+    return Array.isArray(kids) && kids.length ? filePaths(kids, path) : [path];
+  });
+}
+
 // shared/datasetKinds.ts
 function isEdgeDataset(d) {
   const is = (v) => typeof v === "string" && v.trim().toLowerCase() === "cribl_edge";
@@ -145,456 +529,6 @@ async function readCapacity(api, memberIds, o = {}) {
   return resolveCapacity({ groups, memberIds, limits, cpus, running });
 }
 var RUNNING_CHECK_JOBS = 100;
-
-// shared/text.ts
-function errMsg(e) {
-  return e instanceof Error ? e.message : String(e);
-}
-function plural(n4, one, many = `${one}s`) {
-  return `${n4.toLocaleString("en-US")} ${n4 === 1 ? one : many}`;
-}
-
-// shared/streamLoad.ts
-var GB_PER_DAY_PER_PROCESS = { arm: 480, x86: 200 };
-var GB = 1e9;
-var DAY = 86400;
-var ingestOf = (rate) => rate * GB / DAY;
-function capacityOf(workers) {
-  return workers.reduce((n4, w) => n4 + w.processes * (w.arm ? GB_PER_DAY_PER_PROCESS.arm : GB_PER_DAY_PER_PROCESS.x86), 0) * GB / DAY;
-}
-function streamGroupsOf(config) {
-  const out = [];
-  const add = (group, outputs = [], http = true) => {
-    if (!group || group === "__url__")
-      return;
-    const have = out.find((g) => g.group === group);
-    if (have) {
-      have.outputs = [.../* @__PURE__ */ new Set([...have.outputs, ...outputs])];
-      have.http ||= http;
-    } else
-      out.push({ group, outputs: [...outputs], http });
-  };
-  if (config.delivery === "collect")
-    add(config.collect?.group, config.collect?.output ? [config.collect.output] : [], false);
-  if (config.delivery === "direct")
-    add(config.send?.group, config.send?.routing?.mode === "route" ? config.send.routing.outputs : []);
-  if (config.delivery === "lake") {
-    for (const d of config.lake?.destinations ?? [])
-      if (d.kind === "stream")
-        add(d.send?.group, d.send?.routing?.mode === "route" ? d.send.routing.outputs : []);
-  }
-  return out;
-}
-var STREAM_CHECK_MS = 2 * 6e4;
-var STREAM_WINDOW_S = 300;
-var STREAM_RECOVER_MS = 6 * 6e4;
-function pressured(load, outputs, baseline = []) {
-  const watch = (o) => outputs.length ? outputs.includes(o.id) : !baseline.includes(o.id);
-  const names = load.outputs.filter((o) => watch(o) && (o.blocked > 0 || o.backpressure > 0 || o.health >= 2)).map((o) => o.id);
-  return { names, source: (load.source ?? 0) >= 1 };
-}
-async function trackStreamPressure(run, now, api, inFlight, canSpend) {
-  const groups = streamGroupsOf(run.config);
-  if (!groups.length || run.config.streamPressure === false) {
-    delete run.stream;
-    return [];
-  }
-  const w = run.stream ??= {};
-  if (w.unreadable || w.checkedAt !== void 0 && now - w.checkedAt < STREAM_CHECK_MS)
-    return [];
-  if (canSpend && !canSpend(groups.length * 2))
-    return [];
-  w.checkedAt = now;
-  const notes = [];
-  const hit = [];
-  const first = !w.baseline;
-  const baseline = [];
-  for (const g of groups) {
-    let load;
-    try {
-      load = await api.streamGroupLoad(g.group, STREAM_WINDOW_S);
-    } catch (e) {
-      w.unreadable = errMsg(e);
-      return [{ level: "info", message: `The app can't read Worker Group ${g.group}'s metrics (${w.unreadable}), so the run won't slow down when Stream backs up. Watch the group in Stream's Monitoring.` }];
-    }
-    if (first)
-      baseline.push(...load.outputs.filter((o) => o.blocked > 0 || o.health >= 2).map((o) => `${g.group}/${o.id}`));
-    const p = pressured(load, g.outputs, (w.baseline ?? baseline).filter((b) => b.startsWith(`${g.group}/`)).map((b) => b.slice(g.group.length + 1)));
-    if (p.names.length)
-      hit.push(`Destination ${p.names.join(", ")} in ${g.group}`);
-    if (p.source && g.http)
-      hit.push(`the Cribl HTTP Source in ${g.group}`);
-  }
-  if (first)
-    w.baseline = baseline;
-  const max2 = run.config.concurrency;
-  if (hit.length) {
-    w.pressureAt = now;
-    w.reason = hit.join(" and ");
-    const from = w.limit ?? Math.max(1, Math.min(max2, inFlight || max2));
-    const next = Math.max(1, from - (w.limit === void 0 && from < max2 ? 0 : 1));
-    if (w.limit === void 0 || next < w.limit) {
-      w.limit = next;
-      const what = run.config.delivery === "collect" ? next === 1 ? "Collector run" : "Collector runs" : next === 1 ? "search" : "searches";
-      notes.push({ level: "warn", message: `Stream is backing up (${w.reason}), so the run is running at most ${next} ${what} at a time to keep live data flowing. It raises it again when Stream catches up.` });
-    }
-    return notes;
-  }
-  if (w.limit !== void 0 && (w.pressureAt === void 0 || now - w.pressureAt >= STREAM_RECOVER_MS)) {
-    w.pressureAt = now;
-    w.limit += 1;
-    if (w.limit >= max2) {
-      delete w.limit;
-      delete w.reason;
-      notes.push({ level: "info", message: `Stream caught up; back to ${max2} at a time.` });
-    } else
-      notes.push({ level: "info", message: `Stream is keeping up; raised to ${w.limit} at a time.` });
-  }
-  return notes;
-}
-
-// shared/collectSetup.ts
-var TOKEN = /\$\{/;
-function splitBucketTemplate(template, path, region) {
-  const t = template.trim().replace(/^s3:\/\//, "");
-  const slash = t.indexOf("/");
-  const bucket = slash < 0 ? t : t.slice(0, slash);
-  if (!bucket || TOKEN.test(bucket))
-    return void 0;
-  const rest = path?.trim() ? path.trim() : slash < 0 ? "" : t.slice(slash + 1);
-  const clean = rest.replace(/^\/+/, "");
-  return { bucket, path: clean ? `/${clean}` : "", ...region ? { region } : {} };
-}
-function providerAuth(provider) {
-  if (!provider)
-    return { kind: "unknown" };
-  const method = String(provider.awsAuthenticationMethod ?? "auto");
-  const arn = typeof provider.assumeRoleArn === "string" ? provider.assumeRoleArn.trim() : "";
-  const ext = typeof provider.assumeRoleExternalId === "string" ? provider.assumeRoleExternalId.trim() : "";
-  const base = method === "manual" || method === "secret" ? "keys" : "auto";
-  if (provider.enableAssumeRole !== false && arn)
-    return { kind: "role", roleArn: arn, ...ext ? { externalId: ext } : {}, base };
-  return base === "keys" ? { kind: "keys" } : { kind: "auto" };
-}
-function searchS3Source(dataset, provider) {
-  const notes = [];
-  const locations = [];
-  const add = (bucket, path, region, scheme, filters) => {
-    if (typeof bucket !== "string" || !bucket)
-      return;
-    const loc = splitBucketTemplate(bucket, typeof path === "string" ? path : void 0, typeof region === "string" ? region : typeof provider?.region === "string" ? provider.region : void 0);
-    if (!loc) {
-      notes.push(`The bucket name in "${bucket}" is itself a template; a Stream S3 Collector reads one bucket, so choose it under An S3 bucket instead.`);
-      return;
-    }
-    const fs = Array.isArray(filters) ? filters : [];
-    const splunk = scheme === "ddss" || fs.some((f) => /splunk_journal/i.test(f.dataTypeId ?? "") || /journal\.zst/i.test(f.filter ?? ""));
-    const narrow = fs.map((f) => f.filter).filter((f) => !!f && f !== "**" && f !== "*");
-    if (narrow.length && !splunk)
-      notes.push(`Cribl Search reads only the files matching ${narrow.join(", ")} under s3://${loc.bucket}${loc.path}; the Collector reads every file under its path, so narrow the path if other files sit there.`);
-    if (splunk)
-      notes.push(`${loc.bucket} is partitioned as Splunk DDSS (Splunk journal files). Cribl Search reads them with its Splunk journal datatype; check that the Stream Collector's Event Breakers can read them with Check access and a short run first.`);
-    if (!locations.some((l) => l.bucket === loc.bucket && l.path === loc.path))
-      locations.push(loc);
-  };
-  const paths = Array.isArray(dataset.paths) ? dataset.paths : [];
-  for (const p of paths)
-    add(p.bucket, p.path, p.region, p.partitioningScheme, p.filters);
-  if (!paths.length)
-    add(dataset.bucket, dataset.path, dataset.region, dataset.partitioningScheme);
-  for (const p of Array.isArray(dataset.extraPaths) ? dataset.extraPaths : [])
-    add(p.bucket, p.path, p.region ?? dataset.region);
-  const auth = providerAuth(provider);
-  if (auth.kind === "keys")
-    notes.push("Its provider signs in with access keys, which the app never copies (Cribl hides them anyway). Save an S3 Collector with the keys, or a secret, in Stream, then choose A saved Collector.");
-  if (auth.kind === "role" && auth.base === "keys")
-    notes.push("Its provider assumes the role with access keys as the base sign-in. Cribl-managed Workers use their own AWS role as the base instead, so the role must trust the Worker Group (see the trust policy step).");
-  const types = [...new Set(paths.flatMap((p) => (Array.isArray(p.filters) ? p.filters : []).map((f) => f.dataTypeId).filter((d) => !!d)))];
-  const rulesets = Array.isArray(dataset.breakerRulesets) ? dataset.breakerRulesets.filter((r) => typeof r === "string") : [];
-  if (types.length)
-    notes.push(`Search's Datatypes (${types.join(", ")}) don't carry over: the Collector breaks events with Stream's Event Breakers (Cribl's defaults handle JSON, CSV and most logs). Check a short run's events before a long one.`);
-  return { datasetId: String(dataset.id ?? ""), provider: typeof dataset.provider === "string" ? dataset.provider : void 0, locations, auth, rulesets: types.length ? [] : rulesets, types, notes };
-}
-function identityFromEnv(env) {
-  if (!env)
-    return {};
-  const cfg = String(env.CRIBL_CLOUD_TENANT_CONFIG ?? "");
-  const m = cfg.match(/^s3:\/\/[^/]+\/(\d{12})\/[^/]+\/([^/]+)/);
-  const account = typeof env.ACCOUNTID === "string" && /^\d{12}$/.test(env.ACCOUNTID) ? env.ACCOUNTID : m?.[1];
-  const workspace = typeof env.CRIBL_WORKSPACE_NAME === "string" && env.CRIBL_WORKSPACE_NAME ? env.CRIBL_WORKSPACE_NAME : m?.[2];
-  return { ...account ? { account } : {}, ...workspace ? { workspace } : {} };
-}
-var ROLE_ARN = /^arn:aws[a-z-]*:iam::\d{12}:role\/[\w+=,.@/-]+$/;
-var EXTERNAL_ID = /^[\w+=,.@:/-]{2,1224}$/;
-function savedS3(job) {
-  const c = job?.collector;
-  if (c?.type !== "s3" || !c.conf)
-    return void 0;
-  const s = (k) => typeof c.conf[k] === "string" && c.conf[k] ? String(c.conf[k]) : void 0;
-  const bucket = s("bucket")?.replace(/^(['"`])(.*)\1$/, "$2");
-  return { bucket, path: s("path"), region: s("region"), method: s("awsAuthenticationMethod") ?? "auto", roleArn: c.conf.enableAssumeRole ? s("assumeRoleArn") : void 0, externalId: c.conf.enableAssumeRole ? s("assumeRoleExternalId") : void 0 };
-}
-function principalFromError(message) {
-  const m = message?.match(/arn:(aws[a-z-]*):sts::(\d{12}):assumed-role\/([\w+=,.@-]+)\//);
-  return m ? `arn:${m[1]}:iam::${m[2]}:role/${m[3]}` : void 0;
-}
-function collectErrorAdvice(message, ctx = {}) {
-  if (!message)
-    return void 0;
-  const m = message;
-  if (/not authorized to perform:?\s*sts:AssumeRole|AssumeRole.*(denied|not authorized)|sts:AssumeRole/i.test(m)) {
-    const who = principalFromError(m);
-    return `AWS refused to let ${ctx.group ? `${ctx.group}'s Workers` : "the Workers"}${who ? ` (${who})` : ""} assume ${ctx.roleArn ?? "the role"}: add ${who ?? "the Worker Group's ARN (Cribl.Cloud, Access > Trust)"} to the role's trust policy, with the same External ID. New run's Collector setup shows the statement.`;
-  }
-  if (/kms|KMS\.|decrypt/i.test(m))
-    return "The objects are KMS-encrypted: allow kms:Decrypt on that key for the role, and in the key's policy.";
-  if (/NoSuchBucket|bucket does not exist/i.test(m))
-    return `There is no bucket ${ctx.bucket ?? "by that name"}: check the name.`;
-  if (/PermanentRedirect|AuthorizationHeaderMalformed|wrong region|region .* is wrong|\b301\b/i.test(m))
-    return "The bucket is in another region: set the Collector's region to the bucket's.";
-  if (/InvalidAccessKeyId|SignatureDoesNotMatch|ExpiredToken|Could not load credentials|Missing credentials|CredentialsError/i.test(m))
-    return "The Workers have no usable AWS sign-in: on Azure-based or hybrid groups without an AWS identity, save the Collector with access keys (or a secret) in Stream; for keys, check they are current.";
-  if (/AccessDenied|Access Denied|\b403\b|Forbidden/i.test(m))
-    return `AWS denied reading ${ctx.bucket ? `s3://${ctx.bucket}` : "the bucket"}: the role${ctx.roleArn ? ` ${ctx.roleArn}` : ""} (or a bucket policy) must allow s3:ListBucket on the bucket and s3:GetObject on the objects. New run's Collector setup shows the policy.`;
-  return void 0;
-}
-
-// shared/breakers.ts
-var DEFAULT_MAX_EVENT_BYTES = 51200;
-var str = (v) => typeof v === "string" && v ? v : void 0;
-function parseRulesets(items) {
-  if (!Array.isArray(items))
-    return [];
-  const out = [];
-  for (const it of items) {
-    const id = str(it?.id);
-    if (!id)
-      continue;
-    const rules = (Array.isArray(it.rules) ? it.rules : []).map((r) => ({
-      name: str(r?.name) ?? "(unnamed rule)",
-      ...str(r?.type) ? { type: str(r.type) } : {},
-      ...str(r?.condition) ? { condition: str(r.condition) } : {},
-      ...str(r?.jsonArrayField) ? { jsonArrayField: str(r.jsonArrayField) } : {},
-      ...r?.disabled === true ? { disabled: true } : {}
-    }));
-    out.push({ id, ...str(it.description) ? { description: str(it.description) } : {}, rules });
-  }
-  return out.sort((a, b) => a.id.localeCompare(b.id));
-}
-var named = (re) => (r) => re.test(r.name);
-var KINDS = {
-  cloudtrail: {
-    label: "AWS CloudTrail",
-    match: /cloudtrail/,
-    rule: (r) => r.type === "json_array" && /^records$/i.test(r.jsonArrayField ?? "") || /cloudtrail/i.test(r.name),
-    shipped: ["AWS Ruleset"],
-    build: "a rule of type JSON Array with Array field Records (timestamp field eventTime)"
-  },
-  vpcflow: { label: "AWS VPC Flow Logs", match: /vpc[-_ ]?flow|flowlogs|vpcflowlogs/, rule: named(/vpc/i), shipped: ["AWS Ruleset"], build: "a rule for VPC Flow Logs (one record per line, with the header line skipped)", defaultOk: true },
-  alb: { label: "AWS ALB access logs", match: /elasticloadbalancing.*app\.|(^|[^a-z])alb([^a-z]|$)/, rule: named(/alb/i), shipped: ["AWS Ruleset"], build: "a rule for ALB access logs", defaultOk: true },
-  elb: { label: "AWS ELB access logs", match: /elasticloadbalancing|(^|[^a-z])elb([^a-z]|$)/, rule: named(/elb/i), shipped: ["AWS Ruleset"], build: "a rule for ELB access logs", defaultOk: true },
-  cloudfront: { label: "AWS CloudFront logs", match: /cloudfront/, rule: named(/cloudfront/i), shipped: ["AWS Ruleset"], build: "a rule for CloudFront logs (header lines start with #)", defaultOk: true },
-  csv: { label: "CSV files", match: /\.csv(\.gz)?$|\.csv\//, rule: (r) => r.type === "csv" || /csv/i.test(r.name), shipped: ["CSV Ruleset"], build: "a rule of type CSV", defaultOk: false },
-  ndjson: { label: "NDJSON", match: /\.ndjson|\.jsonl/, rule: (r) => r.type === "json" || /ndjson/i.test(r.name), shipped: ["Cribl"], build: "", defaultOk: true }
-};
-var WINDOW_SECONDS = { "24h": 86400, "7d": 7 * 86400, "30d": 30 * 86400 };
-var slug = (t) => t.toLowerCase().replace(/[^a-z0-9]+/g, "_").replace(/^_+|_+$/g, "").slice(0, 30) || "x";
-function appRulesetId(spec) {
-  return `chunker_json_array_${slug(spec.arrayField)}${spec.timeField ? `_${slug(spec.timeField)}` : ""}`;
-}
-function buildAppRuleset(spec) {
-  return {
-    id: appRulesetId(spec),
-    lib: "custom",
-    description: `Made by the Chunker app for Stream Replay: one event per item of ${spec.arrayField}.`,
-    tags: "chunker",
-    rules: [{
-      name: `JSON Array ${spec.arrayField}`,
-      condition: "true",
-      type: "json_array",
-      timestampAnchorRegex: "/^/",
-      timestamp: { type: "auto", length: 150 },
-      timestampTimezone: "utc",
-      maxEventBytes: DEFAULT_MAX_EVENT_BYTES,
-      jsonExtractAll: false,
-      eventBreakerRegex: "/[\\n\\r]+(?!\\s)/",
-      jsonArrayField: spec.arrayField,
-      ...spec.timeField ? { jsonTimeField: spec.timeField } : {},
-      disabled: false
-    }]
-  };
-}
-function sameRuleset(have, want) {
-  if (!have)
-    return false;
-  const key = (r) => JSON.stringify((Array.isArray(r.rules) ? r.rules : []).map((x) => [x.type, x.condition, x.jsonArrayField, x.jsonTimeField ?? null, x.maxEventBytes, x.disabled === true]));
-  return key(have) === key(want);
-}
-var isBreakersFile = (path) => /(^|\/)breakers\.yml$/.test(path);
-function collectorRulesets(source) {
-  if (source.kind !== "s3")
-    return [];
-  const own = source.newRuleset ? [appRulesetId(source.newRuleset)] : [];
-  return [...own, ...(source.breakerRulesets ?? []).filter((r) => !own.includes(r))];
-}
-function rulesHash(ids) {
-  let h = 2166136261;
-  const t = ids.join("|");
-  for (let i = 0; i < t.length; i++) {
-    h ^= t.charCodeAt(i);
-    h = Math.imul(h, 16777619) >>> 0;
-  }
-  return h.toString(36).slice(0, 6);
-}
-
-// shared/collect.ts
-var COLLECTOR_PREFIX = "chunker_";
-function collectorId(source) {
-  if (source.kind === "saved")
-    return source.id;
-  const slug2 = (t) => t.toLowerCase().replace(/[^a-z0-9]+/g, "_").replace(/^_+|_+$/g, "").slice(0, 60);
-  if (source.kind === "lake")
-    return `${COLLECTOR_PREFIX}lake_${slug2(source.dataset)}`;
-  const rules = collectorRulesets(source);
-  return `${COLLECTOR_PREFIX}s3_${slug2(`${source.bucket}_${source.path ?? ""}`)}${rules.length ? `_b${rulesHash(rules)}` : ""}`;
-}
-var jsString = (t) => `'${t.replace(/\\/g, "\\\\").replace(/'/g, "\\'")}'`;
-function buildCollector(source, description) {
-  const collector = source.kind === "lake" ? { type: "cribl_lake", conf: { storageLocationId: "cribl_lake", dataset: source.dataset }, destructive: false } : {
-    type: "s3",
-    conf: {
-      bucket: jsString(source.bucket),
-      path: source.path ?? "",
-      ...source.region ? { region: source.region } : {},
-      // The Workers' own IAM role (auto); with an ARN, Stream assumes that role on top of it.
-      awsAuthenticationMethod: "auto",
-      ...source.assumeRoleArn ? { enableAssumeRole: true, assumeRoleArn: source.assumeRoleArn, ...source.externalId ? { assumeRoleExternalId: source.externalId } : {}, durationSeconds: 3600 } : {},
-      recurse: true
-    },
-    destructive: false
-  };
-  return {
-    id: collectorId(source),
-    type: "collection",
-    description,
-    ttl: "4h",
-    ignoreGroupJobsLimit: false,
-    removeFields: [],
-    resumeOnBoot: false,
-    schedule: {},
-    streamtags: ["chunker"],
-    workerAffinity: false,
-    collector,
-    input: { type: "collection", staleChannelFlushMs: 1e4, sendToRoutes: true, preprocess: { disabled: true }, throttleRatePerSec: "0", ...collectorRulesets(source).length ? { breakerRulesets: collectorRulesets(source) } : {} }
-  };
-}
-var LAKE_RULESET = "Cribl";
-function needsLakeRuleset(job) {
-  if (job.collector?.type !== "cribl_lake")
-    return false;
-  const r = job.input?.breakerRulesets;
-  return !Array.isArray(r) || r.length === 0;
-}
-function sameCollector(have, want) {
-  const a = have?.collector;
-  const b = want.collector;
-  if (!a || a.type !== b.type)
-    return false;
-  const rules = (j) => JSON.stringify(j?.input?.breakerRulesets ?? []);
-  return Object.entries(b.conf).every(([k, v]) => JSON.stringify(a.conf?.[k]) === JSON.stringify(v)) && rules(have) === rules(want);
-}
-function runBody(job, cfg, earliest, latest, mode = "run") {
-  const { history: _h, savedState: _s, ...rest } = job;
-  const input = { ...job.input };
-  if (needsLakeRuleset(job))
-    input.breakerRulesets = [LAKE_RULESET];
-  if (cfg.output) {
-    input.sendToRoutes = false;
-    input.output = cfg.output;
-    input.pipeline = cfg.pipeline ?? "passthru";
-  }
-  return { ...rest, input, run: { ...job.run, mode, timeRangeType: "absolute", earliest, latest } };
-}
-function readCollectStats(stats) {
-  const out = {};
-  const n4 = (k) => typeof stats?.[k] === "number" ? stats[k] : void 0;
-  out.read = n4("discoveredEvents");
-  out.filtered = n4("filteredEvents");
-  out.events = n4("collectedEvents");
-  out.bytes = n4("collectedBytes");
-  out.discovered = n4("totalResults");
-  const walk = (o, path) => {
-    if (!o || typeof o !== "object")
-      return;
-    for (const [k, v] of Object.entries(o)) {
-      const name = `${path}${k}`.toLowerCase();
-      if (typeof v === "number") {
-        if (out.events === void 0 && /event/.test(name) && !/discover|fail|drop/.test(name))
-          out.events = v;
-        if (out.bytes === void 0 && /bytes/.test(name) && !/discover|fail|drop/.test(name))
-          out.bytes = v;
-        if (out.discovered === void 0 && /discover|result/.test(name) && !/complete|bytes|fail|event/.test(name))
-          out.discovered = v;
-      } else if (k !== "state" && k !== "tasks")
-        walk(v, `${name}.`);
-    }
-  };
-  walk(stats, "");
-  for (const k of ["events", "bytes", "discovered", "read", "filtered"])
-    if (out[k] === void 0)
-      delete out[k];
-  return out;
-}
-function collectStatus(info) {
-  switch (info.state) {
-    case "finished":
-      return (info.tasks?.failed ?? 0) > 0 || (info.tasks?.orphaned ?? 0) > 0 ? "failed" : "completed";
-    case "cancelled":
-      return "canceled";
-    case "failed":
-    case "orphaned":
-      return "failed";
-    default:
-      return "running";
-  }
-}
-var isJobsFile = (path) => /(^|\/)jobs\.yml$/.test(path);
-var BUCKET = /^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$/;
-function validateCollect(cfg) {
-  if (!cfg)
-    return ["Stream Replay: choose the Worker Group and the Collector."];
-  const out = [];
-  if (!cfg.group || cfg.group === "__url__")
-    out.push("Stream Replay: choose the Worker Group that runs the Collector.");
-  const s = cfg.source;
-  if (s.kind === "saved" && !s.id.trim())
-    out.push("Stream Replay: choose a saved Collector.");
-  if (s.kind === "lake" && !s.dataset.trim())
-    out.push("Stream Replay: choose the Cribl Lake dataset to replay.");
-  if (s.kind === "s3") {
-    if (s.fromDataset === "")
-      out.push("Stream Replay: choose the Cribl Search dataset to copy the bucket from.");
-    else if (!BUCKET.test(s.bucket.trim()))
-      out.push("Stream Replay: enter the S3 bucket name (3 to 63 lowercase letters, numbers, dots or hyphens).");
-    if (s.assumeRoleArn?.trim() && !ROLE_ARN.test(s.assumeRoleArn.trim()))
-      out.push("Stream Replay: the role to assume must be an IAM role ARN, like arn:aws:iam::123456789012:role/replay.");
-    if (s.externalId?.trim() && !EXTERNAL_ID.test(s.externalId.trim()))
-      out.push("Stream Replay: the External ID can only use letters, numbers and + = , . @ : / - _ (2 to 1,224 characters).");
-    if (s.externalId?.trim() && !s.assumeRoleArn?.trim())
-      out.push("Stream Replay: an External ID goes with a role to assume; give the role too.");
-  }
-  return out;
-}
-function validateCollectTarget(cfg) {
-  if (!cfg)
-    return [];
-  const out = [];
-  if (cfg.output === "")
-    out.push("Stream Replay: choose the Destination, or send through the group's Routes.");
-  if (cfg.pipeline && !cfg.output)
-    out.push("Stream Replay: a Pipeline needs a Destination to send to.");
-  return out;
-}
 
 // shared/ids.ts
 var APP_PREFIX = "chunker_";
@@ -1542,8 +1476,10 @@ function validateHistory(config) {
   return out;
 }
 
-// shared/types.ts
+// shared/types/lake.ts
 var ENGINE_SIZES = ["3xsmall", "2xsmall", "xsmall", "small", "medium", "large", "xlarge", "2xlarge"];
+
+// shared/types/settings.ts
 var DEFAULT_SETTINGS = {
   engine: "auto",
   // 1.3.74: gentle defaults (1 at a time, at most 3, 3 retries). Runs are also always held to what
@@ -2100,295 +2036,458 @@ function readProvider(raw) {
   };
 }
 
-// shared/billy.ts
-function agentRequest(messages, sessionId, turnId) {
-  return { messages, sessionId, turnId, stream: false, context: { resources: { availableDatasets: [] }, files: {} }, tools: [] };
+// shared/text.ts
+function errMsg(e) {
+  return e instanceof Error ? e.message : String(e);
 }
-function xContext(appId) {
-  const json2 = JSON.stringify({ uiMode: "search", app: { id: appId } });
-  return btoa(json2);
-}
-function kqlRequest(prompt, datasets, currentKqlQuery, fields = []) {
-  return {
-    messages: [{ role: "user", content: prompt }],
-    datasets: datasets.map((id) => ({ id })),
-    fieldDescriptions: Object.fromEntries(fields.slice(0, 200).map((f) => [f, {}])),
-    currentKqlQuery
-  };
-}
-function replyText(body) {
-  const t = body.trim();
-  if (!t)
-    return "";
-  const pick = (o) => {
-    if (!o || typeof o !== "object")
-      return typeof o === "string" ? o : void 0;
-    const r = o;
-    const delta = r.delta;
-    const choice = r.choices?.[0];
-    const v = r.content ?? r.text ?? r.kql ?? r.query ?? r.translatedQuery ?? delta?.content ?? choice?.message?.content ?? choice?.delta?.content;
-    return typeof v === "string" ? v : void 0;
-  };
-  try {
-    const one = pick(JSON.parse(t));
-    if (one !== void 0)
-      return one;
-  } catch {
-  }
-  let last = "";
-  let deltas = "";
-  let parsed = false;
-  for (const raw of t.split("\n")) {
-    const line2 = raw.replace(/^data:\s*/, "").trim();
-    if (!line2 || line2 === "[DONE]")
-      continue;
-    let o;
-    try {
-      o = JSON.parse(line2);
-    } catch {
-      continue;
-    }
-    parsed = true;
-    const role = o?.role;
-    if (role === "tool" || o?.tool_calls)
-      continue;
-    const v = pick(o);
-    if (!v)
-      continue;
-    if (role === "assistant")
-      last = v;
-    else if (role === void 0)
-      deltas += v;
-  }
-  return last || deltas || (parsed ? "" : t);
-}
-function cleanKql(text) {
-  let k = text.trim();
-  const fence = /```(?:kql|kusto)?\s*\n?([\s\S]*?)```/i.exec(k);
-  if (fence)
-    k = fence[1].trim();
-  return k.replace(/^cribl\s*\|\s*/i, "").trim();
+function plural(n4, one, many = `${one}s`) {
+  return `${n4.toLocaleString("en-US")} ${n4 === 1 ? one : many}`;
 }
 
-// shared/api.ts
-var SAMPLE_EVENTS = 200;
-var SAMPLE_SECONDS = 20;
-function jobLine(i) {
-  const t = i.tasks;
-  const parts = [`state ${i.state}`];
-  if (t)
-    parts.push(`tasks ${t.finished ?? 0} finished, ${t.inFlight ?? 0} running, ${t.failed ?? 0} failed of ${t.count ?? 0}`);
-  if (i.discovered !== void 0)
-    parts.push(`${i.discovered.toLocaleString("en-US")} files found`);
-  if (i.bytes !== void 0)
-    parts.push(`${i.bytes.toLocaleString("en-US")} bytes read`);
-  if (i.events !== void 0)
-    parts.push(`${i.events.toLocaleString("en-US")} events`);
-  if (i.filtered)
-    parts.push(`${i.filtered.toLocaleString("en-US")} of ${(i.read ?? i.filtered).toLocaleString("en-US")} read dropped by the time range`);
-  if (i.reason)
-    parts.push(`reason: ${i.reason}`);
-  return parts.join(", ");
+// shared/streamLoad.ts
+var GB_PER_DAY_PER_PROCESS = { arm: 480, x86: 200 };
+var GB = 1e9;
+var DAY = 86400;
+var ingestOf = (rate) => rate * GB / DAY;
+function capacityOf(workers) {
+  return workers.reduce((n4, w) => n4 + w.processes * (w.arm ? GB_PER_DAY_PER_PROCESS.arm : GB_PER_DAY_PER_PROCESS.x86), 0) * GB / DAY;
 }
-function maskSecrets(v) {
-  if (Array.isArray(v))
-    return v.map(maskSecrets);
-  if (!v || typeof v !== "object")
-    return v;
-  return Object.fromEntries(Object.entries(v).map(([k, x]) => [k, /secret|password|token|apikey|accesskey|externalid|credential/i.test(k) && x !== void 0 && x !== "" ? "(hidden)" : maskSecrets(x)]));
-}
-var ApiError = class extends Error {
-  constructor(status, message, retryAfterMs2) {
-    super(message);
-    this.name = "ApiError";
-    this.status = status;
-    if (retryAfterMs2 !== void 0)
-      this.retryAfterMs = retryAfterMs2;
-  }
-};
-var SEARCH_GROUP = "default_search";
-function isTerminalJobStatus(s) {
-  return s === "completed" || s === "failed" || s === "canceled";
-}
-function toEngine(e) {
-  return {
-    id: String(e.id),
-    tierSize: typeof e.tierSize === "string" ? e.tierSize : void 0,
-    status: typeof e.status === "string" ? e.status.toLowerCase() : void 0,
-    description: typeof e.description === "string" ? e.description : void 0,
-    deleting: typeof e.deletionStartedAt === "number" && e.deletionStartedAt > 0
+function streamGroupsOf(config) {
+  const out = [];
+  const add = (group, outputs = [], http = true) => {
+    if (!group || group === "__url__")
+      return;
+    const have = out.find((g) => g.group === group);
+    if (have) {
+      have.outputs = [.../* @__PURE__ */ new Set([...have.outputs, ...outputs])];
+      have.http ||= http;
+    } else
+      out.push({ group, outputs: [...outputs], http });
   };
+  if (config.delivery === "collect")
+    add(config.collect?.group, config.collect?.output ? [config.collect.output] : [], false);
+  if (config.delivery === "direct")
+    add(config.send?.group, config.send?.routing?.mode === "route" ? config.send.routing.outputs : []);
+  if (config.delivery === "lake") {
+    for (const d of config.lake?.destinations ?? [])
+      if (d.kind === "stream")
+        add(d.send?.group, d.send?.routing?.mode === "route" ? d.send.routing.outputs : []);
+  }
+  return out;
 }
-var DATASET_VIEW_TYPE = "dataset_view";
-var LAKEHOUSE_TYPES = /^(cribl_search|cribl_local)$/i;
-var MIGRATABLE_TYPES = /^(cribl_lake|s3|aws_s3|s3_.*|cribl_lake_.*)$/i;
-var CallBudget = class {
-  constructor(limit, opts = {}) {
-    this.used = 0;
-    this.limit = limit;
-    this.hard = !!opts.hard;
+var STREAM_CHECK_MS = 2 * 6e4;
+var STREAM_WINDOW_S = 300;
+var STREAM_RECOVER_MS = 6 * 6e4;
+function pressured(load, outputs, baseline = []) {
+  const watch = (o) => outputs.length ? outputs.includes(o.id) : !baseline.includes(o.id);
+  const names = load.outputs.filter((o) => watch(o) && (o.blocked > 0 || o.backpressure > 0 || o.health >= 2)).map((o) => o.id);
+  return { names, source: (load.source ?? 0) >= 1 };
+}
+async function trackStreamPressure(run, now, api, inFlight, canSpend) {
+  const groups = streamGroupsOf(run.config);
+  if (!groups.length || run.config.streamPressure === false) {
+    delete run.stream;
+    return [];
   }
-  get remaining() {
-    return this.limit - this.used;
-  }
-  take() {
-    if (this.hard && this.used >= this.limit) {
-      throw new ApiError(429, `This request used its ${this.limit} Cribl API calls. Try again in a minute; the app shares its call limit with the run engine.`);
+  const w = run.stream ??= {};
+  if (w.unreadable || w.checkedAt !== void 0 && now - w.checkedAt < STREAM_CHECK_MS)
+    return [];
+  if (canSpend && !canSpend(groups.length * 2))
+    return [];
+  w.checkedAt = now;
+  const notes = [];
+  const hit = [];
+  const first = !w.baseline;
+  const baseline = [];
+  for (const g of groups) {
+    let load;
+    try {
+      load = await api.streamGroupLoad(g.group, STREAM_WINDOW_S);
+    } catch (e) {
+      w.unreadable = errMsg(e);
+      return [{ level: "info", message: `The app can't read Worker Group ${g.group}'s metrics (${w.unreadable}), so the run won't slow down when Stream backs up. Watch the group in Stream's Monitoring.` }];
     }
-    this.used++;
+    if (first)
+      baseline.push(...load.outputs.filter((o) => o.blocked > 0 || o.health >= 2).map((o) => `${g.group}/${o.id}`));
+    const p = pressured(load, g.outputs, (w.baseline ?? baseline).filter((b) => b.startsWith(`${g.group}/`)).map((b) => b.slice(g.group.length + 1)));
+    if (p.names.length)
+      hit.push(`Destination ${p.names.join(", ")} in ${g.group}`);
+    if (p.source && g.http)
+      hit.push(`the Cribl HTTP Source in ${g.group}`);
   }
-};
-async function toError(res) {
-  const text = await res.text().catch(() => "");
-  let message = text;
-  try {
-    const body = JSON.parse(text);
-    if (body?.message)
-      message = body.message;
-    else if (typeof body?.error === "string")
-      message = body.error;
-    const details = body?.details ?? body?.errors;
-    if (details)
-      message = `${message ? `${message} ` : ""}${JSON.stringify(details).slice(0, 400)}`;
-  } catch {
-  }
-  throw new ApiError(res.status, `${message.trim() || "No details returned"} (HTTP ${res.status})`, retryAfterMs(res.headers?.get?.("retry-after") ?? null));
-}
-function retryAfterMs(v, now = Date.now()) {
-  if (!v)
-    return void 0;
-  const secs = Number(v);
-  if (Number.isFinite(secs))
-    return Math.max(0, secs * 1e3);
-  const at = Date.parse(v);
-  return Number.isFinite(at) ? Math.max(0, at - now) : void 0;
-}
-function parseResults(text) {
-  const rows = [];
-  let total;
-  for (const line2 of text.split("\n")) {
-    const t = line2.trim();
-    if (!t)
-      continue;
-    const obj = JSON.parse(t);
-    if (obj && typeof obj === "object" && "isFinished" in obj && "job" in obj) {
-      const n4 = obj.totalEventCount ?? obj.persistedEventCount;
-      if (typeof n4 === "number")
-        total = n4;
-    } else {
-      rows.push(obj);
+  if (first)
+    w.baseline = baseline;
+  const max2 = run.config.concurrency;
+  if (hit.length) {
+    w.pressureAt = now;
+    w.reason = hit.join(" and ");
+    const from = w.limit ?? Math.max(1, Math.min(max2, inFlight || max2));
+    const next = Math.max(1, from - (w.limit === void 0 && from < max2 ? 0 : 1));
+    if (w.limit === void 0 || next < w.limit) {
+      w.limit = next;
+      const what = run.config.delivery === "collect" ? next === 1 ? "Collector run" : "Collector runs" : next === 1 ? "search" : "searches";
+      notes.push({ level: "warn", message: `Stream is backing up (${w.reason}), so the run is running at most ${next} ${what} at a time to keep live data flowing. It raises it again when Stream catches up.` });
     }
+    return notes;
   }
-  return { rows, total };
-}
-function resultsHeader(text) {
-  const head = text.split("\n").find((l) => l.includes('"isFinished"'));
-  if (!head)
-    return {};
-  try {
-    const h = JSON.parse(head);
-    return {
-      finished: Boolean(h.isFinished),
-      stored: typeof h.persistedEventCount === "number" ? h.persistedEventCount : void 0,
-      matched: typeof h.totalEventCount === "number" ? h.totalEventCount : void 0,
-      limited: Array.isArray(h.warnings) && h.warnings.some((w) => w?.type === "MAX_RESULTS_PER_SEARCH")
-    };
-  } catch {
-    return {};
+  if (w.limit !== void 0 && (w.pressureAt === void 0 || now - w.pressureAt >= STREAM_RECOVER_MS)) {
+    w.pressureAt = now;
+    w.limit += 1;
+    if (w.limit >= max2) {
+      delete w.limit;
+      delete w.reason;
+      notes.push({ level: "info", message: `Stream caught up; back to ${max2} at a time.` });
+    } else
+      notes.push({ level: "info", message: `Stream is keeping up; raised to ${w.limit} at a time.` });
   }
+  return notes;
 }
-var ms = (v) => typeof v === "number" && v > 0 ? v : void 0;
-var PROVISIONING_GRACE_MS = 5 * 6e4;
-function provisioningOf(body) {
-  const b = body;
-  const p = b?.pendingComputeNodeStatuses ?? b?.items?.[0]?.pendingComputeNodeStatuses;
-  if (!p)
+
+// shared/collectSetup.ts
+var TOKEN = /\$\{/;
+function splitBucketTemplate(template, path, region) {
+  const t = template.trim().replace(/^s3:\/\//, "");
+  const slash = t.indexOf("/");
+  const bucket = slash < 0 ? t : t.slice(0, slash);
+  if (!bucket || TOKEN.test(bucket))
     return void 0;
-  if ((p.countCold ?? 0) > 0)
-    return "cold";
-  if ((p.countWarm ?? 0) > 0)
-    return "warm";
+  const rest = path?.trim() ? path.trim() : slash < 0 ? "" : t.slice(slash + 1);
+  const clean = rest.replace(/^\/+/, "");
+  return { bucket, path: clean ? `/${clean}` : "", ...region ? { region } : {} };
+}
+function providerAuth(provider) {
+  if (!provider)
+    return { kind: "unknown" };
+  const method = String(provider.awsAuthenticationMethod ?? "auto");
+  const arn = typeof provider.assumeRoleArn === "string" ? provider.assumeRoleArn.trim() : "";
+  const ext = typeof provider.assumeRoleExternalId === "string" ? provider.assumeRoleExternalId.trim() : "";
+  const base = method === "manual" || method === "secret" ? "keys" : "auto";
+  if (provider.enableAssumeRole !== false && arn)
+    return { kind: "role", roleArn: arn, ...ext ? { externalId: ext } : {}, base };
+  return base === "keys" ? { kind: "keys" } : { kind: "auto" };
+}
+function searchS3Source(dataset, provider) {
+  const notes = [];
+  const locations = [];
+  const add = (bucket, path, region, scheme, filters) => {
+    if (typeof bucket !== "string" || !bucket)
+      return;
+    const loc = splitBucketTemplate(bucket, typeof path === "string" ? path : void 0, typeof region === "string" ? region : typeof provider?.region === "string" ? provider.region : void 0);
+    if (!loc) {
+      notes.push(`The bucket name in "${bucket}" is itself a template; a Stream S3 Collector reads one bucket, so choose it under An S3 bucket instead.`);
+      return;
+    }
+    const fs = Array.isArray(filters) ? filters : [];
+    const splunk = scheme === "ddss" || fs.some((f) => /splunk_journal/i.test(f.dataTypeId ?? "") || /journal\.zst/i.test(f.filter ?? ""));
+    const narrow = fs.map((f) => f.filter).filter((f) => !!f && f !== "**" && f !== "*");
+    if (narrow.length && !splunk)
+      notes.push(`Cribl Search reads only the files matching ${narrow.join(", ")} under s3://${loc.bucket}${loc.path}; the Collector reads every file under its path, so narrow the path if other files sit there.`);
+    if (splunk)
+      notes.push(`${loc.bucket} is partitioned as Splunk DDSS (Splunk journal files). Cribl Search reads them with its Splunk journal datatype; check that the Stream Collector's Event Breakers can read them with Check access and a short run first.`);
+    if (!locations.some((l) => l.bucket === loc.bucket && l.path === loc.path))
+      locations.push(loc);
+  };
+  const paths = Array.isArray(dataset.paths) ? dataset.paths : [];
+  for (const p of paths)
+    add(p.bucket, p.path, p.region, p.partitioningScheme, p.filters);
+  if (!paths.length)
+    add(dataset.bucket, dataset.path, dataset.region, dataset.partitioningScheme);
+  for (const p of Array.isArray(dataset.extraPaths) ? dataset.extraPaths : [])
+    add(p.bucket, p.path, p.region ?? dataset.region);
+  const auth = providerAuth(provider);
+  if (auth.kind === "keys")
+    notes.push("Its provider signs in with access keys, which the app never copies (Cribl hides them anyway). Save an S3 Collector with the keys, or a secret, in Stream, then choose A saved Collector.");
+  if (auth.kind === "role" && auth.base === "keys")
+    notes.push("Its provider assumes the role with access keys as the base sign-in. Cribl-managed Workers use their own AWS role as the base instead, so the role must trust the Worker Group (see the trust policy step).");
+  const types = [...new Set(paths.flatMap((p) => (Array.isArray(p.filters) ? p.filters : []).map((f) => f.dataTypeId).filter((d) => !!d)))];
+  const rulesets = Array.isArray(dataset.breakerRulesets) ? dataset.breakerRulesets.filter((r) => typeof r === "string") : [];
+  if (types.length)
+    notes.push(`Search's Datatypes (${types.join(", ")}) don't carry over: the Collector breaks events with Stream's Event Breakers (Cribl's defaults handle JSON, CSV and most logs). Check a short run's events before a long one.`);
+  return { datasetId: String(dataset.id ?? ""), provider: typeof dataset.provider === "string" ? dataset.provider : void 0, locations, auth, rulesets: types.length ? [] : rulesets, types, notes };
+}
+function identityFromEnv(env) {
+  if (!env)
+    return {};
+  const cfg = String(env.CRIBL_CLOUD_TENANT_CONFIG ?? "");
+  const m = cfg.match(/^s3:\/\/[^/]+\/(\d{12})\/[^/]+\/([^/]+)/);
+  const account = typeof env.ACCOUNTID === "string" && /^\d{12}$/.test(env.ACCOUNTID) ? env.ACCOUNTID : m?.[1];
+  const workspace = typeof env.CRIBL_WORKSPACE_NAME === "string" && env.CRIBL_WORKSPACE_NAME ? env.CRIBL_WORKSPACE_NAME : m?.[2];
+  return { ...account ? { account } : {}, ...workspace ? { workspace } : {} };
+}
+var ROLE_ARN = /^arn:aws[a-z-]*:iam::\d{12}:role\/[\w+=,.@/-]+$/;
+var EXTERNAL_ID = /^[\w+=,.@:/-]{2,1224}$/;
+function savedS3(job) {
+  const c = job?.collector;
+  if (c?.type !== "s3" || !c.conf)
+    return void 0;
+  const s = (k) => typeof c.conf[k] === "string" && c.conf[k] ? String(c.conf[k]) : void 0;
+  const bucket = s("bucket")?.replace(/^(['"`])(.*)\1$/, "$2");
+  return { bucket, path: s("path"), region: s("region"), method: s("awsAuthenticationMethod") ?? "auto", roleArn: c.conf.enableAssumeRole ? s("assumeRoleArn") : void 0, externalId: c.conf.enableAssumeRole ? s("assumeRoleExternalId") : void 0 };
+}
+function principalFromError(message) {
+  const m = message?.match(/arn:(aws[a-z-]*):sts::(\d{12}):assumed-role\/([\w+=,.@-]+)\//);
+  return m ? `arn:${m[1]}:iam::${m[2]}:role/${m[3]}` : void 0;
+}
+function collectErrorAdvice(message, ctx = {}) {
+  if (!message)
+    return void 0;
+  const m = message;
+  if (/not authorized to perform:?\s*sts:AssumeRole|AssumeRole.*(denied|not authorized)|sts:AssumeRole/i.test(m)) {
+    const who = principalFromError(m);
+    return `AWS refused to let ${ctx.group ? `${ctx.group}'s Workers` : "the Workers"}${who ? ` (${who})` : ""} assume ${ctx.roleArn ?? "the role"}: add ${who ?? "the Worker Group's ARN (Cribl.Cloud, Access > Trust)"} to the role's trust policy, with the same External ID. New run's Collector setup shows the statement.`;
+  }
+  if (/kms|KMS\.|decrypt/i.test(m))
+    return "The objects are KMS-encrypted: allow kms:Decrypt on that key for the role, and in the key's policy.";
+  if (/NoSuchBucket|bucket does not exist/i.test(m))
+    return `There is no bucket ${ctx.bucket ?? "by that name"}: check the name.`;
+  if (/PermanentRedirect|AuthorizationHeaderMalformed|wrong region|region .* is wrong|\b301\b/i.test(m))
+    return "The bucket is in another region: set the Collector's region to the bucket's.";
+  if (/InvalidAccessKeyId|SignatureDoesNotMatch|ExpiredToken|Could not load credentials|Missing credentials|CredentialsError/i.test(m))
+    return "The Workers have no usable AWS sign-in: on Azure-based or hybrid groups without an AWS identity, save the Collector with access keys (or a secret) in Stream; for keys, check they are current.";
+  if (/AccessDenied|Access Denied|\b403\b|Forbidden/i.test(m))
+    return `AWS denied reading ${ctx.bucket ? `s3://${ctx.bucket}` : "the bucket"}: the role${ctx.roleArn ? ` ${ctx.roleArn}` : ""} (or a bucket policy) must allow s3:ListBucket on the bucket and s3:GetObject on the objects. New run's Collector setup shows the policy.`;
   return void 0;
 }
-function isProvisioningFailure(item) {
-  const errs = item?.errorStateConfig?.errors;
-  return Array.isArray(errs) && errs.some((e) => typeof e?.category === "string" && (e.category === "compute_provisioning_error" || e.category.startsWith("cpe_")));
-}
-var PROVISIONING_FAILED = "Cribl Search couldn't provision compute for this search. This is usually brief: try again in a minute.";
-var ProvisioningError = class extends Error {
-  constructor(message) {
-    super(message);
-    this.name = "ProvisioningError";
+
+// shared/breakers.ts
+var DEFAULT_MAX_EVENT_BYTES = 51200;
+var str = (v) => typeof v === "string" && v ? v : void 0;
+function parseRulesets(items) {
+  if (!Array.isArray(items))
+    return [];
+  const out = [];
+  for (const it of items) {
+    const id = str(it?.id);
+    if (!id)
+      continue;
+    const rules = (Array.isArray(it.rules) ? it.rules : []).map((r) => ({
+      name: str(r?.name) ?? "(unnamed rule)",
+      ...str(r?.type) ? { type: str(r.type) } : {},
+      ...str(r?.condition) ? { condition: str(r.condition) } : {},
+      ...str(r?.jsonArrayField) ? { jsonArrayField: str(r.jsonArrayField) } : {},
+      ...r?.disabled === true ? { disabled: true } : {}
+    }));
+    out.push({ id, ...str(it.description) ? { description: str(it.description) } : {}, rules });
   }
+  return out.sort((a, b) => a.id.localeCompare(b.id));
+}
+var named = (re) => (r) => re.test(r.name);
+var KINDS = {
+  cloudtrail: {
+    label: "AWS CloudTrail",
+    match: /cloudtrail/,
+    rule: (r) => r.type === "json_array" && /^records$/i.test(r.jsonArrayField ?? "") || /cloudtrail/i.test(r.name),
+    shipped: ["AWS Ruleset"],
+    build: "a rule of type JSON Array with Array field Records (timestamp field eventTime)"
+  },
+  vpcflow: { label: "AWS VPC Flow Logs", match: /vpc[-_ ]?flow|flowlogs|vpcflowlogs/, rule: named(/vpc/i), shipped: ["AWS Ruleset"], build: "a rule for VPC Flow Logs (one record per line, with the header line skipped)", defaultOk: true },
+  alb: { label: "AWS ALB access logs", match: /elasticloadbalancing.*app\.|(^|[^a-z])alb([^a-z]|$)/, rule: named(/alb/i), shipped: ["AWS Ruleset"], build: "a rule for ALB access logs", defaultOk: true },
+  elb: { label: "AWS ELB access logs", match: /elasticloadbalancing|(^|[^a-z])elb([^a-z]|$)/, rule: named(/elb/i), shipped: ["AWS Ruleset"], build: "a rule for ELB access logs", defaultOk: true },
+  cloudfront: { label: "AWS CloudFront logs", match: /cloudfront/, rule: named(/cloudfront/i), shipped: ["AWS Ruleset"], build: "a rule for CloudFront logs (header lines start with #)", defaultOk: true },
+  csv: { label: "CSV files", match: /\.csv(\.gz)?$|\.csv\//, rule: (r) => r.type === "csv" || /csv/i.test(r.name), shipped: ["CSV Ruleset"], build: "a rule of type CSV", defaultOk: false },
+  ndjson: { label: "NDJSON", match: /\.ndjson|\.jsonl/, rule: (r) => r.type === "json" || /ndjson/i.test(r.name), shipped: ["Cribl"], build: "", defaultOk: true }
 };
-function isCanceledInfo(info) {
-  return /\bcancel+(ed|ation)\b|queue limit reached/i.test(info);
+var WINDOW_SECONDS = { "24h": 86400, "7d": 7 * 86400, "30d": 30 * 86400 };
+var slug = (t) => t.toLowerCase().replace(/[^a-z0-9]+/g, "_").replace(/^_+|_+$/g, "").slice(0, 30) || "x";
+function appRulesetId(spec) {
+  return `chunker_json_array_${slug(spec.arrayField)}${spec.timeField ? `_${slug(spec.timeField)}` : ""}`;
 }
-function jobError(item) {
-  const info = item?.completionInfo;
-  if (info !== void 0 && info !== null && info !== "")
-    return typeof info === "string" ? info : JSON.stringify(info);
-  const errs = item?.errorStateConfig?.errors;
-  const msgs = Array.isArray(errs) ? errs.map((e) => typeof e?.message === "string" ? e.message.replace(/^Error running search:\s*/, "") : "").filter(Boolean) : [];
-  if (!msgs.length)
-    return void 0;
-  return [...new Set(msgs)].map((m) => {
-    const unset = m.match(/must be set to exact values by Provider\s+(\S+):\s*(.+)$/);
-    if (!unset)
-      return m;
-    const names = unset[2].split(/\s*,\s*/).filter(Boolean);
-    return `${m}. The query must set ${names.join(" and ")} for provider ${unset[1]}, for example ${names.map((n4) => `${n4}='\u2026'`).join(" ")}.`;
-  }).join(" ");
-}
-function toJobInfo(item) {
-  const owner = item.appOwner;
-  const appId = typeof item.appId === "string" && item.appId ? item.appId : typeof owner?.appId === "string" && owner.appId ? owner.appId : void 0;
+function buildAppRuleset(spec) {
   return {
-    id: String(item.id ?? ""),
-    query: String(item.query ?? ""),
-    earliest: item.earliest,
-    latest: item.latest,
-    status: String(item.status ?? "unknown"),
-    user: typeof item.user === "string" ? item.user : typeof item.userName === "string" ? item.userName : void 0,
-    displayUser: typeof item.displayUsername === "string" && item.displayUsername !== "unknown" ? item.displayUsername : void 0,
-    appId,
-    appOwned: !!appId && item.user === appId,
-    created: ms(item.timeCreated),
-    started: ms(item.timeStarted),
-    completed: ms(item.timeCompleted),
-    completionInfo: jobError(item),
-    raw: item
+    id: appRulesetId(spec),
+    lib: "custom",
+    description: `Made by the Chunker app for Stream Replay: one event per item of ${spec.arrayField}.`,
+    tags: "chunker",
+    rules: [{
+      name: `JSON Array ${spec.arrayField}`,
+      condition: "true",
+      type: "json_array",
+      timestampAnchorRegex: "/^/",
+      timestamp: { type: "auto", length: 150 },
+      timestampTimezone: "utc",
+      maxEventBytes: DEFAULT_MAX_EVENT_BYTES,
+      jsonExtractAll: false,
+      eventBreakerRegex: "/[\\n\\r]+(?!\\s)/",
+      jsonArrayField: spec.arrayField,
+      ...spec.timeField ? { jsonTimeField: spec.timeField } : {},
+      disabled: false
+    }]
   };
 }
-function taskErrorText(body) {
-  const items = [];
-  const take = (v) => {
-    if (!v || typeof v !== "object")
-      return;
-    const o = v;
-    if (Array.isArray(o.items))
-      items.push(...o.items);
-    else
-      items.push(v);
-  };
-  try {
-    take(JSON.parse(body));
-  } catch {
-    for (const line2 of body.split("\n")) {
-      try {
-        if (line2.trim())
-          take(JSON.parse(line2));
-      } catch {
-      }
-    }
+function sameRuleset(have, want) {
+  if (!have)
+    return false;
+  const key = (r) => JSON.stringify((Array.isArray(r.rules) ? r.rules : []).map((x) => [x.type, x.condition, x.jsonArrayField, x.jsonTimeField ?? null, x.maxEventBytes, x.disabled === true]));
+  return key(have) === key(want);
+}
+var isBreakersFile = (path) => /(^|\/)breakers\.yml$/.test(path);
+function collectorRulesets(source) {
+  if (source.kind !== "s3")
+    return [];
+  const own = source.newRuleset ? [appRulesetId(source.newRuleset)] : [];
+  return [...own, ...(source.breakerRulesets ?? []).filter((r) => !own.includes(r))];
+}
+function rulesHash(ids) {
+  let h = 2166136261;
+  const t = ids.join("|");
+  for (let i = 0; i < t.length; i++) {
+    h ^= t.charCodeAt(i);
+    h = Math.imul(h, 16777619) >>> 0;
   }
-  const msgs = [...new Set(items.map((e) => (typeof e.error?.reason === "string" ? e.error.reason : e.error?.reason?.message) ?? e.error?.message).filter((m) => !!m).map(trimAwsLink))];
-  return msgs.length ? msgs.slice(0, 3).join("; ") : void 0;
+  return h.toString(36).slice(0, 6);
 }
-function trimAwsLink(m) {
-  return m.replace(/\.?\s*Go to https:\/\/\S+ for complete details, or call the GetRequestAuthorizationDetails API with the following authorization id: (\S+)/, " (AWS authorization id $1)").trim();
+
+// shared/collect.ts
+var COLLECTOR_PREFIX = "chunker_";
+function collectorId(source) {
+  if (source.kind === "saved")
+    return source.id;
+  const slug2 = (t) => t.toLowerCase().replace(/[^a-z0-9]+/g, "_").replace(/^_+|_+$/g, "").slice(0, 60);
+  if (source.kind === "lake")
+    return `${COLLECTOR_PREFIX}lake_${slug2(source.dataset)}`;
+  const rules = collectorRulesets(source);
+  return `${COLLECTOR_PREFIX}s3_${slug2(`${source.bucket}_${source.path ?? ""}`)}${rules.length ? `_b${rulesHash(rules)}` : ""}`;
 }
-var CriblApi = class {
+var jsString = (t) => `'${t.replace(/\\/g, "\\\\").replace(/'/g, "\\'")}'`;
+function buildCollector(source, description) {
+  const collector = source.kind === "lake" ? { type: "cribl_lake", conf: { storageLocationId: "cribl_lake", dataset: source.dataset }, destructive: false } : {
+    type: "s3",
+    conf: {
+      bucket: jsString(source.bucket),
+      path: source.path ?? "",
+      ...source.region ? { region: source.region } : {},
+      // The Workers' own IAM role (auto); with an ARN, Stream assumes that role on top of it.
+      awsAuthenticationMethod: "auto",
+      ...source.assumeRoleArn ? { enableAssumeRole: true, assumeRoleArn: source.assumeRoleArn, ...source.externalId ? { assumeRoleExternalId: source.externalId } : {}, durationSeconds: 3600 } : {},
+      recurse: true
+    },
+    destructive: false
+  };
+  return {
+    id: collectorId(source),
+    type: "collection",
+    description,
+    ttl: "4h",
+    ignoreGroupJobsLimit: false,
+    removeFields: [],
+    resumeOnBoot: false,
+    schedule: {},
+    streamtags: ["chunker"],
+    workerAffinity: false,
+    collector,
+    input: { type: "collection", staleChannelFlushMs: 1e4, sendToRoutes: true, preprocess: { disabled: true }, throttleRatePerSec: "0", ...collectorRulesets(source).length ? { breakerRulesets: collectorRulesets(source) } : {} }
+  };
+}
+var LAKE_RULESET = "Cribl";
+function needsLakeRuleset(job) {
+  if (job.collector?.type !== "cribl_lake")
+    return false;
+  const r = job.input?.breakerRulesets;
+  return !Array.isArray(r) || r.length === 0;
+}
+function sameCollector(have, want) {
+  const a = have?.collector;
+  const b = want.collector;
+  if (!a || a.type !== b.type)
+    return false;
+  const rules = (j) => JSON.stringify(j?.input?.breakerRulesets ?? []);
+  return Object.entries(b.conf).every(([k, v]) => JSON.stringify(a.conf?.[k]) === JSON.stringify(v)) && rules(have) === rules(want);
+}
+function runBody(job, cfg, earliest, latest, mode = "run") {
+  const { history: _h, savedState: _s, ...rest } = job;
+  const input = { ...job.input };
+  if (needsLakeRuleset(job))
+    input.breakerRulesets = [LAKE_RULESET];
+  if (cfg.output) {
+    input.sendToRoutes = false;
+    input.output = cfg.output;
+    input.pipeline = cfg.pipeline ?? "passthru";
+  }
+  return { ...rest, input, run: { ...job.run, mode, timeRangeType: "absolute", earliest, latest } };
+}
+function readCollectStats(stats) {
+  const out = {};
+  const n4 = (k) => typeof stats?.[k] === "number" ? stats[k] : void 0;
+  out.read = n4("discoveredEvents");
+  out.filtered = n4("filteredEvents");
+  out.events = n4("collectedEvents");
+  out.bytes = n4("collectedBytes");
+  out.discovered = n4("totalResults");
+  const walk = (o, path) => {
+    if (!o || typeof o !== "object")
+      return;
+    for (const [k, v] of Object.entries(o)) {
+      const name = `${path}${k}`.toLowerCase();
+      if (typeof v === "number") {
+        if (out.events === void 0 && /event/.test(name) && !/discover|fail|drop/.test(name))
+          out.events = v;
+        if (out.bytes === void 0 && /bytes/.test(name) && !/discover|fail|drop/.test(name))
+          out.bytes = v;
+        if (out.discovered === void 0 && /discover|result/.test(name) && !/complete|bytes|fail|event/.test(name))
+          out.discovered = v;
+      } else if (k !== "state" && k !== "tasks")
+        walk(v, `${name}.`);
+    }
+  };
+  walk(stats, "");
+  for (const k of ["events", "bytes", "discovered", "read", "filtered"])
+    if (out[k] === void 0)
+      delete out[k];
+  return out;
+}
+function collectStatus(info) {
+  switch (info.state) {
+    case "finished":
+      return (info.tasks?.failed ?? 0) > 0 || (info.tasks?.orphaned ?? 0) > 0 ? "failed" : "completed";
+    case "cancelled":
+      return "canceled";
+    case "failed":
+    case "orphaned":
+      return "failed";
+    default:
+      return "running";
+  }
+}
+var isJobsFile = (path) => /(^|\/)jobs\.yml$/.test(path);
+var BUCKET = /^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$/;
+function validateCollect(cfg) {
+  if (!cfg)
+    return ["Stream Replay: choose the Worker Group and the Collector."];
+  const out = [];
+  if (!cfg.group || cfg.group === "__url__")
+    out.push("Stream Replay: choose the Worker Group that runs the Collector.");
+  const s = cfg.source;
+  if (s.kind === "saved" && !s.id.trim())
+    out.push("Stream Replay: choose a saved Collector.");
+  if (s.kind === "lake" && !s.dataset.trim())
+    out.push("Stream Replay: choose the Cribl Lake dataset to replay.");
+  if (s.kind === "s3") {
+    if (s.fromDataset === "")
+      out.push("Stream Replay: choose the Cribl Search dataset to copy the bucket from.");
+    else if (!BUCKET.test(s.bucket.trim()))
+      out.push("Stream Replay: enter the S3 bucket name (3 to 63 lowercase letters, numbers, dots or hyphens).");
+    if (s.assumeRoleArn?.trim() && !ROLE_ARN.test(s.assumeRoleArn.trim()))
+      out.push("Stream Replay: the role to assume must be an IAM role ARN, like arn:aws:iam::123456789012:role/replay.");
+    if (s.externalId?.trim() && !EXTERNAL_ID.test(s.externalId.trim()))
+      out.push("Stream Replay: the External ID can only use letters, numbers and + = , . @ : / - _ (2 to 1,224 characters).");
+    if (s.externalId?.trim() && !s.assumeRoleArn?.trim())
+      out.push("Stream Replay: an External ID goes with a role to assume; give the role too.");
+  }
+  return out;
+}
+function validateCollectTarget(cfg) {
+  if (!cfg)
+    return [];
+  const out = [];
+  if (cfg.output === "")
+    out.push("Stream Replay: choose the Destination, or send through the group's Routes.");
+  if (cfg.pipeline && !cfg.output)
+    out.push("Stream Replay: a Pipeline needs a Destination to send to.");
+  return out;
+}
+
+// shared/api/base.ts
+var CriblBase = class {
   constructor(fetchFn, base, budget) {
     this.fetchFn = fetchFn;
     this.base = base.replace(/\/$/, "");
@@ -2753,6 +2852,10 @@ var CriblApi = class {
     const items = (await res.json())?.items ?? [];
     return items.filter((g) => g.id && !g.isFleet && !g.isSearch && !g.onPrem).map((g) => ({ id: String(g.id), name: String(g.name || g.id) }));
   }
+};
+
+// shared/api/stream.ts
+var CriblStream = class extends CriblBase {
   // ---- Stream Replay: a Worker Group's size and load (shared/streamLoad.ts) ----------------------
   /** A Worker Group's size: Cribl-managed or not, its connected Workers and their processes. */
   async groupSize(group) {
@@ -3419,6 +3522,10 @@ var CriblApi = class {
     const v = (await res.json())?.items?.[0];
     return typeof v === "string" ? v : void 0;
   }
+};
+
+// shared/api/data.ts
+var CriblData = class extends CriblStream {
   // ---- Notification targets and saved searches (run alerts, shared/notify.ts) --------------------
   /** Every notification target (all types; pickableTargets filters them). Empty when none exist. */
   async notificationTargets() {
@@ -3855,6 +3962,10 @@ var CriblApi = class {
     if (!res.ok)
       return toError(res);
   }
+};
+
+// shared/api.ts
+var CriblApi = class extends CriblData {
   // ---- Billy (Cribl AI Copilot); see shared/billy.ts ---------------------------------------------
   /** Plain English to KQL with Billy's KQL assistant. */
   async billyKql(prompt, datasets, currentQuery, fields, appId, signal) {
@@ -3924,99 +4035,6 @@ var CriblApi = class {
       return toError(res);
   }
 };
-function parseExportStats(rows) {
-  const num2 = (r, re) => {
-    for (const [k, v] of Object.entries(r)) {
-      if (re.test(k) && typeof v === "number" && Number.isFinite(v))
-        return v;
-      if (re.test(k) && typeof v === "string" && /^\d+$/.test(v))
-        return Number(v);
-    }
-    return void 0;
-  };
-  let sum = 0;
-  let dropped;
-  let seen = false;
-  let deltas = false;
-  let totals = 0;
-  for (const r of rows) {
-    const delta = num2(r, /^eventsOut$/);
-    const total = num2(r, /^totalEventsOut$/);
-    if (delta === void 0 && total === void 0)
-      continue;
-    seen = true;
-    if (delta !== void 0) {
-      sum += delta;
-      deltas = true;
-    } else if (/complete|stopped/i.test(String(r.status ?? "")))
-      totals += total;
-    const d = num2(r, /^(events_?dropped|dropped(_?events)?|totalEventsDropped)$/i);
-    if (d !== void 0)
-      dropped = Math.max(dropped ?? 0, d);
-  }
-  if (seen)
-    return { sent: deltas ? sum : totals, dropped };
-  for (const r of rows) {
-    const sent = num2(r, /^(events_?sent|events_?out|sent|events_?written|written)$/i);
-    if (sent === void 0)
-      continue;
-    return { sent, dropped: num2(r, /^(events_?dropped|dropped(_?events)?)$/i) };
-  }
-  return void 0;
-}
-function newUuid() {
-  const c = globalThis.crypto;
-  if (c?.randomUUID)
-    return c.randomUUID();
-  return "xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx".replace(/[xy]/g, (ch) => {
-    const r = Math.random() * 16 | 0;
-    return (ch === "x" ? r : r & 3 | 8).toString(16);
-  });
-}
-var CHANGED_LOG_WINDOW = 100;
-var MAX_CHANGED_COMMITS = 25;
-function diffLines(diffJson) {
-  if (typeof diffJson === "string")
-    return diffJson.split("\n");
-  if (!Array.isArray(diffJson))
-    return void 0;
-  const out = [];
-  for (const f of diffJson) {
-    for (const b of f?.blocks ?? []) {
-      if (b.header)
-        out.push(b.header);
-      for (const l of b.lines ?? []) {
-        const c = String(l.content ?? "");
-        out.push(/^[+\- ]/.test(c) ? c : `${l.type === "insert" ? "+" : l.type === "delete" ? "-" : " "}${c}`);
-      }
-    }
-  }
-  return out;
-}
-function sameCommit(a, b) {
-  return !!a && !!b && (a.startsWith(b) || b.startsWith(a));
-}
-function gitDate(d) {
-  if (!d)
-    return void 0;
-  const iso2 = d.trim().replace(/^(\d{4}-\d{2}-\d{2}) /, "$1T").replace(/ ?([+-]\d{2})(\d{2})$/, "$1:$2");
-  const t = Date.parse(iso2);
-  return Number.isFinite(t) ? t : void 0;
-}
-function filePaths(nodes, prefix = "") {
-  if (!Array.isArray(nodes))
-    return [];
-  return nodes.flatMap((n4) => {
-    if (typeof n4 === "string")
-      return [prefix ? `${prefix}/${n4}` : n4];
-    const name = n4?.name;
-    if (typeof name !== "string" || !name)
-      return [];
-    const path = prefix ? `${prefix}/${name}` : name;
-    const kids = n4.children;
-    return Array.isArray(kids) && kids.length ? filePaths(kids, path) : [path];
-  });
-}
 
 // shared/alertCleanup.ts
 var ALERT_MARK_PREFIX = "alertsearch/";
