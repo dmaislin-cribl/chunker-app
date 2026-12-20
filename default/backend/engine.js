@@ -1514,13 +1514,17 @@ var DEFAULT_SETTINGS = {
   sharingAskSeconds: 30,
   sharingFairShare: true,
   // Stream cleanup: the same as DEFAULT_CLEANUP in shared/streamObjects.ts (tests/streamObjects.test.ts checks).
-  objectCleanupMode: "press",
+  objectCleanupMode: "quiet",
   cleanupCollectors: "unused",
-  cleanupRulesets: "unused",
+  cleanupRulesets: "keep",
   cleanupRoutes: "keep",
   cleanupUnusedDays: 7,
   cleanupQuietStart: 22,
-  cleanupQuietEnd: 6
+  cleanupQuietEnd: 6,
+  // Run archive: the same as archiveSettings({}) in shared/archive.ts (tests/archive.test.ts checks).
+  archiveRuns: true,
+  archiveKeep: 500,
+  archiveDays: 90
 };
 
 // shared/tags.ts
@@ -9450,10 +9454,10 @@ function isKindFile(kind, path) {
   if (kind === "ruleset")
     return isBreakersFile(path);
   if (kind === "route")
-    return /(^|\/)pipelines\/route\.yml$/.test(path);
-  return /(^|\/)outputs\.yml$/.test(path);
+    return /(^|\/)local\/cribl\/pipelines\/route\.yml$/.test(path);
+  return /(^|\/)local\/cribl\/outputs\.yml$/.test(path);
 }
-var DEFAULT_CLEANUP = { mode: "press", rules: { collectors: "unused", rulesets: "unused", routes: "keep" }, days: 7, quietStart: 22, quietEnd: 6 };
+var DEFAULT_CLEANUP = { mode: "quiet", rules: { collectors: "unused", rulesets: "keep", routes: "keep" }, days: 7, quietStart: 22, quietEnd: 6 };
 var RULES = ["keep", "after_run", "unused"];
 function cleanupSettings(s) {
   const int = (v, d, lo, hi) => typeof v === "number" && Number.isFinite(v) ? Math.min(hi, Math.max(lo, Math.round(v))) : d;
@@ -9867,6 +9871,59 @@ async function sweepStreamObjects(api, store, now, budget) {
     }
   }
   return res;
+}
+
+// shared/archive.ts
+var GOING = ["running", "paused"];
+var ARCHIVE_SUM = "archive/sum/";
+var ARCHIVE_DOC = "archive/doc/";
+var archivePartPrefix = (id) => `archive/part/${id}/`;
+var archivePartKey = (id, gen, n4) => `${archivePartPrefix(id)}${gen}/${n4}`;
+var DEFAULT_ARCHIVE_KEEP = 500;
+var DEFAULT_ARCHIVE_DAYS = 90;
+var MAX_ARCHIVE_KEEP = 5e3;
+var DAY3 = 864e5;
+function archiveSettings(s) {
+  const n4 = (v, lo, hi, d) => typeof v === "number" && Number.isFinite(v) ? Math.min(hi, Math.max(lo, Math.round(v))) : d;
+  return {
+    enabled: s.archiveRuns !== false,
+    keep: n4(s.archiveKeep, 1, MAX_ARCHIVE_KEEP, DEFAULT_ARCHIVE_KEEP),
+    days: n4(s.archiveDays, 1, 3650, DEFAULT_ARCHIVE_DAYS)
+  };
+}
+function archiveRow(summary, p) {
+  return { ...summary, archivedAt: p.at, ...p.by ? { archivedBy: p.by } : {}, why: p.why, chunks: p.chunks };
+}
+function prunable(rows, now, cfg) {
+  const sorted = [...rows].sort((a, b) => b.archivedAt - a.archivedAt);
+  return sorted.filter((r, i) => i >= cfg.keep || now - r.archivedAt > cfg.days * DAY3).map((r) => r.id);
+}
+function restoredRun(run, now, by) {
+  const ended = !GOING.includes(run.status);
+  const notes = [];
+  if (!ended)
+    notes.push(`It was ${run.status} when it was deleted, so it is back as canceled.`);
+  const streamSetup = run.streamSetup?.map((s) => {
+    const owed = s.cleanup === "pending" || s.cleanup === "running";
+    if (owed)
+      notes.push(`Stream cleanup of Route ${s.routeId} in ${s.group} was not finished: use Clean up on this page.`);
+    return { ...s, ...owed ? { cleanup: "failed" } : {}, cleanupWatchUntil: void 0 };
+  });
+  const out = {
+    ...run,
+    status: ended ? run.status : "canceled",
+    chunks: ended ? run.chunks : run.chunks.map((c) => c.status === "running" || c.status === "launching" || c.status === "pending" ? { ...c, status: "canceled" } : c),
+    pendingCancels: void 0,
+    alertResend: void 0,
+    arrivalCheck: run.arrivalCheck && (run.arrivalCheck.state === "pending" || run.arrivalCheck.state === "running") ? void 0 : run.arrivalCheck,
+    lateCheck: run.lateCheck?.state === "pending" ? void 0 : run.lateCheck,
+    alerted: run.alerted?.confirm && (run.alerted.confirm.state === "pending" || run.alerted.confirm.state === "running") ? { ...run.alerted, confirm: void 0 } : run.alerted,
+    ...streamSetup ? { streamSetup } : {},
+    finishedAt: run.finishedAt ?? now,
+    updatedAt: now,
+    log: [...run.log, { at: now, level: "info", message: `Restored from the archive by ${by ?? "user"}.${notes.length ? ` ${notes.join(" ")}` : ""}` }]
+  };
+  return out;
 }
 
 // shared/lineage.ts
@@ -11727,7 +11784,30 @@ var _RunStore = class {
     );
     return out.sort((a, b) => b.createdAt - a.createdAt);
   }
-  async deleteRun(id) {
+  /**
+   * Deletes a run. 1.3.111: first keeps a copy in the run archive (Settings > Run archive; shared/archive.ts),
+   * unless `archive` is false (runs a schedule or continuous copy prunes). When the copy can't be written,
+   * nothing is deleted; a run whose document can't be read is deleted without one.
+   */
+  async deleteRun(id, opts = {}) {
+    let archived = false;
+    if (opts.archive !== false) {
+      const cfg = archiveSettings(await this.settings().catch(() => ({})));
+      const run = cfg.enabled ? await this.getRun(id).catch(() => void 0) : void 0;
+      if (run) {
+        try {
+          await this.archiveRun(run, { by: opts.by, why: "deleted", now: opts.now });
+        } catch (e) {
+          throw new Error(`Could not keep a copy of "${run.config.name}" in the run archive (${errMsg(e)}), so it was not deleted. Try again, or turn the archive off in Settings > Run archive.`);
+        }
+        archived = true;
+        await this.pruneArchive(opts.now ?? Date.now(), cfg).catch(() => 0);
+      }
+    }
+    await this.removeRun(id);
+    return { archived };
+  }
+  async removeRun(id) {
     for (const c of await this.kv.keys(`cmd/${id}/`))
       await this.kv.delete(c);
     for (const k of await this.kv.keys(`${ALERT_LEDGER_PREFIX}${id}/`).catch(() => []))
@@ -11741,6 +11821,81 @@ var _RunStore = class {
       await this.kv.delete(k).catch(() => void 0);
     this.runParts.delete(id);
     await this.kv.delete(`diag/${id}`);
+  }
+  // ---- Run archive (1.3.111, shared/archive.ts) ----
+  /** Keeps a copy of the run: the whole document, packed as runs are, and a row for the list. */
+  async archiveRun(run, p = {}) {
+    const now = p.now ?? Date.now();
+    const gen = `${now.toString(36)}${Math.random().toString(36).slice(2, 6)}`;
+    const { head, parts } = packDoc(run, gen);
+    const old = await this.kv.keys(archivePartPrefix(run.id)).catch(() => []);
+    for (const [i, part] of parts.entries())
+      await this.kv.put(archivePartKey(run.id, gen, i + 1), part);
+    await this.kv.put(`${ARCHIVE_DOC}${run.id}`, head);
+    await this.kv.put(`${ARCHIVE_SUM}${run.id}`, archiveRow(summarize(run), { at: now, by: p.by, why: p.why ?? "deleted", chunks: run.chunks.length }));
+    for (const k of old)
+      if (!k.startsWith(`${archivePartPrefix(run.id)}${gen}/`))
+        await this.kv.delete(k).catch(() => void 0);
+  }
+  /** The archive's rows, newest first. */
+  async archived() {
+    const keys = await this.kv.keys(ARCHIVE_SUM);
+    const out = [];
+    const queue = [...keys];
+    await Promise.all(
+      Array.from({ length: Math.min(8, queue.length) }, async () => {
+        for (let k = queue.shift(); k; k = queue.shift()) {
+          const r = await this.kv.get(k).catch(() => void 0);
+          if (r?.id)
+            out.push(r);
+        }
+      })
+    );
+    return out.sort((a, b) => b.archivedAt - a.archivedAt);
+  }
+  /** An archived run's whole document. */
+  async getArchived(id) {
+    const head = await this.kv.get(`${ARCHIVE_DOC}${id}`);
+    if (!head)
+      return void 0;
+    if (!isPacked(head))
+      return migrateRun(head).doc;
+    const rest = [];
+    if (head.parts > 1 && head.gen) {
+      for (let n4 = 1; n4 < head.parts; n4++) {
+        const part = await this.kv.get(archivePartKey(id, head.gen, n4));
+        if (typeof part !== "string")
+          throw new ApiError(500, `Archived run "${id}" is stored in parts and part ${n4} is missing.`);
+        rest.push(part);
+      }
+    }
+    return migrateRun(unpackDoc(head, rest)).doc;
+  }
+  async deleteArchived(id) {
+    await this.kv.delete(`${ARCHIVE_SUM}${id}`);
+    await this.kv.delete(`${ARCHIVE_DOC}${id}`);
+    for (const k of await this.kv.keys(archivePartPrefix(id)).catch(() => []))
+      await this.kv.delete(k).catch(() => void 0);
+  }
+  /** Drops archived runs past the limits (Settings > Run archive). Returns how many. */
+  async pruneArchive(now = Date.now(), cfg) {
+    const c = cfg ?? archiveSettings(await this.settings());
+    const ids = prunable(await this.archived(), now, c);
+    for (const id of ids)
+      await this.deleteArchived(id);
+    return ids.length;
+  }
+  /** Puts an archived run back on the Runs page, ended and needing no engine (restoredRun), and takes it out of the archive. */
+  async restoreArchived(id, p = {}) {
+    const run = await this.getArchived(id);
+    if (!run)
+      throw new Error("That run is no longer in the archive.");
+    if (await this.kv.get(`runs/sum/${id}`))
+      throw new Error(`"${run.config.name}" is already on the Runs page.`);
+    const back = restoredRun(run, p.now ?? Date.now(), p.by);
+    await this.saveRun(back, { wasActive: false });
+    await this.deleteArchived(id);
+    return back;
   }
   /** The latest Diagnose slowness result for a run (shared/flow.ts). */
   async diagnosis(runId) {
@@ -12808,7 +12963,7 @@ async function fireCopy(store, s, at, prev, opts, out) {
   for (const id of step.prune) {
     const r = await store.getRun(id).catch(() => void 0);
     if (!r || ["completed", "completed_with_errors", "failed", "canceled"].includes(r.status))
-      await store.deleteRun(id).catch(() => void 0);
+      await store.deleteRun(id, { archive: false }).catch(() => void 0);
   }
   if (step.alertBehind && opts.notify)
     await opts.notify(behindMessage(next, next.copy.behindWindows ?? step.behind, at)).catch(() => void 0);

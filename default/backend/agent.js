@@ -1552,13 +1552,17 @@ var DEFAULT_SETTINGS = {
   sharingAskSeconds: 30,
   sharingFairShare: true,
   // Stream cleanup: the same as DEFAULT_CLEANUP in shared/streamObjects.ts (tests/streamObjects.test.ts checks).
-  objectCleanupMode: "press",
+  objectCleanupMode: "quiet",
   cleanupCollectors: "unused",
-  cleanupRulesets: "unused",
+  cleanupRulesets: "keep",
   cleanupRoutes: "keep",
   cleanupUnusedDays: 7,
   cleanupQuietStart: 22,
-  cleanupQuietEnd: 6
+  cleanupQuietEnd: 6,
+  // Run archive: the same as archiveSettings({}) in shared/archive.ts (tests/archive.test.ts checks).
+  archiveRuns: true,
+  archiveKeep: 500,
+  archiveDays: 90
 };
 
 // shared/tags.ts
@@ -5754,6 +5758,59 @@ function collectApi(api, run) {
   return a;
 }
 
+// shared/archive.ts
+var GOING = ["running", "paused"];
+var ARCHIVE_SUM = "archive/sum/";
+var ARCHIVE_DOC = "archive/doc/";
+var archivePartPrefix = (id) => `archive/part/${id}/`;
+var archivePartKey = (id, gen, n3) => `${archivePartPrefix(id)}${gen}/${n3}`;
+var DEFAULT_ARCHIVE_KEEP = 500;
+var DEFAULT_ARCHIVE_DAYS = 90;
+var MAX_ARCHIVE_KEEP = 5e3;
+var DAY2 = 864e5;
+function archiveSettings(s) {
+  const n3 = (v, lo, hi, d) => typeof v === "number" && Number.isFinite(v) ? Math.min(hi, Math.max(lo, Math.round(v))) : d;
+  return {
+    enabled: s.archiveRuns !== false,
+    keep: n3(s.archiveKeep, 1, MAX_ARCHIVE_KEEP, DEFAULT_ARCHIVE_KEEP),
+    days: n3(s.archiveDays, 1, 3650, DEFAULT_ARCHIVE_DAYS)
+  };
+}
+function archiveRow(summary, p) {
+  return { ...summary, archivedAt: p.at, ...p.by ? { archivedBy: p.by } : {}, why: p.why, chunks: p.chunks };
+}
+function prunable(rows, now, cfg) {
+  const sorted = [...rows].sort((a, b) => b.archivedAt - a.archivedAt);
+  return sorted.filter((r, i) => i >= cfg.keep || now - r.archivedAt > cfg.days * DAY2).map((r) => r.id);
+}
+function restoredRun(run, now, by) {
+  const ended = !GOING.includes(run.status);
+  const notes = [];
+  if (!ended)
+    notes.push(`It was ${run.status} when it was deleted, so it is back as canceled.`);
+  const streamSetup = run.streamSetup?.map((s) => {
+    const owed = s.cleanup === "pending" || s.cleanup === "running";
+    if (owed)
+      notes.push(`Stream cleanup of Route ${s.routeId} in ${s.group} was not finished: use Clean up on this page.`);
+    return { ...s, ...owed ? { cleanup: "failed" } : {}, cleanupWatchUntil: void 0 };
+  });
+  const out = {
+    ...run,
+    status: ended ? run.status : "canceled",
+    chunks: ended ? run.chunks : run.chunks.map((c) => c.status === "running" || c.status === "launching" || c.status === "pending" ? { ...c, status: "canceled" } : c),
+    pendingCancels: void 0,
+    alertResend: void 0,
+    arrivalCheck: run.arrivalCheck && (run.arrivalCheck.state === "pending" || run.arrivalCheck.state === "running") ? void 0 : run.arrivalCheck,
+    lateCheck: run.lateCheck?.state === "pending" ? void 0 : run.lateCheck,
+    alerted: run.alerted?.confirm && (run.alerted.confirm.state === "pending" || run.alerted.confirm.state === "running") ? { ...run.alerted, confirm: void 0 } : run.alerted,
+    ...streamSetup ? { streamSetup } : {},
+    finishedAt: run.finishedAt ?? now,
+    updatedAt: now,
+    log: [...run.log, { at: now, level: "info", message: `Restored from the archive by ${by ?? "user"}.${notes.length ? ` ${notes.join(" ")}` : ""}` }]
+  };
+  return out;
+}
+
 // shared/lineage.ts
 var LINEAGE_PREFIX = "lineage/";
 var MAX_SPANS = 50;
@@ -7714,7 +7771,30 @@ var _RunStore = class {
     );
     return out.sort((a, b) => b.createdAt - a.createdAt);
   }
-  async deleteRun(id) {
+  /**
+   * Deletes a run. 1.3.111: first keeps a copy in the run archive (Settings > Run archive; shared/archive.ts),
+   * unless `archive` is false (runs a schedule or continuous copy prunes). When the copy can't be written,
+   * nothing is deleted; a run whose document can't be read is deleted without one.
+   */
+  async deleteRun(id, opts = {}) {
+    let archived = false;
+    if (opts.archive !== false) {
+      const cfg = archiveSettings(await this.settings().catch(() => ({})));
+      const run = cfg.enabled ? await this.getRun(id).catch(() => void 0) : void 0;
+      if (run) {
+        try {
+          await this.archiveRun(run, { by: opts.by, why: "deleted", now: opts.now });
+        } catch (e) {
+          throw new Error(`Could not keep a copy of "${run.config.name}" in the run archive (${errMsg(e)}), so it was not deleted. Try again, or turn the archive off in Settings > Run archive.`);
+        }
+        archived = true;
+        await this.pruneArchive(opts.now ?? Date.now(), cfg).catch(() => 0);
+      }
+    }
+    await this.removeRun(id);
+    return { archived };
+  }
+  async removeRun(id) {
     for (const c of await this.kv.keys(`cmd/${id}/`))
       await this.kv.delete(c);
     for (const k of await this.kv.keys(`${ALERT_LEDGER_PREFIX}${id}/`).catch(() => []))
@@ -7728,6 +7808,81 @@ var _RunStore = class {
       await this.kv.delete(k).catch(() => void 0);
     this.runParts.delete(id);
     await this.kv.delete(`diag/${id}`);
+  }
+  // ---- Run archive (1.3.111, shared/archive.ts) ----
+  /** Keeps a copy of the run: the whole document, packed as runs are, and a row for the list. */
+  async archiveRun(run, p = {}) {
+    const now = p.now ?? Date.now();
+    const gen = `${now.toString(36)}${Math.random().toString(36).slice(2, 6)}`;
+    const { head, parts } = packDoc(run, gen);
+    const old = await this.kv.keys(archivePartPrefix(run.id)).catch(() => []);
+    for (const [i, part] of parts.entries())
+      await this.kv.put(archivePartKey(run.id, gen, i + 1), part);
+    await this.kv.put(`${ARCHIVE_DOC}${run.id}`, head);
+    await this.kv.put(`${ARCHIVE_SUM}${run.id}`, archiveRow(summarize(run), { at: now, by: p.by, why: p.why ?? "deleted", chunks: run.chunks.length }));
+    for (const k of old)
+      if (!k.startsWith(`${archivePartPrefix(run.id)}${gen}/`))
+        await this.kv.delete(k).catch(() => void 0);
+  }
+  /** The archive's rows, newest first. */
+  async archived() {
+    const keys = await this.kv.keys(ARCHIVE_SUM);
+    const out = [];
+    const queue = [...keys];
+    await Promise.all(
+      Array.from({ length: Math.min(8, queue.length) }, async () => {
+        for (let k = queue.shift(); k; k = queue.shift()) {
+          const r = await this.kv.get(k).catch(() => void 0);
+          if (r?.id)
+            out.push(r);
+        }
+      })
+    );
+    return out.sort((a, b) => b.archivedAt - a.archivedAt);
+  }
+  /** An archived run's whole document. */
+  async getArchived(id) {
+    const head = await this.kv.get(`${ARCHIVE_DOC}${id}`);
+    if (!head)
+      return void 0;
+    if (!isPacked(head))
+      return migrateRun(head).doc;
+    const rest = [];
+    if (head.parts > 1 && head.gen) {
+      for (let n3 = 1; n3 < head.parts; n3++) {
+        const part = await this.kv.get(archivePartKey(id, head.gen, n3));
+        if (typeof part !== "string")
+          throw new ApiError(500, `Archived run "${id}" is stored in parts and part ${n3} is missing.`);
+        rest.push(part);
+      }
+    }
+    return migrateRun(unpackDoc(head, rest)).doc;
+  }
+  async deleteArchived(id) {
+    await this.kv.delete(`${ARCHIVE_SUM}${id}`);
+    await this.kv.delete(`${ARCHIVE_DOC}${id}`);
+    for (const k of await this.kv.keys(archivePartPrefix(id)).catch(() => []))
+      await this.kv.delete(k).catch(() => void 0);
+  }
+  /** Drops archived runs past the limits (Settings > Run archive). Returns how many. */
+  async pruneArchive(now = Date.now(), cfg) {
+    const c = cfg ?? archiveSettings(await this.settings());
+    const ids = prunable(await this.archived(), now, c);
+    for (const id of ids)
+      await this.deleteArchived(id);
+    return ids.length;
+  }
+  /** Puts an archived run back on the Runs page, ended and needing no engine (restoredRun), and takes it out of the archive. */
+  async restoreArchived(id, p = {}) {
+    const run = await this.getArchived(id);
+    if (!run)
+      throw new Error("That run is no longer in the archive.");
+    if (await this.kv.get(`runs/sum/${id}`))
+      throw new Error(`"${run.config.name}" is already on the Runs page.`);
+    const back = restoredRun(run, p.now ?? Date.now(), p.by);
+    await this.saveRun(back, { wasActive: false });
+    await this.deleteArchived(id);
+    return back;
   }
   /** The latest Diagnose slowness result for a run (shared/flow.ts). */
   async diagnosis(runId) {
@@ -10577,12 +10732,12 @@ function extentOf(s) {
   const lasts = b.map((d) => d.last).filter((t2) => t2 !== void 0);
   return { objects, ...firsts.length ? { first: Math.min(...firsts) } : {}, ...lasts.length ? { last: Math.max(...lasts) } : {} };
 }
-var DAY2 = 86400;
+var DAY3 = 86400;
 var HOUR = 3600;
 function objectsWindow(x, earliest, latest) {
   if (x.first === void 0 || x.last === void 0)
     return void 0;
-  const e = Math.max(earliest, Math.floor(x.first) - DAY2);
+  const e = Math.max(earliest, Math.floor(x.first) - DAY3);
   const l = Math.min(latest, Math.ceil(x.last) + HOUR);
   return l > e ? { earliest: e, latest: l } : void 0;
 }
@@ -10797,7 +10952,7 @@ var SPEC_SCHEMA = {
     delivery: { type: "string", enum: SPEC_DELIVERIES, description: "search (results stay in Search), direct (send each chunk to Stream), lake (stage in Lake, verify, deliver to destinations), export-lake, export-search (write to a dataset you keep), collect (Stream Replay: give collect, no query)." },
     collect: {
       type: "object",
-      description: "Stream Replay. source: {kind saved, id}, {kind lake, dataset} or {kind s3, bucket, path?, region?, assumeRoleArn?, externalId?, breakerRulesets?, newRuleset?: {arrayField, timeField?}} (no keys). output: Destination id; none = Routes.",
+      description: "Stream Replay. source: {kind saved, id}, {kind lake, dataset} or {kind s3, bucket, path?, region?, assumeRoleArn?, externalId?, breakerRulesets?, newRuleset?: {arrayField, timeField?}} (no keys). CloudTrail: newRuleset {arrayField Records, timeField eventTime}. output: Destination id; none = Routes.",
       properties: {
         group: { type: "string" },
         source: { type: "object", required: ["kind"] },
@@ -10813,10 +10968,10 @@ var SPEC_SCHEMA = {
     tee: { type: "boolean", description: "Keep results in Search history too (direct, lake, exports). Default true." },
     sendGroup: { type: "string", description: "direct/lake: Worker Group id (list_worker_groups)." },
     sendUrl: { type: "string", description: "direct/lake: URL of a Cribl HTTP Source instead, e.g. https://10.0.0.5:10200. Not Splunk HEC. Needs the Search Admin role." },
-    routeTo: { type: "array", items: { type: "string" }, maxItems: 10, description: "Route the events to these Stream Destinations (list_stream_destinations): the run adds one passthru Route at the top of the Routing table matching only its events (several: through one Output Router). The app never commits or deploys: the run holds until the user commits and deploys the group (run page Review, commit and deploy, or Stream), then starts. At the end the app removes what it added, which needs another commit and deploy. Leave out to let Stream decide." },
+    routeTo: { type: "array", items: { type: "string" }, maxItems: 10, description: "Route the events to these Stream Destinations (list_stream_destinations): the run adds one passthru Route at the top of the Routing table matching only its events (several: through one Output Router). The app never commits or deploys: the run holds until the user does (run page or Stream), then starts. At the end the app removes what it added (another commit and deploy). Leave out to let Stream decide." },
     routeCleanup: { type: "string", enum: ["remove", "disable", "keep"], description: "routeTo: what happens to the Route when the run ends, reusable or not. Default remove." },
     enableSource: { type: "boolean", description: "routeTo: turn the group's Cribl HTTP Source in_cribl_http on if it is off (only with the user's agreement)." },
-    routeReuse: { type: "boolean", description: "routeTo: true (default): one Route per Worker Group, Destination set and Pipeline, shared by runs there; with routeCleanup keep, later runs start with no commit and deploy. false: a Route just for this run." },
+    routeReuse: { type: "boolean", description: "routeTo: true (default): one Route per group, Destinations and Pipeline, shared by runs; with routeCleanup keep, later runs need no commit or deploy. false: a Route for this run." },
     routeToLake: { type: "array", maxItems: 5, items: { type: "object", required: ["dataset"], properties: { dataset: { type: "string" }, createDataset: { type: "boolean" }, retentionDays: { type: "number" }, lakeVersion: { type: "string", enum: ["v1", "v2"] } } }, description: "Route the events into Cribl Lake datasets through Stream: the run creates a Cribl Lake Destination chunker_lake_<dataset> for each (and the dataset first if createDataset), and routes to it alongside any routeTo. Lakehouse: route to an existing cribl_search_engine Destination with routeTo." },
     routePipeline: { type: "string", description: "routeTo: Pipeline id in the Worker Group (pipelines from list_stream_destinations) the Route sends through. Default passthru (events unchanged). Part of a reusable Route's identity." },
     manualRouting: { type: "boolean", description: "The user sets up Stream; the events still carry sc_route so a Route can match them." },
@@ -10834,7 +10989,7 @@ var SPEC_SCHEMA = {
           routeTo: { type: "array", items: { type: "string" }, maxItems: 10, description: "stream: route to these Stream Destinations, as spec.routeTo (one Route, held until the user commits and deploys)." },
           routeCleanup: { type: "string", enum: ["remove", "disable", "keep"], description: "routeTo: what happens to the Route when the run ends, reusable or not. Default remove." },
           enableSource: { type: "boolean", description: "routeTo: turn the group's Cribl HTTP Source in_cribl_http on if it is off (only with the user's agreement)." },
-          routeReuse: { type: "boolean", description: "routeTo: true (default): one Route per Worker Group, Destination set and Pipeline, shared by runs there; with routeCleanup keep, later runs start with no commit and deploy. false: a Route just for this run." },
+          routeReuse: { type: "boolean", description: "routeTo: true (default): one Route per group, Destinations and Pipeline, shared by runs; with routeCleanup keep, later runs need no commit or deploy. false: a Route for this run." },
           routeToLake: { type: "array", maxItems: 5, items: { type: "object", required: ["dataset"], properties: { dataset: { type: "string" }, createDataset: { type: "boolean" }, retentionDays: { type: "number" }, lakeVersion: { type: "string", enum: ["v1", "v2"] } } }, description: "Route the events into Cribl Lake datasets through Stream: the run creates a Cribl Lake Destination chunker_lake_<dataset> for each (and the dataset first if createDataset), and routes to it alongside any routeTo. Lakehouse: route to an existing cribl_search_engine Destination with routeTo." },
           routePipeline: { type: "string", description: "routeTo: Pipeline id in the Worker Group (pipelines from list_stream_destinations) the Route sends through. Default passthru (events unchanged). Part of a reusable Route's identity." },
           manualRouting: { type: "boolean", description: "The user sets up Stream; the events still carry sc_route so a Route can match them." },
@@ -10910,7 +11065,7 @@ var SPEC_SCHEMA = {
     alertLimitMinutes: { type: "integer", minimum: 5, maximum: 10080, description: "Minutes (default 60)." },
     alertLimitFinishCounts: { type: "boolean", description: "Finish alert counts too (default false)." },
     verifyCounts: { type: "boolean", description: "After the run, count each chunk again and compare with what was delivered (exact for Lake and tagged exports). One count search per chunk." },
-    checkLakeArrival: { type: "boolean", description: "Only for runs routed to a Cribl Lake Destination through Stream. Default true: after the last send, wait for Stream to close its staged files (lakeArrivalWaitSeconds), then count the run's events in each Lake dataset and compare with what was sent. Adds at least 5 minutes before the run is fully verified; tell the user." },
+    checkLakeArrival: { type: "boolean", description: "Only for runs routed to a Cribl Lake Destination through Stream. Default true: after the last send, wait for Stream to close its staged files (lakeArrivalWaitSeconds), then count the run's events in each Lake dataset and compare with what was sent. Adds 5+ minutes; tell the user." },
     lakeArrivalWaitSeconds: { type: "integer", minimum: 300, maximum: 3600, description: "Seconds to wait after the last send before counting in Lake. At least 300 (Stream's default Max file open time for a Lake Destination, the default); the app waits longer by itself if the Destination keeps files open longer." },
     lateRecountMinutes: { type: "integer", minimum: 0, maximum: 10080, description: "Minutes after the run to recount each chunk and report late data (nothing is resent). 0 = off." },
     alertTargets: {
@@ -11252,7 +11407,9 @@ async function planTemplate(ctx, args) {
   return planFromTemplate(ctx, t2, args);
 }
 async function planRunAgain(ctx, args) {
-  const run = await loadRun(ctx, args);
+  const id = str3(args.runId);
+  const kept = id && !await ctx.store.getRun(id) ? await ctx.store.getArchived(id).catch(() => void 0) : void 0;
+  const run = kept ?? await loadRun(ctx, args);
   if (isOutcome(run))
     return run;
   const t2 = templateFromConfig(run.config, { name: run.config.name, now: nowMs(ctx) });
@@ -11517,14 +11674,14 @@ var READ_TOOLS = [
   {
     name: "list_runs",
     title: "List runs",
-    description: "Runs, newest first, with status and progress.",
+    description: "Runs, newest first, with status and progress; archived: deleted runs in the archive (run_again takes the runId).",
     readOnly: true,
-    inputSchema: { type: "object", properties: { status: { type: "string", description: "Only runs with this status (running, paused, waiting_to_send, completed, completed_with_errors, failed, canceled)." }, limit: { type: "number", description: "Default 25." } } },
+    inputSchema: { type: "object", properties: { archived: { type: "boolean" }, status: { type: "string", description: "Only runs with this status (running, paused, waiting_to_send, completed, completed_with_errors, failed, canceled)." }, limit: { type: "number", description: "Default 25." } } },
     async run(ctx, args) {
-      const all = (await ctx.store.summaries()).sort((a, b) => b.updatedAt - a.updatedAt);
+      const all = args.archived === true ? await ctx.store.archived() : (await ctx.store.summaries()).sort((a, b) => b.updatedAt - a.updatedAt);
       const want = str3(args.status);
       const rows = all.filter((s) => !want || s.status === want).slice(0, typeof args.limit === "number" ? args.limit : 25);
-      return ok(rows.map((s) => ({ runId: s.id, name: s.name, status: s.status, delivery: s.delivery, target: s.target, from: iso(s.earliest), to: iso(s.latest), chunks: `${s.done}/${s.total} done${s.failed ? `, ${s.failed} failed` : ""}`, events: s.events, part: s.part ? `${s.part.n} of ${s.part.of}` : void 0, updated: new Date(s.updatedAt).toISOString() })));
+      return ok(rows.map((s) => ({ runId: s.id, name: s.name, status: s.status, delivery: s.delivery, target: s.target, from: iso(s.earliest), to: iso(s.latest), chunks: `${s.done}/${s.total} done${s.failed ? `, ${s.failed} failed` : ""}`, events: s.events, part: s.part ? `${s.part.n} of ${s.part.of}` : void 0, updated: new Date(s.updatedAt).toISOString(), ..."archivedAt" in s ? { archived: new Date(s.archivedAt).toISOString() } : {} })));
     }
   },
   {
