@@ -12372,6 +12372,7 @@ async function sourceLineage(ctx, query) {
     ...s.cleanQuery ? { cleanQuery: s.cleanQuery } : {}
   };
 }
+var NEW_RUN_STEPS = ["sources", "processing", "destinations"];
 var WRITE_TOOLS = [
   {
     name: "plan_run",
@@ -12394,6 +12395,26 @@ var WRITE_TOOLS = [
         result = { ...plan, startRunArgs: { planId, events: plan.startRunArgs.events, bytes: plan.startRunArgs.bytes } };
       }
       return ok(result, p.errors.length ? "The run has problems to fix before it can start." : "Ready to start with start_run.");
+    }
+  },
+  {
+    name: "open_in_new_run",
+    title: "Open the plan in New run",
+    description: "Opens New run filled in from a planId, at a step, so the user checks or changes it there and starts it. Changes nothing.",
+    readOnly: true,
+    inputSchema: { type: "object", required: ["planId"], properties: { planId: PLAN_ID_PROP, step: { type: "string", enum: NEW_RUN_STEPS } } },
+    async run(ctx, args) {
+      if (!ctx.ui?.openNewRun || !ctx.plans)
+        return fail("Only in the app's own chat. Tell the user to open New run.");
+      const spec = ctx.plans.get(str3(args.planId) ?? "");
+      if (!spec)
+        return fail(`No plan ${String(args.planId)} in this chat. Call plan_run again.`);
+      const built = configFromSpec(spec, await ctx.store.settings(), { runId: newRunId(nowMs(ctx)), nowSec: Math.floor(nowMs(ctx) / 1e3), size: parseChunk(spec.chunk) ?? parseChunk("1h") });
+      if (!built.config)
+        return fail(`New run can't open this plan yet: ${built.errors.join(" ")}`);
+      const step = Math.max(0, NEW_RUN_STEPS.indexOf(str3(args.step) ?? "sources"));
+      ctx.ui.openNewRun({ from: built.config, step });
+      return ok({ opened: "New run", step: NEW_RUN_STEPS[step] }, `Opened New run at ${NEW_RUN_STEPS[step]}. Nothing starts until the user presses Start run.`);
     }
   },
   {
