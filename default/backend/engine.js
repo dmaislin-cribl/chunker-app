@@ -2250,7 +2250,7 @@ function collectErrorAdvice(message, ctx = {}) {
 }
 
 // shared/breakers.ts
-var DEFAULT_MAX_EVENT_BYTES = 51200;
+var RECORD_MAX_EVENT_BYTES = 134217728;
 var str = (v) => typeof v === "string" && v ? v : void 0;
 function parseRulesets(items) {
   if (!Array.isArray(items))
@@ -2265,6 +2265,7 @@ function parseRulesets(items) {
       ...str(r?.type) ? { type: str(r.type) } : {},
       ...str(r?.condition) ? { condition: str(r.condition) } : {},
       ...str(r?.jsonArrayField) ? { jsonArrayField: str(r.jsonArrayField) } : {},
+      ...typeof r?.maxEventBytes === "number" && r.maxEventBytes > 0 ? { maxEventBytes: r.maxEventBytes } : {},
       ...r?.disabled === true ? { disabled: true } : {}
     }));
     out.push({ id, ...str(it.description) ? { description: str(it.description) } : {}, rules });
@@ -2305,7 +2306,7 @@ function buildAppRuleset(spec) {
       timestampAnchorRegex: "/^/",
       timestamp: { type: "auto", length: 150 },
       timestampTimezone: "utc",
-      maxEventBytes: DEFAULT_MAX_EVENT_BYTES,
+      maxEventBytes: RECORD_MAX_EVENT_BYTES,
       jsonExtractAll: false,
       eventBreakerRegex: "/[\\n\\r]+(?!\\s)/",
       jsonArrayField: spec.arrayField,
@@ -2320,7 +2321,7 @@ function sameRuleset(have, want) {
   const key = (r) => JSON.stringify((Array.isArray(r.rules) ? r.rules : []).map((x) => [x.type, x.condition, x.jsonArrayField, x.jsonTimeField ?? null, x.maxEventBytes, x.disabled === true]));
   return key(have) === key(want);
 }
-var isBreakersFile = (path) => /(^|\/)breakers\.yml$/.test(path);
+var isBreakersFile = (path) => /(^|\/)local\/cribl\/breakers\.yml$/.test(path);
 function collectorRulesets(source) {
   if (source.kind !== "s3")
     return [];
@@ -2448,7 +2449,23 @@ function collectStatus(info) {
       return "running";
   }
 }
-var isJobsFile = (path) => /(^|\/)jobs\.yml$/.test(path);
+var WORKERS_SETTLE_MIN_MS = 3e4;
+var WORKERS_STEADY_MS = 2e4;
+function workersSettled(workers, commit) {
+  if (!workers.length)
+    return { ok: false, why: "no Worker is connected" };
+  const same = (v) => !!v && (v.startsWith(commit) || commit.startsWith(v));
+  const old = workers.filter((w) => w.version !== void 0 && !same(w.version));
+  const sick = workers.filter((w) => w.status !== "healthy");
+  if (!old.length && !sick.length)
+    return { ok: true };
+  const parts = [
+    old.length ? `${old.length} of ${workers.length} Workers still run an older version` : "",
+    sick.length ? `${sick.length} of ${workers.length} Workers are not healthy (${[...new Set(sick.map((w) => w.status))].join(", ")})` : ""
+  ].filter(Boolean);
+  return { ok: false, why: parts.join("; ") };
+}
+var isJobsFile = (path) => /(^|\/)local\/cribl\/jobs\.yml$/.test(path);
 var BUCKET = /^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$/;
 function validateCollect(cfg) {
   if (!cfg)
@@ -2883,6 +2900,22 @@ var CriblStream = class extends CriblBase {
       arm: workers.length > 0 && workers.every((w) => w.arm),
       capacity: capacityOf(workers)
     };
+  }
+  /**
+   * 1.3.110: each connected Worker of a group, for the settle check after the app's own deploy
+   * (shared/collect.ts workersSettled). Live (demo, 2026-12-20): `status` "healthy", the config version
+   * at `info.cribl.config.version` (7 characters, as configVersion), `connectionStatus` "connected".
+   */
+  async groupWorkers(group) {
+    const res = await this.call("/master/workers");
+    if (!res.ok)
+      return toError(res);
+    return ((await res.json())?.items ?? []).filter((w) => w.group === group && !w.disconnected && w.status !== "shutting down").map((w) => ({
+      id: String(w.id ?? ""),
+      status: String(w.status ?? "unknown"),
+      ...typeof w.info?.cribl?.config?.version === "string" ? { version: w.info.cribl.config.version } : {},
+      processes: Math.max(1, Number(w.workerProcesses ?? 1))
+    }));
   }
   /** A Worker Group's throughput and its Destinations' and Cribl HTTP Source's health over the last `seconds`. */
   async streamGroupLoad(group, seconds) {
@@ -8294,12 +8327,33 @@ async function setupCollect(run, deps) {
     }
     if (s.deployedAt) {
       const live = await deps.api.groupConfigVersion(g);
-      if (sameVersion(live, s.commit)) {
-        ready(run, now, `Worker Group ${g} is running Collector ${s.jobId}.`);
-      } else if (now - s.deployedAt > DEPLOY_WAIT_MS) {
-        ready(run, now, `Worker Group ${g} has not reported version ${s.commit?.slice(0, 7)} after ${DEPLOY_WAIT_MS / 6e4} minutes (it reports ${live ?? "nothing"}). Starting anyway.`, "warn");
+      const late = now - s.deployedAt > DEPLOY_WAIT_MS;
+      if (!sameVersion(live, s.commit)) {
+        if (late)
+          ready(run, now, `Worker Group ${g} has not reported version ${s.commit?.slice(0, 7)} after ${DEPLOY_WAIT_MS / 6e4} minutes (it reports ${live ?? "nothing"}). Starting anyway.`, "warn");
+        return s.state === "ready";
       }
-      return s.state === "ready";
+      const w = await deps.api.groupWorkers(g).then((ws) => workersSettled(ws, s.commit), () => void 0);
+      if (w && !w.ok) {
+        delete s.settledAt;
+        if (late) {
+          ready(run, now, `Worker Group ${g} runs version ${s.commit?.slice(0, 7)}, but after ${DEPLOY_WAIT_MS / 6e4} minutes ${w.why}. Starting anyway; a chunk whose tasks fail can be re-run.`, "warn");
+          return true;
+        }
+        if (s.settleWhy !== w.why)
+          log(run, now, "info", `Waiting for Worker Group ${g} to settle after the deploy: ${w.why}.`);
+        s.settleWhy = w.why;
+        return false;
+      }
+      s.settledAt ??= now;
+      const steady = !w || now - s.settledAt >= WORKERS_STEADY_MS;
+      if (steady && now - s.deployedAt >= WORKERS_SETTLE_MIN_MS || late) {
+        delete s.settledAt;
+        delete s.settleWhy;
+        ready(run, now, `Worker Group ${g} is running Collector ${s.jobId}${w ? ", and every Worker is healthy on the new version" : " (its Workers could not be read, so the app waited the minimum after the deploy)"}.`);
+        return true;
+      }
+      return false;
     }
     if (cfg.output) {
       const outputs = new Set((await deps.api.streamOutputs(g)).map((o) => String(o.id)));
@@ -9813,6 +9867,98 @@ async function sweepStreamObjects(api, store, now, budget) {
     }
   }
   return res;
+}
+
+// shared/lineage.ts
+var LINEAGE_PREFIX = "lineage/";
+var MAX_SPANS = 50;
+function lineageSegment(id) {
+  return id.replace(/[^A-Za-z0-9_.-]/g, (ch) => `_${ch.codePointAt(0).toString(16)}_`);
+}
+function lineageKey(datasetId, runId) {
+  return `${LINEAGE_PREFIX}${lineageSegment(datasetId)}/${lineageSegment(runId)}`;
+}
+function lineagePrefix(datasetId) {
+  return `${LINEAGE_PREFIX}${lineageSegment(datasetId)}/`;
+}
+function mergeSpans(windows) {
+  const sorted = windows.filter((w) => w.latest > w.earliest).sort((a, b) => a.earliest - b.earliest);
+  const out = [];
+  for (const w of sorted) {
+    const last = out[out.length - 1];
+    if (last && w.earliest <= last.latest)
+      last.latest = Math.max(last.latest, w.latest);
+    else
+      out.push({ earliest: w.earliest, latest: w.latest });
+  }
+  return out;
+}
+function capSpans(spans, max2 = MAX_SPANS) {
+  const out = spans.map((s) => ({ ...s }));
+  while (out.length > max2) {
+    let at = 0;
+    for (let i = 1; i < out.length - 1; i++)
+      if (out[i + 1].earliest - out[i].latest < out[at + 1].earliest - out[at].latest)
+        at = i;
+    out.splice(at, 2, { earliest: out[at].earliest, latest: out[at + 1].latest });
+  }
+  return out;
+}
+var ENDED = /* @__PURE__ */ new Set(["completed", "completed_with_errors", "failed", "canceled"]);
+function lineageEntries(run) {
+  if (!ENDED.has(run.status))
+    return [];
+  const cfg = run.config;
+  const base = {
+    runId: run.id,
+    runName: cfg.name,
+    status: run.status,
+    finishedAt: run.finishedAt ?? run.updatedAt,
+    earliest: cfg.earliest,
+    latest: cfg.latest,
+    query: cfg.query ? cfg.query.slice(0, 500) : void 0
+  };
+  const out = [];
+  const t = cfg.export;
+  if (t?.datasetId && !t.datasetId.startsWith(CACHE_DATASET_PREFIX)) {
+    const leaves = leafChunks(run.chunks);
+    const done = leaves.filter((c) => c.status === "completed");
+    const spans = mergeSpans(done);
+    if (spans.length) {
+      const tags = done.flatMap(chunkTags);
+      out.push({
+        ...base,
+        datasetId: t.datasetId,
+        kind: t.kind === "search" ? "search" : "lake",
+        spans: capSpans(spans),
+        missing: leaves.length - done.length,
+        tagged: !!t.tag,
+        retried: run.cache?.superseded || void 0,
+        cleanQuery: t.tag ? exportCleanQuery(t.datasetId, run.id, run.cache?.supersededTags ?? [], tags) : void 0
+      });
+    }
+  }
+  for (const d of cfg.lake?.destinations ?? []) {
+    const ex = d.export;
+    if (d.kind !== "lake" && d.kind !== "search" || !ex?.datasetId)
+      continue;
+    const batches = (run.cache?.deliveries ?? []).filter((b) => b.dest === d.id);
+    const done = batches.filter((b) => b.status === "completed");
+    const spans = mergeSpans(done);
+    if (!spans.length)
+      continue;
+    out.push({
+      ...base,
+      datasetId: ex.datasetId,
+      kind: d.kind,
+      spans: capSpans(spans),
+      missing: batches.length - done.length,
+      tagged: !!ex.tag,
+      // Destinations are tagged per batch attempt; the run tag alone reads all of them.
+      cleanQuery: ex.tag ? `dataset=${JSON.stringify(ex.datasetId)} | where sc_run == ${JSON.stringify(run.id)}` : void 0
+    });
+  }
+  return out;
 }
 
 // node_modules/fflate/esm/browser.js
@@ -11415,6 +11561,7 @@ var _RunStore = class {
     this.prefsRead = /* @__PURE__ */ new Map();
     /** Last stored generation of a split run, so the next save can delete its parts. */
     this.runParts = /* @__PURE__ */ new Map();
+    this.lineageWritten = /* @__PURE__ */ new Map();
     this.kv = kv;
   }
   settings() {
@@ -11521,6 +11668,34 @@ var _RunStore = class {
       const other = run.engine === "backend" ? "browser" : "backend";
       await this.kv.delete(`active/${other}/${run.id}`);
     }
+    await this.saveLineage(run).catch(() => void 0);
+  }
+  /** Writes the run's lineage records (one per dataset it wrote); nothing while it is still going. */
+  async saveLineage(run) {
+    for (const e of lineageEntries(run)) {
+      const key = lineageKey(e.datasetId, e.runId);
+      const json2 = JSON.stringify(e);
+      if (this.lineageWritten.get(key) === json2)
+        continue;
+      await this.kv.put(key, e);
+      this.lineageWritten.set(key, json2);
+    }
+  }
+  /** Every lineage record of a dataset, newest first. Kept after the runs are deleted. */
+  async lineage(datasetId) {
+    const keys = await this.kv.keys(lineagePrefix(datasetId));
+    const out = [];
+    for (const k of keys.slice(0, 200)) {
+      const e = await this.kv.get(k).catch(() => void 0);
+      if (e && e.datasetId === datasetId)
+        out.push(e);
+    }
+    return out.sort((a, b) => b.finishedAt - a.finishedAt);
+  }
+  /** Forgets one run's record for a dataset (New run's Forget). */
+  async deleteLineage(datasetId, runId) {
+    await this.kv.delete(lineageKey(datasetId, runId));
+    this.lineageWritten.delete(lineageKey(datasetId, runId));
   }
   async activeRunIds(engine) {
     const prefix = `active/${engine}/`;
@@ -12369,6 +12544,8 @@ function waitingReason(run, now) {
   }
   if (run.collect?.state === "pending" && run.collect.hold)
     return `On hold: ${run.collect.hold}`;
+  if (run.collect?.state === "pending" && run.collect.deployedAt)
+    return `Waiting for Worker Group ${run.config.collect?.group} to settle after the app's deploy${run.collect.settleWhy ? `: ${run.collect.settleWhy}` : ""}. The first chunk starts once every Worker is healthy on the new version (at most 3 minutes).`;
   const cleanup = (run.streamSetup ?? []).find((s) => s.cleanupUncommitted && s.cleanup === "completed");
   if (cleanup && run.status !== "running" && run.status !== "paused" && run.status !== "waiting_to_send")
     return `Cleanup: commit and deploy Worker Group ${cleanup.group} in Stream to make the cleanup live.`;
