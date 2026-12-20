@@ -2238,6 +2238,15 @@ function providerAuth(provider) {
     return { kind: "role", roleArn: arn, ...ext ? { externalId: ext } : {}, base };
   return base === "keys" ? { kind: "keys" } : { kind: "auto" };
 }
+function s3Providers(providers, datasets) {
+  return providers.filter((p) => p.type === "s3" && typeof p.id === "string").map((p) => ({
+    id: p.id,
+    ...typeof p.description === "string" && p.description ? { description: p.description } : {},
+    ...typeof p.region === "string" && p.region ? { region: p.region } : {},
+    auth: providerAuth({ awsAuthenticationMethod: p.awsAuthenticationMethod, enableAssumeRole: p.enableAssumeRole, assumeRoleArn: p.assumeRoleArn, assumeRoleExternalId: p.assumeRoleExternalId }),
+    datasets: datasets.filter((d) => d.type === "s3" && d.provider === p.id && typeof d.id === "string").map((d) => d.id).sort()
+  })).sort((a, b) => a.id.localeCompare(b.id));
+}
 function searchS3Source(dataset, provider) {
   const notes = [];
   const locations = [];
@@ -2322,6 +2331,7 @@ function collectErrorAdvice(message, ctx = {}) {
 }
 
 // shared/breakers.ts
+var RECORD_MAX_EVENT_BYTES = 134217728;
 var str = (v) => typeof v === "string" && v ? v : void 0;
 function parseRulesets(items) {
   if (!Array.isArray(items))
@@ -2364,6 +2374,35 @@ var slug2 = (t2) => t2.toLowerCase().replace(/[^a-z0-9]+/g, "_").replace(/^_+|_+
 function appRulesetId(spec) {
   return `chunker_json_array_${slug2(spec.arrayField)}${spec.timeField ? `_${slug2(spec.timeField)}` : ""}`;
 }
+function buildAppRuleset(spec) {
+  return {
+    id: appRulesetId(spec),
+    lib: "custom",
+    description: `Made by the Chunker app for Stream Replay: one event per item of ${spec.arrayField}.`,
+    tags: "chunker",
+    rules: [{
+      name: `JSON Array ${spec.arrayField}`,
+      condition: "true",
+      type: "json_array",
+      timestampAnchorRegex: "/^/",
+      timestamp: { type: "auto", length: 150 },
+      timestampTimezone: "utc",
+      maxEventBytes: RECORD_MAX_EVENT_BYTES,
+      jsonExtractAll: false,
+      eventBreakerRegex: "/[\\n\\r]+(?!\\s)/",
+      jsonArrayField: spec.arrayField,
+      ...spec.timeField ? { jsonTimeField: spec.timeField } : {},
+      disabled: false
+    }]
+  };
+}
+function sameRuleset(have, want) {
+  if (!have)
+    return false;
+  const key = (r) => JSON.stringify((Array.isArray(r.rules) ? r.rules : []).map((x) => [x.type, x.condition, x.jsonArrayField, x.jsonTimeField ?? null, x.maxEventBytes, x.disabled === true]));
+  return key(have) === key(want);
+}
+var isBreakersFile = (path) => /(^|\/)local\/cribl\/breakers\.yml$/.test(path);
 function collectorRulesets(source) {
   if (source.kind !== "s3")
     return [];
@@ -2390,6 +2429,36 @@ function collectorId(source) {
     return `${COLLECTOR_PREFIX}lake_${slug3(source.dataset)}`;
   const rules = collectorRulesets(source);
   return `${COLLECTOR_PREFIX}s3_${slug3(`${source.bucket}_${source.path ?? ""}`)}${rules.length ? `_b${rulesHash(rules)}` : ""}`;
+}
+var jsString = (t2) => `'${t2.replace(/\\/g, "\\\\").replace(/'/g, "\\'")}'`;
+function buildCollector(source, description) {
+  const collector = source.kind === "lake" ? { type: "cribl_lake", conf: { storageLocationId: "cribl_lake", dataset: source.dataset }, destructive: false } : {
+    type: "s3",
+    conf: {
+      bucket: jsString(source.bucket),
+      path: source.path ?? "",
+      ...source.region ? { region: source.region } : {},
+      // The Workers' own IAM role (auto); with an ARN, Stream assumes that role on top of it.
+      awsAuthenticationMethod: "auto",
+      ...source.assumeRoleArn ? { enableAssumeRole: true, assumeRoleArn: source.assumeRoleArn, ...source.externalId ? { assumeRoleExternalId: source.externalId } : {}, durationSeconds: 3600 } : {},
+      recurse: true
+    },
+    destructive: false
+  };
+  return {
+    id: collectorId(source),
+    type: "collection",
+    description,
+    ttl: "4h",
+    ignoreGroupJobsLimit: false,
+    removeFields: [],
+    resumeOnBoot: false,
+    schedule: {},
+    streamtags: ["chunker"],
+    workerAffinity: false,
+    collector,
+    input: { type: "collection", staleChannelFlushMs: 1e4, sendToRoutes: true, preprocess: { disabled: true }, throttleRatePerSec: "0", ...collectorRulesets(source).length ? { breakerRulesets: collectorRulesets(source) } : {} }
+  };
 }
 var LAKE_RULESET = "Cribl";
 function needsLakeRuleset(job) {
@@ -2453,6 +2522,7 @@ function collectStatus(info) {
       return "running";
   }
 }
+var isJobsFile = (path) => /(^|\/)local\/cribl\/jobs\.yml$/.test(path);
 function collectText(cfg) {
   if (!cfg)
     return "Stream Replay (no Collector set)";
@@ -3306,6 +3376,19 @@ var CriblStream = class extends CriblBase {
     if (!res.ok)
       return toError(res);
     return ((await res.json())?.items ?? []).filter((d) => d.type === "s3" && typeof d.id === "string").sort((a, b) => String(a.id).localeCompare(String(b.id)));
+  }
+  /**
+   * Cribl Search's S3 dataset providers with the datasets that use them (1.3.113, Create Collector).
+   * Only the type, id, description, region and role fields are kept: Cribl returns other providers'
+   * stored secrets on this read, and the app never keeps or shows them.
+   */
+  async searchS3Providers() {
+    const res = await this.call(`/m/${SEARCH_GROUP}/search/dataset-providers`);
+    if (!res.ok)
+      return toError(res);
+    const raw = ((await res.json())?.items ?? []).filter((p) => p.type === "s3");
+    const safe2 = raw.map((p) => ({ type: p.type, id: p.id, description: p.description, region: p.region, awsAuthenticationMethod: p.awsAuthenticationMethod, enableAssumeRole: p.enableAssumeRole, assumeRoleArn: p.assumeRoleArn, assumeRoleExternalId: p.assumeRoleExternalId }));
+    return s3Providers(safe2, await this.searchS3Datasets().catch(() => []));
   }
   /** A Search S3 dataset read into Collector settings. Only the provider's role ARN and External ID are kept: never keys. */
   async searchS3Source(dataset) {
@@ -10972,7 +11055,7 @@ var SPEC_SCHEMA = {
     routeCleanup: { type: "string", enum: ["remove", "disable", "keep"], description: "routeTo: what happens to the Route when the run ends, reusable or not. Default remove." },
     enableSource: { type: "boolean", description: "routeTo: turn the group's Cribl HTTP Source in_cribl_http on if it is off (only with the user's agreement)." },
     routeReuse: { type: "boolean", description: "routeTo: true (default): one Route per group, Destinations and Pipeline, shared by runs; with routeCleanup keep, later runs need no commit or deploy. false: a Route for this run." },
-    routeToLake: { type: "array", maxItems: 5, items: { type: "object", required: ["dataset"], properties: { dataset: { type: "string" }, createDataset: { type: "boolean" }, retentionDays: { type: "number" }, lakeVersion: { type: "string", enum: ["v1", "v2"] } } }, description: "Route the events into Cribl Lake datasets through Stream: the run creates a Cribl Lake Destination chunker_lake_<dataset> for each (and the dataset first if createDataset), and routes to it alongside any routeTo. Lakehouse: route to an existing cribl_search_engine Destination with routeTo." },
+    routeToLake: { type: "array", maxItems: 5, items: { type: "object", required: ["dataset"], properties: { dataset: { type: "string" }, createDataset: { type: "boolean" }, retentionDays: { type: "number" }, lakeVersion: { type: "string", enum: ["v1", "v2"] } } }, description: "Route the events into Cribl Lake datasets through Stream: a Lake Destination chunker_lake_<dataset> each (dataset first if createDataset), alongside any routeTo. Lakehouse: routeTo its cribl_search_engine Destination." },
     routePipeline: { type: "string", description: "routeTo: Pipeline id in the Worker Group (pipelines from list_stream_destinations) the Route sends through. Default passthru (events unchanged). Part of a reusable Route's identity." },
     manualRouting: { type: "boolean", description: "The user sets up Stream; the events still carry sc_route so a Route can match them." },
     destinations: {
@@ -10990,7 +11073,7 @@ var SPEC_SCHEMA = {
           routeCleanup: { type: "string", enum: ["remove", "disable", "keep"], description: "routeTo: what happens to the Route when the run ends, reusable or not. Default remove." },
           enableSource: { type: "boolean", description: "routeTo: turn the group's Cribl HTTP Source in_cribl_http on if it is off (only with the user's agreement)." },
           routeReuse: { type: "boolean", description: "routeTo: true (default): one Route per group, Destinations and Pipeline, shared by runs; with routeCleanup keep, later runs need no commit or deploy. false: a Route for this run." },
-          routeToLake: { type: "array", maxItems: 5, items: { type: "object", required: ["dataset"], properties: { dataset: { type: "string" }, createDataset: { type: "boolean" }, retentionDays: { type: "number" }, lakeVersion: { type: "string", enum: ["v1", "v2"] } } }, description: "Route the events into Cribl Lake datasets through Stream: the run creates a Cribl Lake Destination chunker_lake_<dataset> for each (and the dataset first if createDataset), and routes to it alongside any routeTo. Lakehouse: route to an existing cribl_search_engine Destination with routeTo." },
+          routeToLake: { type: "array", maxItems: 5, items: { type: "object", required: ["dataset"], properties: { dataset: { type: "string" }, createDataset: { type: "boolean" }, retentionDays: { type: "number" }, lakeVersion: { type: "string", enum: ["v1", "v2"] } } }, description: "Route the events into Cribl Lake datasets through Stream: a Lake Destination chunker_lake_<dataset> each (dataset first if createDataset), alongside any routeTo. Lakehouse: routeTo its cribl_search_engine Destination." },
           routePipeline: { type: "string", description: "routeTo: Pipeline id in the Worker Group (pipelines from list_stream_destinations) the Route sends through. Default passthru (events unchanged). Part of a reusable Route's identity." },
           manualRouting: { type: "boolean", description: "The user sets up Stream; the events still carry sc_route so a Route can match them." },
           dataset: { type: "string", description: "lake/search: dataset id." },
@@ -11070,7 +11153,7 @@ var SPEC_SCHEMA = {
     lateRecountMinutes: { type: "integer", minimum: 0, maximum: 10080, description: "Minutes after the run to recount each chunk and report late data (nothing is resent). 0 = off." },
     alertTargets: {
       type: "array",
-      description: "Cribl notification targets to alert (Webhook, Slack, PagerDuty, SNS, Email), from list_notification_targets. Email targets need to (comma-separated recipients). Cribl sends it about 1 to 3 minutes after the run finishes, from a one-time saved search the app creates for each alert. Omit for in-app only.",
+      description: "Cribl notification targets to alert (Webhook, Slack, PagerDuty, SNS, Email), from list_notification_targets. Email targets need to (comma-separated recipients). Sent 1 to 3 minutes after the run ends. Omit for in-app only.",
       items: { type: "object", properties: { id: { type: "string" }, type: { type: "string" }, to: { type: "string" } }, required: ["id"] }
     },
     timeZone: { type: "string", enum: ["local", "utc"] }
@@ -11957,7 +12040,7 @@ function validateTargetForm(f, existingIds = []) {
   }
   return out;
 }
-var jsString2 = (v) => v.startsWith("arn:") ? v : `'${v.replace(/\\/g, "\\\\").replace(/'/g, "\\'")}'`;
+var jsString3 = (v) => v.startsWith("arn:") ? v : `'${v.replace(/\\/g, "\\\\").replace(/'/g, "\\'")}'`;
 function targetBody(f) {
   const base = { id: t(f.id), type: f.type };
   switch (f.type) {
@@ -11985,7 +12068,7 @@ function targetBody(f) {
         ...base,
         region: t(f.region),
         destinationType: dest,
-        ...dest === "topic" ? { topicArn: jsString2(t(f.topicArn)), topicType, ...topicType === "fifo" ? { messageGroupId: jsString2(t(f.messageGroupId)) } : {} } : { phoneNumber: t(f.phoneNumber) },
+        ...dest === "topic" ? { topicArn: jsString3(t(f.topicArn)), topicType, ...topicType === "fifo" ? { messageGroupId: jsString3(t(f.messageGroupId)) } : {} } : { phoneNumber: t(f.phoneNumber) },
         awsAuthenticationMethod: auth,
         ...auth === "manual" ? { awsApiKey: t(f.awsApiKey), awsSecretKey: f.awsSecretKey } : {}
       };
@@ -12026,6 +12109,158 @@ function describeTargetForm(f) {
 function redactUrl(u) {
   const m = u.match(/^(https?:\/\/[^/]+)(\/.*)?$/);
   return m ? `${m[1]}${m[2] ? "/\u2026" : ""}` : u;
+}
+
+// shared/streamObjects.ts
+var OBJ_PREFIX = "streamobj/";
+var HISTORY_PREFIX = "streamobj-history/";
+function isKindFile(kind, path) {
+  if (kind === "collector")
+    return isJobsFile(path);
+  if (kind === "ruleset")
+    return isBreakersFile(path);
+  if (kind === "route")
+    return /(^|\/)local\/cribl\/pipelines\/route\.yml$/.test(path);
+  return /(^|\/)local\/cribl\/outputs\.yml$/.test(path);
+}
+var keyPart = (s) => s.replace(/[^A-Za-z0-9_.-]/g, "_");
+var recordKey = (group, kind, id) => `${OBJ_PREFIX}${keyPart(group)}/${kind}/${keyPart(id)}`;
+async function cleanupGuard(api, group, kinds) {
+  const status = await api.versionStatus(group);
+  if (!status)
+    return { hold: `The app couldn't read Worker Group ${group}'s uncommitted changes, so it can't tell whether a commit would take someone else's along.`, holdFor: "read", theirs: [] };
+  const theirs = statusPaths(status).filter((p) => p.startsWith(`groups/${group}/`));
+  const inFiles = theirs.filter((p) => kinds.some((k) => isKindFile(k, p)));
+  if (inFiles.length)
+    return { hold: `Worker Group ${group} has uncommitted changes in ${shortFiles(inFiles, group)}, the file${inFiles.length === 1 ? "" : "s"} this cleanup would commit. Cribl commits whole files, so committing now would take those changes along. Commit or undo them in Stream first.`, holdFor: "commit", theirs, status };
+  const live = await api.groupConfigVersion(group).catch(() => void 0);
+  const changed = live ? await api.filesChangedSince(group, live).catch(() => void 0) : void 0;
+  const others = undeployedChanges(group, changed, status);
+  if (others.length)
+    return { hold: `Worker Group ${group} has changes committed but not deployed (${shortFiles(others, group)}). A deploy makes every commit up to it live, so the cleanup's deploy would make those live too. Deploy or revert them in Stream first.`, holdFor: "deploy", theirs, status };
+  return { theirs, status };
+}
+async function commitOwn(api, group, kinds, before, message, deploy) {
+  const after = await api.versionStatus(group);
+  const paths = (after ? statusPaths(after) : []).filter((p) => p.startsWith(`groups/${group}/`));
+  const files = paths.filter((p) => kinds.some((k) => isKindFile(k, p)) && !before.includes(p));
+  const leftAlone = paths.filter((p) => !files.includes(p));
+  if (!files.length)
+    return { files, leftAlone };
+  const commit = await api.commitFiles(group, files, message.slice(0, 200));
+  if (!commit || !deploy)
+    return { commit, files, leftAlone, deployed: false };
+  await api.deployGroup(group, commit);
+  return { commit, files, leftAlone, deployed: true };
+}
+
+// shared/collectorCreate.ts
+var NAMED_PREFIX = "chunker_";
+var NAME_MAX = 60;
+function namedCollectorId(name) {
+  const slug3 = name.trim().toLowerCase().replace(/^chunker_/, "").replace(/[^a-z0-9_-]+/g, "_").replace(/^[_-]+|[_-]+$/g, "").slice(0, NAME_MAX);
+  return slug3 ? `${NAMED_PREFIX}${slug3}` : "";
+}
+function providerAuthText(a) {
+  if (a.kind === "role")
+    return { text: `Assumes ${a.roleArn}${a.externalId ? " (with an External ID)" : ""}${a.base === "keys" ? ", with access keys as the base sign-in: the Collector uses the Workers' own AWS role as the base instead, so the role must trust the Worker Group" : ""}.`, usable: true };
+  if (a.kind === "auto")
+    return { text: "Uses the AWS role of the machine it runs on: the Collector uses the Workers' own role.", usable: true };
+  if (a.kind === "keys")
+    return { text: "Signs in with access keys, which the app never copies. Save this Collector in Stream with the keys or a secret instead.", usable: false };
+  return { text: "The app couldn't read how it signs in; the Collector uses the Workers' own role.", usable: true };
+}
+function sourceFromProvider(p, bucket, path, region) {
+  return {
+    kind: "s3",
+    bucket: bucket.trim(),
+    ...path?.trim() ? { path: path.trim() } : {},
+    ...region ?? p.region ? { region: region ?? p.region } : {},
+    ...p.auth.kind === "role" ? { assumeRoleArn: p.auth.roleArn, ...p.auth.externalId ? { externalId: p.auth.externalId } : {} } : {}
+  };
+}
+function createProblems(spec) {
+  const out = [];
+  if (!spec.group)
+    out.push("Choose a Worker Group.");
+  if (!namedCollectorId(spec.name))
+    out.push("Give the Collector a name (letters, digits, _ or -).");
+  const s = spec.source;
+  if (s.kind === "lake" && !s.dataset)
+    out.push("Choose a Cribl Lake dataset.");
+  if (s.kind === "s3") {
+    if (!s.bucket.trim())
+      out.push("Enter the S3 bucket.");
+    else if (/[\s/]/.test(s.bucket.trim()) || /^s3:/i.test(s.bucket.trim()))
+      out.push("Enter the bucket name alone (no s3:// and no path); put the prefix under Path.");
+    if (s.assumeRoleArn && !/^arn:aws[a-z-]*:iam::\d{12}:role\//.test(s.assumeRoleArn))
+      out.push("The AssumeRole ARN should look like arn:aws:iam::123456789012:role/name.");
+  }
+  return out;
+}
+function namedCollector(spec) {
+  const id = namedCollectorId(spec.name);
+  const desc = spec.description?.trim() || `Made in Chunker${spec.from ? ` from ${spec.from}` : ""}.`;
+  return { ...buildCollector(spec.source, desc), id };
+}
+function describeCreate(spec) {
+  const s = spec.source;
+  const id = namedCollectorId(spec.name);
+  const lines = [`Save Collector ${id} in Worker Group ${spec.group}.`];
+  if (s.kind === "lake")
+    lines.push(`It reads the Cribl Lake dataset ${s.dataset}.`);
+  else {
+    lines.push(`It reads s3://${s.bucket}${s.path ?? ""}${s.region ? ` in ${s.region}` : ""}, signing in with ${s.assumeRoleArn ? `the Workers' AWS role, then assuming ${s.assumeRoleArn}` : "the Workers' own AWS role"}. No access keys.`);
+    if (s.newRuleset)
+      lines.push(`Save the Event Breaker ruleset ${appRulesetId(s.newRuleset)} (one JSON Array rule on ${s.newRuleset.arrayField}) if the group doesn't have it.`);
+    else if (collectorRulesets(s).length)
+      lines.push(`Break events with ${collectorRulesets(s).join(", ")}.`);
+  }
+  lines.push("Commit only the files this changes (jobs.yml, and breakers.yml for a new ruleset) and deploy the group. A deploy restarts its Workers' processes.");
+  lines.push("It is kept: no cleanup rule removes it. Choose it afterwards under A saved Collector, in New run or Ask Chunker.");
+  return lines;
+}
+async function createCollector(api, spec, ctx) {
+  const id = namedCollectorId(spec.name);
+  const res = { group: spec.group, id };
+  const problems = createProblems(spec);
+  if (problems.length)
+    return { ...res, error: problems.join(" ") };
+  assertAppId(id, "Collector", "create");
+  const release = ctx.lock ? await ctx.lock(`stream/${spec.group}`, GROUP_LOCK_MS) : void 0;
+  if (ctx.lock && !release)
+    return { ...res, hold: `A Chunker run is changing Worker Group ${spec.group} right now. Try again in a minute.`, holdFor: "read" };
+  try {
+    if (await api.savedCollector(spec.group, id))
+      return { ...res, error: `Worker Group ${spec.group} already has a Collector named ${id}. Choose another name, or pick it under A saved Collector.` };
+    const s = spec.source;
+    const rs = s.kind === "s3" && s.newRuleset ? buildAppRuleset(s.newRuleset) : void 0;
+    const have = rs ? await api.streamBreaker(spec.group, String(rs.id)) : void 0;
+    const writeRuleset = !!rs && !sameRuleset(have, rs);
+    const kinds = writeRuleset ? ["collector", "ruleset"] : ["collector"];
+    const guard = await cleanupGuard(api, spec.group, kinds);
+    if (guard.hold)
+      return { ...res, hold: guard.hold.replace("this cleanup would commit", "this would commit").replace("the cleanup's deploy", "this deploy"), holdFor: guard.holdFor };
+    if (rs && writeRuleset) {
+      assertAppId(String(rs.id), "Event Breaker ruleset", "create");
+      await api.saveBreaker(spec.group, rs, !!have);
+      res.ruleset = String(rs.id);
+    }
+    await api.saveCollector(spec.group, namedCollector(spec), false);
+    const done = await commitOwn(api, spec.group, kinds, guard.theirs, `Chunker: create Collector ${id}`, ctx.deploy !== false);
+    Object.assign(res, done);
+    const now = ctx.now();
+    await ctx.kv?.put(recordKey(spec.group, "collector", id), { group: spec.group, kind: "collector", id, firstSeen: now, keep: true }).catch(() => void 0);
+    if (res.ruleset)
+      await ctx.kv?.put(recordKey(spec.group, "ruleset", res.ruleset), { group: spec.group, kind: "ruleset", id: res.ruleset, firstSeen: now, keep: true }).catch(() => void 0);
+    const objects = [{ kind: "collector", id }, ...res.ruleset ? [{ kind: "ruleset", id: res.ruleset }] : []];
+    await ctx.kv?.put(`${HISTORY_PREFIX}${now.toString(36)}${Math.random().toString(36).slice(2, 6)}`, { at: now, by: ctx.by, action: "create", group: spec.group, objects, commit: done.commit, files: done.files, deployed: done.deployed }).catch(() => void 0);
+    return res;
+  } catch (e) {
+    return { ...res, error: errMsg(e) };
+  } finally {
+    await release?.();
+  }
 }
 
 // shared/agent/tools/commands.ts
@@ -12277,6 +12512,46 @@ var WRITE_TOOLS = [
       if (!created)
         return fail(`An engine named ${id} already exists.`);
       return ok({ engineId: id, size }, `Engine ${id} is provisioning. list_lakehouse_engines shows when it is ready.`);
+    }
+  },
+  {
+    name: "create_collector",
+    title: "Create a Stream Collector",
+    description: "Save a kept Collector chunker_<name> in a Worker Group for later runs (collect.source {kind saved}). Source: provider (a Cribl Search S3 provider: its role; bucket from its dataset searchDataset or typed), bucket, or lakeDataset. No source: lists the providers. Never keys. Commits and deploys only its file.",
+    readOnly: false,
+    inputSchema: { type: "object", required: ["group", "name"], properties: { group: { type: "string" }, name: { type: "string" }, provider: { type: "string" }, searchDataset: { type: "string" }, bucket: { type: "string" }, path: { type: "string" }, region: { type: "string" }, assumeRoleArn: { type: "string" }, externalId: { type: "string" }, lakeDataset: { type: "string" } } },
+    async run(ctx, args, { confirm }) {
+      const pid = str3(args.provider);
+      const providers = pid || !(str3(args.bucket) || str3(args.lakeDataset)) ? await ctx.api.searchS3Providers() : [];
+      if (!pid && !str3(args.bucket) && !str3(args.lakeDataset))
+        return ok({ providers: providers.map((p) => ({ id: p.id, region: p.region, signIn: providerAuthText(p.auth).text, datasets: p.datasets })) }, "Give provider (and searchDataset or bucket), bucket, or lakeDataset.");
+      let source;
+      let from;
+      if (str3(args.lakeDataset))
+        [source, from] = [{ kind: "lake", dataset: str3(args.lakeDataset) }, `Cribl Lake dataset ${str3(args.lakeDataset)}`];
+      else if (pid) {
+        const p = providers.find((x) => x.id === pid);
+        if (!p)
+          return fail(`No Cribl Search S3 provider ${pid}. Call without a source to list them.`);
+        const a = providerAuthText(p.auth);
+        if (!a.usable)
+          return fail(a.text);
+        const dsId = str3(args.searchDataset);
+        const raw = dsId ? (await ctx.api.searchS3Datasets()).find((d) => d.id === dsId) : void 0;
+        if (dsId && !raw)
+          return fail(`No S3 dataset ${dsId} in Cribl Search.`);
+        const loc = raw ? (await ctx.api.searchS3Source(raw)).locations[0] : void 0;
+        source = sourceFromProvider(p, str3(args.bucket) ?? loc?.bucket ?? "", str3(args.path) ?? loc?.path, str3(args.region) ?? loc?.region);
+        from = `Cribl Search provider ${pid}${dsId ? ` (dataset ${dsId})` : ""}`;
+      } else
+        source = { kind: "s3", bucket: str3(args.bucket), path: str3(args.path), region: str3(args.region), assumeRoleArn: str3(args.assumeRoleArn), externalId: str3(args.externalId) };
+      const spec = { group: str3(args.group) ?? "", name: str3(args.name) ?? "", source, from };
+      if (!confirm)
+        return confirmFirst(describeCreate(spec));
+      const r = await createCollector(ctx.api, spec, { kv: ctx.store.kv, by: ctx.user ?? "Chunker", now: () => nowMs(ctx) });
+      if (r.error || r.hold)
+        return fail(r.error ?? r.hold);
+      return ok({ collector: r.id, group: r.group, deployed: r.deployed }, `Saved ${r.id}. Use collect.source {kind: "saved", id: "${r.id}"}.`);
     }
   },
   {

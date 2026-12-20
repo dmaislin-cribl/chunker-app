@@ -2170,6 +2170,15 @@ function providerAuth(provider) {
     return { kind: "role", roleArn: arn, ...ext ? { externalId: ext } : {}, base };
   return base === "keys" ? { kind: "keys" } : { kind: "auto" };
 }
+function s3Providers(providers, datasets) {
+  return providers.filter((p) => p.type === "s3" && typeof p.id === "string").map((p) => ({
+    id: p.id,
+    ...typeof p.description === "string" && p.description ? { description: p.description } : {},
+    ...typeof p.region === "string" && p.region ? { region: p.region } : {},
+    auth: providerAuth({ awsAuthenticationMethod: p.awsAuthenticationMethod, enableAssumeRole: p.enableAssumeRole, assumeRoleArn: p.assumeRoleArn, assumeRoleExternalId: p.assumeRoleExternalId }),
+    datasets: datasets.filter((d) => d.type === "s3" && d.provider === p.id && typeof d.id === "string").map((d) => d.id).sort()
+  })).sort((a, b) => a.id.localeCompare(b.id));
+}
 function searchS3Source(dataset, provider) {
   const notes = [];
   const locations = [];
@@ -3317,6 +3326,19 @@ var CriblStream = class extends CriblBase {
     if (!res.ok)
       return toError(res);
     return ((await res.json())?.items ?? []).filter((d) => d.type === "s3" && typeof d.id === "string").sort((a, b) => String(a.id).localeCompare(String(b.id)));
+  }
+  /**
+   * Cribl Search's S3 dataset providers with the datasets that use them (1.3.113, Create Collector).
+   * Only the type, id, description, region and role fields are kept: Cribl returns other providers'
+   * stored secrets on this read, and the app never keeps or shows them.
+   */
+  async searchS3Providers() {
+    const res = await this.call(`/m/${SEARCH_GROUP}/search/dataset-providers`);
+    if (!res.ok)
+      return toError(res);
+    const raw = ((await res.json())?.items ?? []).filter((p) => p.type === "s3");
+    const safe2 = raw.map((p) => ({ type: p.type, id: p.id, description: p.description, region: p.region, awsAuthenticationMethod: p.awsAuthenticationMethod, enableAssumeRole: p.enableAssumeRole, assumeRoleArn: p.assumeRoleArn, assumeRoleExternalId: p.assumeRoleExternalId }));
+    return s3Providers(safe2, await this.searchS3Datasets().catch(() => []));
   }
   /** A Search S3 dataset read into Collector settings. Only the provider's role ARN and External ID are kept: never keys. */
   async searchS3Source(dataset) {
