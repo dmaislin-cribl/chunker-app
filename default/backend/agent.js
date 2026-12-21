@@ -11472,7 +11472,8 @@ var METHOD_TEXT = {
   lakehouse: "from the Lakehouse dataset's own statistics",
   lake: "from the Lake objects' hours, without reading them",
   bucket: "from the oldest object in the bucket, less a day",
-  search: "from a search over all time"
+  search: "from a search over all time",
+  collector: "from the oldest folder the Collector lists, without reading the files"
 };
 
 // shared/agent/tools/plan.ts
