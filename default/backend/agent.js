@@ -1380,11 +1380,11 @@ function jobQuery(s) {
 function statusQuery(s, sid) {
   return `${ds2(s.statusDataset ?? "")} ${arg(params(s).sid, sid)}`;
 }
-function pageQuery(s, sid, offset, size) {
+function pageQuery(s, sid, offset, size2) {
   if (isXsiam(s))
     return `${ds2(s.resultsDataset ?? "")} ${arg("sid", sid)}${xsiamCleanup()}`;
   const p = params(s);
-  return `${ds2(s.resultsDataset ?? "")} ${arg(p.sid, sid)} ${p.offset}='${offset}' ${p.count}='${size}'${cleanupStage()}`;
+  return `${ds2(s.resultsDataset ?? "")} ${arg(p.sid, sid)} ${p.offset}='${offset}' ${p.count}='${size2}'${cleanupStage()}`;
 }
 function pageRowCap(config) {
   const d = config.delivery;
@@ -2139,6 +2139,73 @@ function providerAdvice(query, ds4, p) {
   };
 }
 
+// shared/groupScale.ts
+var JOB_LIMIT_DEFAULTS = { taskLimit: 2, maxTaskPerc: 0.5, jobLimit: 10 };
+function jobLimitsOf(raw) {
+  const num6 = (v, min, max2 = Infinity) => typeof v === "number" && Number.isFinite(v) && v >= min && v <= max2 ? v : void 0;
+  return {
+    taskLimit: num6(raw?.concurrentTaskLimit, 1) ?? JOB_LIMIT_DEFAULTS.taskLimit,
+    maxTaskPerc: num6(raw?.maxTaskPerc, 0.01, 1) ?? JOB_LIMIT_DEFAULTS.maxTaskPerc,
+    jobLimit: num6(raw?.concurrentJobLimit, 1) ?? JOB_LIMIT_DEFAULTS.jobLimit
+  };
+}
+var SIZE_PROCESSES = [
+  { rate: 512, processes: 3, mbps: 6 },
+  { rate: 1024, processes: 6, mbps: 12 },
+  { rate: 2048, processes: 9, mbps: 24 },
+  { rate: 3072, processes: 14, mbps: 36 },
+  { rate: 4096, processes: 21, mbps: 48 },
+  { rate: 5120, processes: 30, mbps: 60 },
+  { rate: 7168, processes: 45, mbps: 84 },
+  { rate: 10240, processes: 62, mbps: 120 },
+  { rate: 13312, processes: 93, mbps: 156 },
+  { rate: 15360, processes: 186, mbps: 180 }
+];
+var mbpsOf = (rate) => SIZE_PROCESSES.find((s) => s.rate === rate)?.mbps ?? Math.round(rate * 1e9 / 86400 / 1e6);
+function slotsOf(processes, limits = JOB_LIMIT_DEFAULTS) {
+  const slots = Math.max(0, Math.floor(processes)) * limits.taskLimit;
+  const perJob = Math.max(1, Math.floor(slots * limits.maxTaskPerc));
+  const jobsToFill = slots ? Math.max(1, Math.min(limits.jobLimit, Math.ceil(slots / perJob))) : 1;
+  return { slots, perJob, jobsToFill };
+}
+function saturationOf(processes, limits, concurrency, inFlight, ownInFlight) {
+  const s = slotsOf(processes, limits);
+  return {
+    ...s,
+    inFlight,
+    ownInFlight,
+    share: inFlight !== void 0 && s.slots ? inFlight / s.slots : void 0,
+    concurrency,
+    canFill: s.slots > 0 && Math.min(concurrency, limits.jobLimit) * s.perJob >= s.slots
+  };
+}
+function saturationText(group, processes, sat) {
+  if (!sat.slots)
+    return `Worker Group ${group} has no connected Workers, so no Collector task can run.`;
+  const base = `${group} has ${processes} Worker ${processes === 1 ? "Process" : "Processes"}, so ${sat.slots} Collector tasks can run at once; one Collector run may use up to ${sat.perJob}.`;
+  const now = sat.inFlight !== void 0 ? ` ${sat.inFlight} ${sat.inFlight === 1 ? "is" : "are"} running now (${Math.round((sat.share ?? 0) * 100)}%).` : "";
+  const fill = sat.canFill ? ` ${sat.concurrency} at a time can fill them.` : ` ${sat.concurrency} at a time uses at most ${Math.min(sat.slots, sat.concurrency * sat.perJob)}; ${sat.jobsToFill} at a time fills them.`;
+  return base + now + fill;
+}
+function sizeOptions(currentRate, limits, bytes, perSlot) {
+  return SIZE_PROCESSES.map(({ rate, processes }) => {
+    const s = slotsOf(processes, limits);
+    const seconds = bytes && perSlot && perSlot > 0 ? bytes / (perSlot * s.slots) : void 0;
+    return { rate, mbps: mbpsOf(rate), processes, slots: s.slots, jobsToFill: s.jobsToFill, ...seconds !== void 0 ? { seconds } : {}, current: rate === currentRate };
+  });
+}
+var SCALE_READY_MS = 20 * 6e4;
+var SCALE_POLL_MS = 15e3;
+var SCALE_RESTORE_TRIES = 10;
+var restoreOwed = (s) => !!s && s.applied === true && (s.state === "pending" || s.state === "ready" || s.state === "waiting" || s.state === "restoring");
+function restorePlan(s, currentRate) {
+  if (currentRate === s.from)
+    return "done";
+  if (currentRate !== s.to)
+    return "changed";
+  return "restore";
+}
+
 // shared/text.ts
 function errMsg(e) {
   return e instanceof Error ? e.message : String(e);
@@ -2175,12 +2242,12 @@ function fmtRate(bps) {
   return `${perSec} (${perDay})`;
 }
 var FIT_TIGHT = 0.7;
-function streamFit(size, load, bytes, seconds, destinations, concurrency) {
-  const ingest = !!size?.ingestLimit;
+function streamFit(size2, load, bytes, seconds, destinations, concurrency) {
+  const ingest = !!size2?.ingestLimit;
   const basis = ingest ? "ingest" : "throughput";
   const replay = bytes && seconds && seconds > 0 ? bytes * (ingest ? 1 : 1 + Math.max(1, destinations)) / seconds : 0;
-  const limit = ingest ? size.ingestLimit : size?.capacity;
-  if (!size || !size.capacity || !limit || !replay)
+  const limit = ingest ? size2.ingestLimit : size2?.capacity;
+  if (!size2 || !size2.capacity || !limit || !replay)
     return { fit: "unknown", replay, basis };
   const busy = load ? ingest ? load.inRate : load.inRate + load.outRate : 0;
   const share = (busy + replay) / limit;
@@ -2189,19 +2256,19 @@ function streamFit(size, load, bytes, seconds, destinations, concurrency) {
     return { fit, replay, share, basis };
   const room = Math.max(0, limit * FIT_TIGHT - busy);
   const suggested = Math.max(1, Math.min(concurrency - 1, Math.floor(room / (replay / Math.max(1, concurrency)))));
-  const nextRate = ingest ? MANAGED_RATES.find((r) => r > (size.estimatedIngestRate ?? 0) && (busy + replay) / ingestOf(r) <= FIT_TIGHT) : void 0;
+  const nextRate = ingest ? MANAGED_RATES.find((r) => r > (size2.estimatedIngestRate ?? 0) && (busy + replay) / ingestOf(r) <= FIT_TIGHT) : void 0;
   return { fit, replay, share, basis, suggested: concurrency > 1 ? suggested : void 0, nextRate };
 }
-function sizeText(size) {
-  return size.ingestLimit ? `${fmtRate(size.ingestLimit)} of ingest` : `${fmtRate(size.capacity)} in and out`;
+function sizeText(size2) {
+  return size2.ingestLimit ? `${fmtRate(size2.ingestLimit)} of ingest` : `${fmtRate(size2.capacity)} in and out`;
 }
-function fitText(group, size, f, concurrency) {
-  if (!size)
+function fitText(group, size2, f, concurrency) {
+  if (!size2)
     return `The app could not read Worker Group ${group}'s size, so it can't tell whether this replay fits.`;
-  if (!size.capacity)
+  if (!size2.capacity)
     return `Worker Group ${group} has no connected Workers right now, so nothing would be received.`;
   if (f.fit === "unknown")
-    return `Worker Group ${group} handles about ${sizeText(size)}. Run Test query or Recommended chunks to compare this replay with it.`;
+    return `Worker Group ${group} handles about ${sizeText(size2)}. Run Test query or Recommended chunks to compare this replay with it.`;
   const pct = `${Math.round((f.share ?? 0) * 100)}%`;
   const adds = `This replay adds about ${fmtRate(f.replay)} ${f.basis === "ingest" ? "of ingest" : "in and out"}, ${pct} of what ${group} handles with today's load`;
   if (f.fit === "fits")
@@ -3298,6 +3365,55 @@ var CriblStream = class extends CriblBase {
       ...typeof w.info?.cribl?.config?.version === "string" ? { version: w.info.cribl.config.version } : {},
       processes: Math.max(1, Number(w.workerProcesses ?? 1))
     }));
+  }
+  // ---- 1.3.127 Worker Group slots and Scale up for this run (shared/groupScale.ts) ---------------
+  /** The group's job limits (job-limits.yml), Cribl's defaults for what is unset. Read-only. */
+  async jobLimits(group) {
+    const res = await this.call(this.gp(group, "/system/job-limits"));
+    if (res.status === 404)
+      return jobLimitsOf(void 0);
+    if (!res.ok)
+      return toError(res);
+    return jobLimitsOf((await res.json())?.items?.[0]);
+  }
+  /** Collector tasks running now across the group's running jobs (stats.tasks.inFlight), with each job's id. Read-only. */
+  async groupTasksInFlight(group) {
+    const res = await this.call(this.gp(group, "/jobs"));
+    if (!res.ok)
+      return toError(res);
+    const jobs = {};
+    let total = 0;
+    for (const j of (await res.json())?.items ?? []) {
+      if (j?.status?.state !== "running")
+        continue;
+      const n3 = Number(j?.stats?.tasks?.inFlight ?? 0);
+      if (!Number.isFinite(n3) || n3 <= 0)
+        continue;
+      jobs[String(j.id ?? "")] = n3;
+      total += n3;
+    }
+    return { total, jobs };
+  }
+  /**
+   * Resizes a Cribl-managed group: sends the whole group back with a new estimatedIngestRate (a partial
+   * body is rejected, live 1.3.53). Refuses a group that isn't Cribl-managed. Returns the rate it had.
+   */
+  async resizeGroup(group, rate) {
+    const gr = await this.call("/products/stream/groups");
+    if (!gr.ok)
+      return toError(gr);
+    const g = ((await gr.json())?.items ?? []).find((x) => x.id === group);
+    if (!g)
+      throw new Error(`Worker Group ${group} was not found.`);
+    if (g.provisioned !== true || g.onPrem)
+      throw new Error(`Worker Group ${group} is not Cribl-managed, so its size can't be changed from here.`);
+    const was = typeof g.estimatedIngestRate === "number" ? g.estimatedIngestRate : void 0;
+    if (was === rate)
+      return was;
+    const res = await this.call(`/products/stream/groups/${encodeURIComponent(group)}`, { method: "PATCH", headers: { "content-type": "application/json" }, body: JSON.stringify({ ...g, estimatedIngestRate: rate }) });
+    if (!res.ok)
+      return toError(res);
+    return was;
   }
   /** A Worker Group's throughput and its Destinations' and Cribl HTTP Source's health over the last `seconds`. */
   async streamGroupLoad(group, seconds) {
@@ -4482,20 +4598,20 @@ function chunkLabel(amount, unit) {
   const singular = unit.slice(0, -1);
   return `${amount} ${amount === 1 ? singular : unit}`;
 }
-function countChunks(earliest, latest, size) {
-  if (!(size > 0) || !(latest > earliest))
+function countChunks(earliest, latest, size2) {
+  if (!(size2 > 0) || !(latest > earliest))
     return 0;
-  return Math.ceil((latest - earliest) / size);
+  return Math.ceil((latest - earliest) / size2);
 }
-function planChunks(earliest, latest, size) {
-  const n3 = countChunks(earliest, latest, size);
+function planChunks(earliest, latest, size2) {
+  const n3 = countChunks(earliest, latest, size2);
   const chunks = [];
   for (let i = 0; i < n3; i++) {
-    const start = earliest + i * size;
+    const start = earliest + i * size2;
     chunks.push({
       id: `c${i + 1}`,
       earliest: start,
-      latest: Math.min(start + size, latest),
+      latest: Math.min(start + size2, latest),
       status: "pending",
       attempts: 0
     });
@@ -4530,8 +4646,8 @@ function leafChunks(chunks) {
 function isUnstarted(c) {
   return c.status === "pending" && c.attempts === 0 && !c.jobId && !c.lastJobId && !c.part && !c.skipTags?.length && !c.keptTags?.length;
 }
-function replanUnstarted(chunks, size, prefix) {
-  if (!(size > 0) || chunks.some((c) => c.sourceJobId))
+function replanUnstarted(chunks, size2, prefix) {
+  if (!(size2 > 0) || chunks.some((c) => c.sourceJobId))
     return { chunks, removed: 0, added: 0 };
   const leaves = leafChunks(chunks);
   const stretches = [];
@@ -4559,7 +4675,7 @@ function replanUnstarted(chunks, size, prefix) {
   };
   const added = [];
   for (const s of stretches)
-    for (const c of planChunks(s.earliest, s.latest, size))
+    for (const c of planChunks(s.earliest, s.latest, size2))
       added.push({ ...c, id: nextId() });
   const out = [...chunks.filter((c) => !drop.has(c.id)), ...added].sort((a, b) => a.earliest - b.earliest || (a.status === "split" ? -1 : 0));
   return { chunks: out, removed: drop.size, added: added.length };
@@ -5654,6 +5770,50 @@ function heldReason(run) {
 }
 function notifyHint(e) {
   return e instanceof ApiError && e.status === 403 ? " (the app needs the saved-search and notification grants in config/policies.yml, and notification targets need a license that includes them)" : "";
+}
+
+// shared/engine/scale.ts
+var size = (rate) => `${mbpsOf(rate)} MB/s (${rate.toLocaleString("en-US")} GB a day)`;
+async function restoreScale(run, deps2) {
+  const s = run.scale;
+  if (!s || !restoreOwed(s))
+    return;
+  const now = deps2.now();
+  const early = s.restoreBy !== void 0 && now >= s.restoreBy && run.status !== "completed" && run.status !== "completed_with_errors" && run.status !== "failed" && run.status !== "canceled";
+  s.state = "restoring";
+  try {
+    const sz = await deps2.api.groupSize(s.group);
+    const plan = restorePlan(s, sz?.estimatedIngestRate);
+    if (plan === "changed") {
+      s.state = "kept";
+      s.applied = false;
+      s.note = `Someone changed ${s.group}'s size to ${sz?.estimatedIngestRate ? size(sz.estimatedIngestRate) : "another size"} while the run ran, so the app left it as it is.`;
+      log(run, now, "warn", `Scale up: ${s.note}`);
+      return;
+    }
+    if (plan === "restore")
+      await deps2.api.resizeGroup(s.group, s.from);
+    s.state = "restored";
+    s.applied = false;
+    s.restoredAt = now;
+    delete s.error;
+    delete s.retryAt;
+    if (early && s.concurrencyFrom !== void 0 && run.config.concurrency > s.concurrencyFrom)
+      run.config.concurrency = s.concurrencyFrom;
+    log(run, now, "info", early ? `Put Worker Group ${s.group} back to ${size(s.from)}: the run's safety deadline passed while it still runs. It goes on at the original size.` : `Put Worker Group ${s.group} back to ${size(s.from)}. Cribl.Cloud removes the extra Workers over the next few minutes.`);
+  } catch (e) {
+    const msg = errMessage(e);
+    s.restoreTries = (s.restoreTries ?? 0) + 1;
+    s.error = msg;
+    if (s.restoreTries >= SCALE_RESTORE_TRIES) {
+      s.state = "failed";
+      log(run, now, "error", `Could not put Worker Group ${s.group} back to ${size(s.from)} after ${s.restoreTries} tries (${msg}). Set it in Stream: Worker Group Settings, or use Put size back on the run page.`);
+      return;
+    }
+    s.state = "ready";
+    s.retryAt = now + Math.min(10 * 6e4, SCALE_POLL_MS * 2 ** s.restoreTries);
+    log(run, now, "warn", `Could not put Worker Group ${s.group} back to ${size(s.from)} yet (${msg}). Trying again.`);
+  }
 }
 
 // shared/searchKinds.ts
@@ -8108,6 +8268,8 @@ var lateWakeId = (runId) => `${LATE_WAKE_PREFIX}${runId}`;
 function needsEngine(run) {
   if (run.status === "running")
     return true;
+  if (restoreOwed(run.scale) && (FINISHED2.has(run.status) || run.status === "paused"))
+    return true;
   if (run.pendingCancels?.length)
     return true;
   if (run.status === "paused")
@@ -9001,6 +9163,30 @@ async function applyCommand(input, cmd, deps2) {
       run.status = "failed";
       run.finishedAt = now;
       log(run, now, "error", `The DDAA restore was marked failed by ${cmd.by ?? "user"} (Splunk Web shows Failed or Expired). Restore it again, then Retry.`);
+      break;
+    }
+    case "scaleRestore": {
+      const sc = run.scale;
+      if (!sc || sc.state === "restored" || sc.state === "skipped" || sc.state === "kept" || !sc.applied && sc.state !== "failed")
+        break;
+      sc.applied = true;
+      if (sc.state === "failed" || sc.state === "pending" || sc.state === "waiting")
+        sc.state = "ready";
+      delete sc.retryAt;
+      sc.restoreTries = 0;
+      sc.restoreBy = now;
+      log(run, now, "info", `Put size back requested by ${cmd.by ?? "user"}.`);
+      await restoreScale(run, deps2);
+      break;
+    }
+    case "scaleSkip": {
+      const sc = run.scale;
+      if (!sc || sc.state !== "waiting")
+        break;
+      sc.state = "ready";
+      sc.readyAt = now;
+      sc.note = "Started before every new Worker was ready.";
+      log(run, now, "info", `Starting without waiting for the new Workers, requested by ${cmd.by ?? "user"}.`);
       break;
     }
     case "clearRestore": {
@@ -10627,10 +10813,10 @@ function configFromSpec(spec, settings, opts) {
   const delivery = spec.delivery ?? "search";
   if (!SPEC_DELIVERIES.includes(delivery))
     errors.push(`Delivery must be one of ${SPEC_DELIVERIES.join(", ")}.`);
-  const size = spec.chunk ? parseChunk(spec.chunk) : opts.size;
-  if (spec.chunk && !size)
+  const size2 = spec.chunk ? parseChunk(spec.chunk) : opts.size;
+  if (spec.chunk && !size2)
     errors.push(`Can't read the chunk size "${spec.chunk}". Use 15m, 1h, 1d or 1w.`);
-  if (!size)
+  if (!size2)
     errors.push("Give a chunk size such as 1h, or plan the run first to get a recommendation.");
   if (spec.newEngineSize && !ENGINE_SIZES.includes(spec.newEngineSize))
     errors.push(`Engine size must be one of ${ENGINE_SIZES.join(", ")}.`);
@@ -10665,8 +10851,8 @@ function configFromSpec(spec, settings, opts) {
     earliest,
     latest,
     ...spec.dataFirst !== void 0 && spec.dataFirst > earliest ? { dataFirst: spec.dataFirst } : {},
-    chunkSeconds: size.seconds,
-    chunkLabel: chunkLabel(size.amount, size.unit),
+    chunkSeconds: size2.seconds,
+    chunkLabel: chunkLabel(size2.amount, size2.unit),
     order: spec.order ?? "newest",
     concurrency: spec.concurrency ?? settings.defaultConcurrency,
     delivery: collecting ? "collect" : sends ? delivery : exportKind ? "export" : "search",
@@ -11122,15 +11308,72 @@ function observedRate(chunks) {
 var BIG_EXPORT_EVENTS = 1e8;
 var BIG_EXPORT_BYTES = 1e12;
 var BIG_EXPORT_RANGE_SECONDS = 30 * 86400;
+var BULK_EVENTS = 1e7;
+var BULK_BYTES = 1e11;
+var BULK_RANGE_SECONDS = 7 * 86400;
+function replaySourceOf(query, datasets) {
+  const ids = datasetsInQuery(query);
+  if (ids.length !== 1 || !datasets)
+    return void 0;
+  const type = datasets.find((d) => d.id === ids[0])?.type;
+  return type === "cribl_lake" ? { kind: "lake", dataset: ids[0] } : type === "s3" ? { kind: "s3", dataset: ids[0] } : void 0;
+}
+var WORK = [
+  [/^(summarize|timestats|stats|top|top-nested|count|distinct|dcount|make-series|bin|rare)$/, "summarizes or aggregates"],
+  [/^(project|project-keep|project-away|project-rename|project-reorder|fields)$/, "selects fields"],
+  [/^(where|filter|search|find)$/, "finds terms or filters events"],
+  [/^(join|lookup|union)$/, "joins other data"],
+  [/^(extend|parse|extract|mv-expand|rex|eval)$/, "changes the events"],
+  [/^(limit|take|head|sample|tail)$/, "keeps only a sample"]
+];
+var NEUTRAL = /^(sort|order)$/;
+function searchWork(query) {
+  const body = query.replace(/^\s*let\s[^;]*;\s*/gim, "").trim();
+  if (!body)
+    return [];
+  const stages = splitPipes(body);
+  const out = /* @__PURE__ */ new Set();
+  const DS = String.raw`dataset\s*=\s*("(?:[^"\\]|\\.)*"|'[^']*'|[A-Za-z0-9_*-]+)`;
+  const first = (stages[0] ?? "").replace(new RegExp(String.raw`\(\s*${DS}(?:\s+or\s+${DS})*\s*\)|${DS}`, "gi"), "").trim();
+  if (first)
+    out.add("finds terms or filters events");
+  for (const st of stages.slice(1)) {
+    const name = st.trim().match(/^([a-z][a-z-]*)/i)?.[1]?.toLowerCase() ?? "";
+    if (NEUTRAL.test(name))
+      continue;
+    out.add(WORK.find(([re]) => re.test(name))?.[1] ?? `runs ${name || "other stages"}`);
+  }
+  return [...out];
+}
 var SORTS = /* @__PURE__ */ new Set(["sort", "order"]);
 function approachAdvice(input) {
   const out = [];
   const writes = input.delivery !== "search";
   const exports = input.delivery === "export" || input.delivery === "lake";
   const gathers = centralizingStages(input.query);
-  const size = input.events !== void 0 ? `about ${input.events.toLocaleString()} events${input.bytes ? ` (${fmtBytes(input.bytes)})` : ""}` : input.rangeSeconds ? `${Math.round(input.rangeSeconds / 86400).toLocaleString()} days of data` : "this much data";
+  const size2 = input.events !== void 0 ? `about ${input.events.toLocaleString()} events${input.bytes ? ` (${fmtBytes(input.bytes)})` : ""}` : input.rangeSeconds ? `${Math.round(input.rangeSeconds / 86400).toLocaleString()} days of data` : "this much data";
   const big = (input.events ?? 0) >= BIG_EXPORT_EVENTS || (input.bytes ?? 0) >= BIG_EXPORT_BYTES || input.events === void 0 && (input.rangeSeconds ?? 0) >= BIG_EXPORT_RANGE_SECONDS;
-  if (exports && big) {
+  const moves = input.delivery === "export" || input.delivery === "lake" || input.delivery === "direct";
+  const bulk = input.events !== void 0 || input.bytes !== void 0 ? (input.events ?? 0) >= BULK_EVENTS || (input.bytes ?? 0) >= BULK_BYTES : (input.rangeSeconds ?? 0) >= BULK_RANGE_SECONDS;
+  const replay = moves && bulk && input.replay && !searchWork(input.query).length ? input.replay : void 0;
+  if (replay) {
+    out.push({
+      id: "use-replay",
+      title: "For moving this much data, use Stream Replay",
+      why: `The run moves ${size2} and its query only names the dataset, so it needs nothing a search does. Stream Replay reads ${replay.kind === "lake" ? "the Cribl Lake dataset" : "the S3 bucket behind this dataset"} with a Collector in Cribl Stream, one chunk of time per Collector run, and sends the events to a Lake, Lakehouse or any other Destination, with no search at all. Use a search when the run selects fields, summarizes, aggregates or finds terms.`,
+      gains: [
+        "No Cribl Search time and no search queue: the Worker Group reads the files itself.",
+        "Not held back by the Search coordinator or the Results limit, so long ranges move faster.",
+        "Stream can still filter, reshape and route the events on the way."
+      ],
+      costs: [
+        `It needs a Worker Group with room (New run checks it)${replay.kind === "s3" ? ", and the Workers' role must be trusted by the bucket's role (Check access tests it)" : ""}.`,
+        "Counts come from Stream, not a search, and a Collector can deliver slightly fewer events than Search counts for the same window: try a short run first and compare."
+      ],
+      action: { kind: "use-replay", label: "Use Stream Replay", replay }
+    });
+  }
+  if (exports && big && !replay) {
     const target = input.delivery === "lake" ? "the Lake cache" : input.exportKind === "search" ? "the Lakehouse dataset" : "the Lake dataset";
     const costs = [
       "The Stream Worker Group needs a route that sends these events on to the destination you want (for example a Cribl Lake, Lakehouse or S3 destination).",
@@ -11142,7 +11385,7 @@ function approachAdvice(input) {
       out.push({
         id: "use-send",
         title: "This is big enough to move through Stream instead",
-        why: `The run exports ${size}. Every export is written by the Cribl Search coordinator, one node, so past a few parallel searches at a time they queue behind it. send runs on the executors in parallel, but this query ends with ${gathers.join(", ")}, which gathers events on the coordinator anyway. Remove ${gathers.length === 1 ? "it" : "them"} (or do that work in Stream), then choose Direct to Stream.`,
+        why: `The run exports ${size2}. Every export is written by the Cribl Search coordinator, one node, so past a few parallel searches at a time they queue behind it. send runs on the executors in parallel, but this query ends with ${gathers.join(", ")}, which gathers events on the coordinator anyway. Remove ${gathers.length === 1 ? "it" : "them"} (or do that work in Stream), then choose Direct to Stream.`,
         gains: [],
         costs
       });
@@ -11150,7 +11393,7 @@ function approachAdvice(input) {
       out.push({
         id: "use-send",
         title: "Direct to Stream should move this faster",
-        why: `The run exports ${size} to ${target}. Every export is written by the Cribl Search coordinator, a single node, so with several parallel searches at a time they queue behind it and adding chunks stops helping. Direct to Stream uses send, which runs on every executor in parallel, and the Stream Worker Group then writes the events wherever its routes say.`,
+        why: `The run exports ${size2} to ${target}. Every export is written by the Cribl Search coordinator, a single node, so with several parallel searches at a time they queue behind it and adding chunks stops helping. Direct to Stream uses send, which runs on every executor in parallel, and the Stream Worker Group then writes the events wherever its routes say.`,
         gains: ["Delivery is spread over the executors instead of one coordinator, so more parallel searches at a time keep helping.", "Stream can transform, route and fan the events out before they land."],
         costs,
         action: { kind: "use-send", label: "Use Direct to Stream" }
@@ -11336,12 +11579,12 @@ function recommendEngineSize(input) {
   if (!(load > 0))
     return void 0;
   const need = load * ENGINE_HEADROOM;
-  const size = ENGINE_SIZES.find((s) => ENGINE_GB_PER_DAY[s] >= need) ?? "2xlarge";
+  const size2 = ENGINE_SIZES.find((s) => ENGINE_GB_PER_DAY[s] >= need) ?? "2xlarge";
   const overLargest = ENGINE_GB_PER_DAY["2xlarge"] < need;
   reasons.push(
-    overLargest ? `That is more than a 2X-Large engine takes (${ENGINE_SIZE_INFO["2xlarge"].perDay} a day). Run fewer parallel searches at a time so it takes longer, split the range, or ask Cribl about a larger engine.` : `${ENGINE_SIZE_INFO[size].label} takes up to ${ENGINE_SIZE_INFO[size].perDay} a day, leaving 25% headroom for bursts and searches.`
+    overLargest ? `That is more than a 2X-Large engine takes (${ENGINE_SIZE_INFO["2xlarge"].perDay} a day). Run fewer parallel searches at a time so it takes longer, split the range, or ask Cribl about a larger engine.` : `${ENGINE_SIZE_INFO[size2].label} takes up to ${ENGINE_SIZE_INFO[size2].perDay} a day, leaving 25% headroom for bursts and searches.`
   );
-  return { size, loadGbPerDay: load, overLargest, reasons };
+  return { size: size2, loadGbPerDay: load, overLargest, reasons };
 }
 function fmtSpan(sec) {
   const h = sec / 3600;
@@ -11502,7 +11745,8 @@ var SPEC_SCHEMA = {
         output: { type: "string" },
         pipeline: { type: "string" },
         land: { type: "object", required: ["kind", "dataset"] },
-        trial: { type: "object" }
+        trial: { type: "object" },
+        scale: { type: "object", required: ["to"], properties: { to: { type: "number" }, fill: { type: "boolean" }, maxHours: { type: "number" } }, description: "Scale up for this run, a Cribl-managed group only: to = a bigger estimatedIngestRate (stream_capacity sizes). The app resizes the group before the first chunk, waits for the new Workers, raises concurrency to fill the slots (fill, default true) and puts the size back at the end or after maxHours (default 12). Costs money while set: only when the user asks." }
       },
       required: ["group", "source"]
     },
@@ -11841,16 +12085,16 @@ async function planRun(ctx, args) {
   const exportKind = delivery === "export-lake" ? "lake" : delivery === "export-search" ? "search" : void 0;
   const sourceLimit = (http.length || spec.splunk || spec.vendor) && spec.sourceLimit && spec.sourceLimit > 0 ? spec.sourceLimit : void 0;
   let recommendation;
-  let size = parseChunk(spec.chunk);
-  if (!size && earliest !== void 0 && latest !== void 0 && latest > earliest) {
+  let size2 = parseChunk(spec.chunk);
+  if (!size2 && earliest !== void 0 && latest !== void 0 && latest > earliest) {
     if (spec.targetEvents && est) {
       const fit = sizeForEvents(spec.targetEvents, est.rate, latest - earliest, est.peak);
       if (fit) {
-        size = fit;
+        size2 = fit;
         recommendation = `${fit.chunks} chunks of ${chunkLabel(fit.amount, fit.unit)}, about ${num2(fit.perChunk)} events each.`;
       }
     }
-    if (!size) {
+    if (!size2) {
       const rec = suggestChunking({
         earliest,
         latest,
@@ -11868,15 +12112,15 @@ async function planRun(ctx, args) {
         ...exportKind && (settings.exportMaxEvents ?? DEFAULT_SETTINGS.exportMaxEvents) > 0 ? { maxEvents: settings.exportMaxEvents ?? DEFAULT_SETTINGS.exportMaxEvents } : {}
       });
       if (rec) {
-        size = rec;
+        size2 = rec;
         recommendation = rec.reason;
       }
     }
   }
   const runId = newRunId(nowMs(ctx));
-  const built = configFromSpec({ ...spec, sourceLimit }, settings, { runId, nowSec, size });
+  const built = configFromSpec({ ...spec, sourceLimit }, settings, { runId, nowSec, size: size2 });
   const plan = await assessPlan(ctx, settings, {
-    spec: { ...spec, chunk: spec.chunk ?? (size ? compactChunk(size.seconds) : void 0) },
+    spec: { ...spec, chunk: spec.chunk ?? (size2 ? compactChunk(size2.seconds) : void 0) },
     config: built.config,
     errors: built.errors,
     est,
@@ -11965,7 +12209,8 @@ async function assessPlan(ctx, settings, p) {
       rangeSeconds: config.latest - config.earliest,
       concurrency: config.concurrency,
       tuneConcurrency: !!config.tuneConcurrency,
-      destinations: config.lake?.destinations?.length
+      destinations: config.lake?.destinations?.length,
+      replay: config.splunk || config.vendor || config.delivery === "collect" ? void 0 : replaySourceOf(config.query, await ctx.api.searchDatasets().catch(() => []))
     });
   }
   const cost = costPreview(config ?? p.range, {
@@ -12306,6 +12551,7 @@ var READ_TOOLS = [
         // 1.3.98: who sets the speed and why it is what it is (the run page's Controls panel says the same).
         control: controlMode(run.config),
         speed: runSpeed(run).text,
+        scale: run.scale ? { state: run.scale.state, group: run.scale.group, from: run.scale.from, to: run.scale.to, workers: run.scale.workers, processes: run.scale.processes, restoreBy: run.scale.restoreBy ? new Date(run.scale.restoreBy).toISOString() : void 0, timedOut: run.scale.timedOut, note: run.scale.note, error: run.scale.error } : void 0,
         trial: run.trial && run.trial.state !== "done" ? { state: run.trial.state, verdict: run.trial.verdict, why: run.trial.why, sent: run.trial.sent, counts: run.trial.counts } : void 0,
         searchSharing: run.sharing && (run.sharing.state !== "normal" || run.sharing.ask || run.sharing.advice || run.sharing.share !== void 0) ? [sharingText(run.sharing), run.sharing.why, (run.sharing.ask ?? run.sharing.advice)?.why].filter(Boolean).join(" ") : void 0,
         throughputTuning: run.flow ? `Running ${run.flow.limit} of up to ${run.config.concurrency} parallel searches at a time${run.flow.holdUntil ? " (held after more chunks stopped helping)" : ""}. Events per minute measured: ${Object.entries(run.flow.rates).map(([l, r]) => `${l} at a time ${Math.round(r)}`).join(", ") || "none yet"}.` : void 0,
@@ -12332,15 +12578,40 @@ var READ_TOOLS = [
   {
     name: "list_datasets",
     title: "List Search datasets",
-    description: "Cribl Search datasets and Dataset views with their kind (Lakehouse, Cribl Lake, Amazon S3, Generic HTTP API, Snowflake, Dataset view\u2026), provider, which are Lakehouse (export-search targets) and which are Lake/S3 (can be migrated to Lakehouse).",
+    description: "Cribl Search datasets and Dataset views: id, kind (Lakehouse, Cribl Lake, Amazon S3, Generic HTTP API, Dataset view\u2026), provider, which are Lakehouse (export-search targets) and which can be migrated. Give match to find one by name, kind or description.",
     readOnly: true,
-    inputSchema: { type: "object", properties: {} },
-    async run(ctx) {
-      const ds4 = (await ctx.api.searchDatasets()).filter((d) => !UNLISTED_DATASETS.has(d.id));
-      return ok(ds4.map((d) => {
+    inputSchema: { type: "object", properties: { match: { type: "string", description: "Only datasets whose id, kind, provider or description contains this (any case)." } } },
+    async run(ctx, args) {
+      const all = (await ctx.api.searchDatasets()).filter((d) => !UNLISTED_DATASETS.has(d.id));
+      const want = str3(args.match)?.toLowerCase();
+      const ds4 = want ? all.filter((d) => [d.id, datasetKind(d), d.provider ?? "", d.description ?? ""].some((x) => x.toLowerCase().includes(want))) : all;
+      const brief = !want && ds4.length > 25;
+      const rows = ds4.map((d) => {
         const p = partitionAdvice(d);
-        return { id: d.id, kind: datasetKind(d), type: d.type, provider: d.provider, ...d.type === HTTP_DATASET_TYPE ? { http: "Generic HTTP API: call check_http_dataset with the query before answering or planning (its provider may take no time range, so every chunk would return the same events). Pass the time range as arguments ({{earliest}}/{{latest}} or earliestTime()), and set spec.sourceLimit if the API caps events per call." } : {}, ...d.view ? { view: `Dataset view: a saved query over other datasets. Search it as dataset="<id>" like any dataset (a run on it runs the view's query per chunk). Read only: never an export target, and not deletable here.`, ...d.query ? { viewQuery: d.query } : {} } : {}, lakehouse: d.lakehouse, migratable: d.migratable, description: d.description, partitions: p.summary, ...p.coarse ? { repartition: `Coarser than an hour: suggest the Re-partition by hour goal (Export to Lake with eventTime ${p.eventTime ? `${p.eventTime.field}/${p.eventTime.unit}` : "<event time field>"}, Parquet) and 1-day chunks.` } : {} };
-      }));
+        const desc = d.description ? d.description.replace(/\s+/g, " ").trim() : "";
+        return {
+          id: d.id,
+          kind: datasetKind(d),
+          ...d.provider ? { provider: d.provider } : {},
+          ...d.lakehouse ? { lakehouse: true } : {},
+          ...d.migratable ? { migratable: true } : {},
+          ...desc && !brief ? { description: desc.length > 80 ? `${desc.slice(0, 79)}\u2026` : desc } : {},
+          ...d.view && d.query ? { viewQuery: d.query } : {},
+          ...p.coarse ? { repartition: `coarser than an hour (event time ${p.eventTime ? `${p.eventTime.field}/${p.eventTime.unit}` : "unknown"})` } : {}
+        };
+      });
+      const kinds = new Set(rows.map((r) => r.kind));
+      return ok({
+        count: rows.length,
+        ...want ? { of: all.length } : {},
+        ...brief ? { descriptions: "left out of a long list: call again with match for descriptions" } : {},
+        notes: {
+          ...ds4.some((d) => d.type === HTTP_DATASET_TYPE) ? { "Generic HTTP API": "call check_http_dataset with the query before answering or planning (its provider may take no time range, so every chunk would return the same events). Pass the time range as arguments ({{earliest}}/{{latest}} or earliestTime()), and set spec.sourceLimit if the API caps events per call." } : {},
+          ...kinds.has("Dataset view") ? { "Dataset view": `a saved query over other datasets. Search it as dataset="<id>" like any dataset (a run runs the view's query per chunk). Read only: never an export target, and not deletable here.` } : {},
+          ...rows.some((r) => r.repartition) ? { repartition: "suggest the Re-partition by hour goal (Export to Lake with the event time field, Parquet) and 1-day chunks." } : {}
+        },
+        datasets: rows
+      });
     }
   },
   {
@@ -12378,7 +12649,7 @@ var READ_TOOLS = [
   {
     name: "stream_capacity",
     title: "Check a Worker Group's capacity for a replay",
-    description: "A Worker Group's size (Workers, processes, ARM/x86, managed), capacity (managed: its size's ingest; hybrid: 480 GB/day in+out per ARM process, 200 per x86), last 15 minutes of load and Destination health. With bytes (plan_run's streamBytes) and seconds: fits, tight (over 70%) or over, a suggested concurrency and, managed, nextSize. Runs slow while it backs up (streamPressure).",
+    description: "A Worker Group's size (Workers, processes, ARM/x86, managed), Collector task slots, the managed sizes, capacity (managed: its size's ingest; hybrid: 480 GB/day in+out per ARM process, 200 per x86), last 15 minutes of load and Destination health. With bytes (plan_run's streamBytes) and seconds: fits, tight (over 70%) or over, a suggested concurrency and, managed, nextSize. Runs slow while it backs up (streamPressure).",
     readOnly: true,
     inputSchema: {
       type: "object",
@@ -12393,16 +12664,19 @@ var READ_TOOLS = [
     },
     async run(ctx, args) {
       const group = str3(args.group) ?? "default";
-      const [size, load] = await Promise.all([ctx.api.groupSize(group), ctx.api.streamGroupLoad(group, 900).catch(() => void 0)]);
+      const [size2, load, limits, busy] = await Promise.all([ctx.api.groupSize(group), ctx.api.streamGroupLoad(group, 900).catch(() => void 0), ctx.api.jobLimits(group).catch(() => JOB_LIMIT_DEFAULTS), ctx.api.groupTasksInFlight(group).catch(() => void 0)]);
       const concurrency = typeof args.concurrency === "number" && args.concurrency >= 1 ? Math.floor(args.concurrency) : 1;
-      const f = streamFit(size, load, typeof args.bytes === "number" ? args.bytes : void 0, typeof args.seconds === "number" ? args.seconds : void 0, typeof args.destinations === "number" ? args.destinations : 1, concurrency);
+      const f = streamFit(size2, load, typeof args.bytes === "number" ? args.bytes : void 0, typeof args.seconds === "number" ? args.seconds : void 0, typeof args.destinations === "number" ? args.destinations : 1, concurrency);
       return ok({
-        size,
-        capacity: size?.capacity ? sizeText(size) : void 0,
+        size: size2,
+        capacity: size2?.capacity ? sizeText(size2) : void 0,
         nextSize: f.nextRate ? { estimatedIngestRate: f.nextRate, ingest: fmtRate(ingestOf(f.nextRate)) } : void 0,
         load: load ? { ingest: fmtRate(load.inRate), inOut: fmtRate(load.inRate + load.outRate), busyDestinations: load.outputs.filter((o) => o.blocked > 0 || o.backpressure > 0 || o.health >= 1).map((o) => o.id), sourceHealth: load.source } : void 0,
         fit: f,
-        summary: fitText(group, size, f, concurrency)
+        // 1.3.127: Collector task slots, and every managed size (for collect.scale.to).
+        slots: size2 ? { ...saturationOf(size2.processes, limits, concurrency, busy?.total), limits, text: saturationText(group, size2.processes, saturationOf(size2.processes, limits, concurrency, busy?.total)) } : void 0,
+        sizes: size2?.managed ? sizeOptions(size2.estimatedIngestRate, limits).map((o) => ({ estimatedIngestRate: o.rate, mbps: o.mbps, processes: o.processes, slots: o.slots, current: o.current || void 0 })) : void 0,
+        summary: fitText(group, size2, f, concurrency)
       });
     }
   },
@@ -12816,6 +13090,22 @@ var COMMAND_TOOLS = [
       }
       return `Send the cache of "${r.config.name}" (${num2(r.cache?.verifyCount) ?? "verified"} events) to Stream ${r.config.send?.url ?? `Worker Group ${r.config.send?.group ?? "default"}`} once.`;
     }
+  },
+  {
+    name: "scale_start_now",
+    title: "Start without waiting for the new Workers",
+    type: "scaleSkip",
+    description: "Stream Replay with Scale up: start the chunks now instead of waiting for every new Worker (they keep joining).",
+    allowed: (r) => r.scale?.state === "waiting" ? void 0 : "The run is not waiting for new Workers.",
+    line: (r) => `Start "${r.config.name}" now, at the Workers ${r.scale?.group ?? "the group"} has (${r.scale?.processes ?? "?"} Worker Processes); more keep joining.`
+  },
+  {
+    name: "scale_put_back",
+    title: "Put the Worker Group size back",
+    type: "scaleRestore",
+    description: "Stream Replay with Scale up: put the Worker Group's original size back now, even while the run runs (it goes on at that size).",
+    allowed: (r) => r.scale && (r.scale.applied || r.scale.state === "failed") && r.scale.state !== "restored" ? void 0 : "The run has no size to put back.",
+    line: (r) => `Put Worker Group ${r.scale?.group} back to its original size (estimatedIngestRate ${r.scale?.from}) now.`
   }
 ];
 function stoppedLine(run, skip) {
@@ -13016,21 +13306,21 @@ var WRITE_TOOLS = [
     inputSchema: { type: "object", required: ["engineId", "size"], properties: { engineId: { type: "string", description: "Starts with a letter; letters, digits, underscores. Not main." }, size: { type: "string", enum: [...ENGINE_SIZES] }, description: { type: "string" } } },
     async run(ctx, args, { confirm }) {
       const id = (str3(args.engineId) ?? "").trim();
-      const size = str3(args.size);
+      const size2 = str3(args.size);
       if (!ENGINE_ID.test(id) || id === "main")
         return fail("The engine ID must start with a letter and use only letters, digits and underscores; main is reserved.");
-      if (!size || !ENGINE_SIZES.includes(size))
+      if (!size2 || !ENGINE_SIZES.includes(size2))
         return fail(`Size must be one of ${ENGINE_SIZES.join(", ")}.`);
       const existing = await ctx.api.getEngine(id).catch(() => void 0);
       if (existing)
         return fail(`An engine named ${id} already exists (${existing.tierSize ?? "size unknown"}, ${existing.status ?? "status unknown"}).`);
-      const info = ENGINE_SIZE_INFO[size];
+      const info = ENGINE_SIZE_INFO[size2];
       if (!confirm)
         return confirmFirst([`Create the Lakehouse engine "${id}" at ${info.label} (up to ${info.perDay} of raw data a day).`, "It is billed by size, plus storage, until you delete it in Cribl Search. Provisioning takes a few minutes. The app never deletes or resizes engines."]);
-      const created = await ctx.api.createEngine(id, size, str3(args.description) ?? `Created by Chunker${ctx.user ? ` for ${ctx.user}` : ""}`);
+      const created = await ctx.api.createEngine(id, size2, str3(args.description) ?? `Created by Chunker${ctx.user ? ` for ${ctx.user}` : ""}`);
       if (!created)
         return fail(`An engine named ${id} already exists.`);
-      return ok({ engineId: id, size }, `Engine ${id} is provisioning. list_lakehouse_engines shows when it is ready.`);
+      return ok({ engineId: id, size: size2 }, `Engine ${id} is provisioning. list_lakehouse_engines shows when it is ready.`);
     }
   },
   {
@@ -13116,23 +13406,23 @@ var WRITE_TOOLS = [
           return fail("The run has finished, so there are no chunks left to re-plan.");
         if (!unstarted.length)
           return fail("No chunks are left to re-plan.");
-        let size = parseChunk(str3(args.chunk));
-        if (!size && typeof args.targetEvents === "number") {
+        let size2 = parseChunk(str3(args.chunk));
+        if (!size2 && typeof args.targetEvents === "number") {
           const seen = observedRate(leaves);
           if (!seen)
             return fail("No chunks have finished with a count yet, so sizing by events is not possible. Give chunk instead.");
           const left2 = unstarted.reduce((a, c) => a + (c.latest - c.earliest), 0);
           const fit = sizeForEvents(args.targetEvents, seen.rate, Math.max(60, left2), seen.busiest);
           if (fit)
-            size = fit;
+            size2 = fit;
           extra.targetEvents = args.targetEvents;
         }
-        if (!size)
+        if (!size2)
           return fail(`Can't read the chunk size "${String(args.chunk)}". Use 15m, 1h, 1d.`);
-        extra.chunkSeconds = size.seconds;
-        extra.chunkLabel = chunkLabel(size.amount, size.unit);
+        extra.chunkSeconds = size2.seconds;
+        extra.chunkLabel = chunkLabel(size2.amount, size2.unit);
         const left = unstarted.reduce((a, c) => a + (c.latest - c.earliest), 0);
-        lines.push(`Re-plan the ${unstarted.length} chunks that have not started as about ${Math.ceil(left / size.seconds)} chunks of ${extra.chunkLabel}.`);
+        lines.push(`Re-plan the ${unstarted.length} chunks that have not started as about ${Math.ceil(left / size2.seconds)} chunks of ${extra.chunkLabel}.`);
       }
       if (typeof args.concurrency === "number") {
         const n3 = Math.round(args.concurrency);
@@ -13355,6 +13645,9 @@ var WRITE_TOOLS = [
 
 // shared/benchmark.ts
 var BENCH_PREFIX = "chunker_bench_";
+var BENCH_MAX_DATASETS = 8;
+var otherKey = (i) => `o${i + 1}`;
+var arraysKey = (key) => `${key}_arr`;
 function newBenchId(now = Date.now()) {
   return `b${now.toString(36)}${Math.random().toString(36).slice(2, 5)}`;
 }
@@ -13375,11 +13668,38 @@ function benchCopies(benchId, spec) {
     return { key, shape, dest, datasetId: copyDatasetId(benchId, dest, shape), runId: copyRunId(benchId, key) };
   }));
 }
+var SIDE_LABEL = { source: "source", destination: "destination" };
+function otherLabel(o) {
+  return o.from ? `${o.datasetId} (${o.from.runName ?? o.from.runId}, ${SIDE_LABEL[o.from.side]})` : o.datasetId;
+}
 function benchTargets(b) {
+  const base = baseTargets(b);
+  const modes = b.spec.source.array ? b.spec.arrayModes ?? ["expand"] : ["expand"];
+  if (!modes.includes("arrays"))
+    return base;
+  const both = modes.includes("expand");
+  return base.flatMap((t2) => {
+    if (t2.stored !== "whole")
+      return [t2];
+    const arr = { ...t2, key: arraysKey(t2.key), label: `${t2.label}, Records as arrays`, arrays: true, variantOf: t2.key };
+    return both ? [{ ...t2, label: `${t2.label}, mv-expand` }, arr] : [{ ...arr, key: t2.key, variantOf: void 0 }];
+  });
+}
+function baseTargets(b) {
   const arr = !!b.spec.source.array;
   const both = arr && new Set(b.copies.map((c) => c.shape)).size > 1;
+  const many = (b.spec.others ?? []).length > 0;
   return [
-    { key: "source", label: `Source: ${b.spec.source.datasetId}`, datasetId: b.spec.source.datasetId, stored: arr ? "whole" : "flat", role: "source" },
+    { key: "source", label: many ? `Baseline: ${b.spec.source.datasetId}` : `Source: ${b.spec.source.datasetId}`, datasetId: b.spec.source.datasetId, stored: arr ? "whole" : "flat", role: "source" },
+    ...(b.spec.others ?? []).map((o) => ({
+      key: o.key,
+      label: otherLabel(o),
+      datasetId: o.datasetId,
+      stored: arr && o.hasArray ? "whole" : "flat",
+      role: "other",
+      ...o.earliest !== void 0 && o.latest !== void 0 && (o.earliest !== b.spec.earliest || o.latest !== b.spec.latest) ? { earliest: o.earliest, latest: o.latest } : {},
+      ...o.from ? { from: o.from } : {}
+    })),
     ...b.copies.filter((c) => !c.skipped).map((c) => ({
       key: c.key,
       label: copyLabel(c, both),
@@ -13389,6 +13709,10 @@ function benchTargets(b) {
     }))
   ];
 }
+function targetWindow(s, t2) {
+  return t2?.earliest !== void 0 && t2.latest !== void 0 ? { earliest: t2.earliest, latest: t2.latest } : { earliest: s.earliest, latest: s.latest };
+}
+var sameWindow = (b) => benchTargets(b).every((t2) => t2.earliest === void 0);
 var RECORD_KEYS_MAX = 40;
 var TIME_FIELDS = ["eventTime", "timestamp", "@timestamp", "time", "Time", "TimeGenerated", "date", "ts"];
 var IDENT = /^[A-Za-z_][A-Za-z0-9_]*$/;
@@ -13528,6 +13852,12 @@ function recordsOf(c, id) {
     return ds3(c);
   return `${ds3(c)} | ${unrollStage(c.array, fieldsUsed(id, c.fields))}`;
 }
+function arrayLengthStage(array) {
+  return `extend _bench_o=parse_json(_raw) | extend _bench_n=array_length(_bench_o.${ref(array.field)})`;
+}
+function arrayHas(c, value) {
+  return `${ds3(c)} | extend _bench_o=parse_json(_raw) | extend _bench_r=tostring(_bench_o.${ref(c.array.field)}) | where _bench_r has ${kqlString(value)} | summarize Count=count()`;
+}
 function timechartSpan(seconds) {
   const nice = [60, 300, 600, 900, 1800, 3600, 7200, 14400, 21600, 43200, 86400];
   const s = nice.find((x) => seconds / x <= 60) ?? 86400;
@@ -13558,7 +13888,8 @@ var BENCH_TESTS = [
     records: true,
     what: "Counts the records inside the events. Whole events have to unroll their array at search time first.",
     why: "A split copy already holds one record per event, so it just counts. Whole events are parsed and unrolled on every search: that is the price of not splitting at ingest.",
-    query: (c) => `${recordsOf(c, "records")} | summarize Records=count()`
+    query: (c) => `${recordsOf(c, "records")} | summarize Records=count()`,
+    arrayQuery: (c) => `${ds3(c)} | ${arrayLengthStage(c.array)} | summarize Records=sum(_bench_n)`
   },
   {
     id: "groupBy",
@@ -13578,7 +13909,9 @@ var BENCH_TESTS = [
     needs: ["needle"],
     what: "Looks for one exact value of a field that is different in nearly every event (a needle in a haystack).",
     why: "Lakehouse can skip what can't match; Lake and S3 read every file in the window to find a few events.",
-    query: (c) => `${recordsOf(c, "needle")} | where ${ref(needleOf(c).field)} == ${kqlValue(needleOf(c))} | summarize Count=count()`
+    query: (c) => `${recordsOf(c, "needle")} | where ${ref(needleOf(c).field)} == ${kqlValue(needleOf(c))} | summarize Count=count()`,
+    arrayQuery: (c) => arrayHas(c, needleOf(c).value),
+    arrayWhat: "Records as arrays: counts the events whose Records hold the value anywhere (a term match), not the records."
   },
   {
     id: "timechart",
@@ -13607,7 +13940,9 @@ var BENCH_TESTS = [
     needs: ["filter"],
     what: "Keeps events with a common value of a field, then counts them.",
     why: "A typical first question in an investigation. A filter on a common value still reads much of the window.",
-    query: (c) => `${recordsOf(c, "filterCount")} | where ${ref(c.fields.filter.field)} == ${kqlValue(c.fields.filter)} | summarize Count=count()`
+    query: (c) => `${recordsOf(c, "filterCount")} | where ${ref(c.fields.filter.field)} == ${kqlValue(c.fields.filter)} | summarize Count=count()`,
+    arrayQuery: (c) => arrayHas(c, c.fields.filter.value),
+    arrayWhat: "Records as arrays: counts the events whose Records hold the value anywhere (a term match), not the records."
   },
   {
     id: "distinct",
@@ -13677,10 +14012,16 @@ function testWindow(id, earliest, latest) {
     return { earliest, latest };
   return { earliest: Math.floor(latest - Math.max(60, (latest - earliest) / 10)), latest };
 }
+function runsOn(test, t2) {
+  if (!t2.arrays)
+    return true;
+  const def = testOf(test);
+  return def.records ? !!def.arrayQuery : !t2.variantOf;
+}
 function checkQuery2(t2, array) {
   const base = `dataset=${kqlString(t2.datasetId)}`;
   if (t2.stored === "whole" && array) {
-    return `${base} | extend _bench_n=array_length(parse_json(_raw).${ref(array.field)}) | summarize events=count(), records=sum(_bench_n), first=min(_time), last=max(_time)`;
+    return `${base} | ${arrayLengthStage(array)} | summarize events=count(), records=sum(_bench_n), first=min(_time), last=max(_time)`;
   }
   return `${base} | summarize events=count(), first=min(_time), last=max(_time)`;
 }
@@ -13709,10 +14050,14 @@ function schedule(b, fromRound = 0) {
   const out = [];
   for (let r = fromRound; r < fromRound + s.repeats; r++) {
     for (const test of s.tests) {
-      const w = testWindow(test, s.earliest, s.latest);
       const k = r % targets.length;
-      for (const t2 of [...targets.slice(k), ...targets.slice(0, k)])
+      for (const t2 of [...targets.slice(k), ...targets.slice(0, k)]) {
+        if (!runsOn(test, t2))
+          continue;
+        const tw = targetWindow(s, t2);
+        const w = testWindow(test, tw.earliest, tw.latest);
         out.push({ test, target: t2.key, round: r, earliest: w.earliest, latest: w.latest, status: "pending" });
+      }
     }
   }
   return out;
@@ -13728,7 +14073,8 @@ function answersAgree(b) {
       if (e.test === test && e.status === "done")
         latest.set(e.target, e.answer);
     const answers = targets.map((x) => ({ target: x.key, answer: latest.get(x.key) }));
-    const groups = t2.compare === "all" ? [targets] : [...new Set(targets.map((x) => x.stored))].map((s) => targets.filter((x) => x.stored === s));
+    const same = targets.filter((x) => x.role !== "other" && !x.arrays);
+    const groups = t2.compare === "all" ? [same] : [...new Set(same.map((x) => x.stored))].map((s) => same.filter((x) => x.stored === s));
     let agree = true;
     for (const g of groups) {
       const vals = g.map((x) => latest.get(x.key)).filter((v) => v !== void 0);
@@ -13742,7 +14088,12 @@ function answersAgree(b) {
       } else if (new Set(vals).size > 1)
         agree = false;
     }
-    const note = t2.compare === "stored" && new Set(targets.map((x) => x.stored)).size > 1 ? "Compared among datasets that store the data the same way: whole events and split records count differently by design." : void 0;
+    const notes = [
+      ...t2.compare === "stored" && new Set(same.map((x) => x.stored)).size > 1 ? ["Compared among datasets that store the data the same way: whole events and split records count differently by design."] : [],
+      ...targets.some((x) => x.role === "other") ? ["The other datasets hold other data, so their answers are shown, not compared."] : [],
+      ...targets.some((x) => x.arrays) ? ["Records as arrays answers some questions differently (see each test), so it is shown, not compared."] : []
+    ];
+    const note = notes.length ? notes.join(" ") : void 0;
     return [{ test, agree, answers, ...note ? { note } : {} }];
   });
 }
@@ -13763,7 +14114,10 @@ function testRows(b) {
   const targets = benchTargets(b);
   return b.spec.tests.map((test) => {
     const cells = targets.map((t2) => {
+      if (!runsOn(test, t2))
+        return { target: t2.key, done: 0, failed: 0, na: true };
       const xs = b.execs.filter((e) => e.test === test && e.target === t2.key);
+      const spun = xs.filter((e) => e.spinupMs !== void 0);
       const done = xs.filter((e) => e.status === "done" && e.runMs !== void 0);
       const runs = done.map((e) => e.runMs);
       const first = done.find((e) => e.round === Math.min(...done.map((d) => d.round)));
@@ -13780,6 +14134,7 @@ function testRows(b) {
         events: median2(done.filter((e) => e.events !== void 0).map((e) => e.events)),
         done: done.length,
         failed: failed.length,
+        ...spun.length ? { spinupMs: median2(spun.map((e) => e.spinupMs)), restarts: spun.reduce((a, e) => a + (e.restarts ?? 0), 0) } : {},
         ...failed[0]?.error ? { error: failed[0].error } : failed[0] ? { error: failed[0].status === "timeout" ? "Timed out" : "Failed" } : {}
       };
     });
@@ -13801,7 +14156,8 @@ function targetResults(b, rows = testRows(b)) {
       totalMs: ok2.length ? ok2.reduce((a, c) => a + c.runMs, 0) : void 0,
       wins: rows.filter((r) => r.fastest === target.key).length,
       tests: ok2.length,
-      failed: cells.filter((c) => c.failed > 0 && c.runMs === void 0).length
+      failed: cells.filter((c) => c.failed > 0 && c.runMs === void 0).length,
+      ...cells.some((c) => c.na) ? { na: cells.filter((c) => c.na).length } : {}
     };
   });
 }
@@ -13837,7 +14193,8 @@ function headline(b) {
     return void 0;
   const n3 = Math.max(...res.map((r) => r.tests));
   const parts = res.sort((a, z) => (z.speedup ?? 0) - (a.speedup ?? 0)).map((r) => `${r.target.label} ${speedWords(r.speedup)}`);
-  return `On the same ${n3} ${n3 === 1 ? "search" : "searches"} over the same window: ${parts.join("; ")} than the source (typical search, geometric mean).`;
+  const base = (b.spec.others ?? []).length ? `the baseline (${b.spec.source.datasetId})` : "the source";
+  return `On the same ${n3} ${n3 === 1 ? "search" : "searches"} over ${sameWindow(b) ? "the same window" : "each dataset's own window"}: ${parts.join("; ")} than ${base} (typical search, geometric mean).`;
 }
 function benchSummary(b) {
   return {
@@ -13852,6 +14209,7 @@ function benchSummary(b) {
     latest: b.spec.latest,
     ...b.spec.timeZone ? { timeZone: b.spec.timeZone } : {},
     copies: b.copies.map((c) => ({ shape: c.shape, dest: c.dest, datasetId: c.datasetId })),
+    ...b.spec.others?.length ? { others: b.spec.others.map((o) => o.datasetId) } : {},
     done: b.execs.filter((e) => e.status !== "pending" && e.status !== "running").length,
     total: b.execs.length,
     ...headline(b) ? { headline: headline(b) } : {}
@@ -13873,9 +14231,19 @@ function validateSpec(s, nowSec = Date.now() / 1e3) {
     out.push("The window must end after it starts.");
   if (s.latest > nowSec + 60)
     out.push("The window can't end in the future: the copy would miss what arrives later.");
-  if (!s.dests.length)
-    out.push("Choose Lake, Lakehouse or both.");
-  if (s.source.array && !s.shapes.length)
+  const others = s.others ?? [];
+  if (!s.dests.length && !others.length)
+    out.push("Choose Lake, Lakehouse or both, or add more datasets to search as they are.");
+  const copies = s.dests.length * (s.source.array ? Math.max(1, s.shapes.length) : 1);
+  if (copies + others.length > BENCH_MAX_DATASETS)
+    out.push(`At most ${BENCH_MAX_DATASETS} datasets besides the baseline (${copies} ${copies === 1 ? "copy" : "copies"} and ${others.length} more datasets now).`);
+  if (others.some((o) => o.datasetId === s.source.datasetId) || new Set(others.map((o) => o.datasetId)).size < others.length)
+    out.push("Each dataset can be in the benchmark once.");
+  if (others.some((o) => o.earliest !== void 0 && !(o.latest > o.earliest)))
+    out.push("A dataset's own window must end after it starts.");
+  if (s.source.array && s.arrayModes && !s.arrayModes.length)
+    out.push("Choose how datasets holding arrays are searched: as arrays, with mv-expand, or both.");
+  if (s.dests.length && s.source.array && !s.shapes.length)
     out.push("Choose whole events, one event per record, or both.");
   if (s.dests.includes("lakehouse") && !s.lakehouse?.engineId)
     out.push("Choose the Lakehouse engine.");
@@ -13899,15 +14267,67 @@ function specWarnings(s, nowSec = Date.now() / 1e3) {
   const out = [];
   if (s.dests.includes("lakehouse") && s.earliest < nowSec - 29 * 86400)
     out.push("Lakehouse keeps an event's own time only inside its dataset's expected time range (by default the last 30 days). Older events get the time they arrived, and the copy check will say so. Pick a window in the last 29 days.");
+  const whole = s.source.array && (s.arrayModes ?? ["expand"]).length > 1 ? 1 + (s.others ?? []).filter((o) => o.hasArray).length + (s.dests.length && s.shapes.includes("whole") ? s.dests.length : 0) : 0;
+  const copies = s.dests.length * (s.source.array ? Math.max(1, s.shapes.length) : 1);
+  if (1 + (s.others?.length ?? 0) + copies + whole > 9)
+    out.push("More than nine datasets to chart (Records as arrays counts as one more for each dataset holding arrays): past nine, the charts show some in grey. The tables name every one.");
   if (s.latest - s.earliest > 2 * 86400)
     out.push("A window over 2 days makes long copies and slow source searches. A day or less is plenty to compare.");
   if (s.source.array && s.shapes.includes("whole") && s.latest - s.earliest > 6 * 3600)
     out.push("Unrolling whole events at search time can run out of memory over long windows (it did on CloudTrail live). A failed search is recorded as failed, never as a time.");
   return out;
 }
-var searchCount = (s, copies) => s.tests.length * (copies + 1) * s.repeats;
+function targetKind(t2) {
+  const base = t2.role === "source" ? "Baseline" : t2.role === "other" ? t2.from ? `Run ${t2.from.side}` : "Dataset" : `Copy (${DEST_LABEL[t2.role]})`;
+  return t2.arrays ? `${base}, Records as arrays` : t2.stored === "whole" ? `${base}, mv-expand` : t2.stored === "split" ? `${base}, one event per record` : base;
+}
+function scorecard(b, rows = testRows(b), res = targetResults(b, rows)) {
+  const targets = benchTargets(b);
+  const columns = targets.map((t2) => ({ key: t2.key, label: t2.label, datasetId: t2.datasetId, kind: targetKind(t2) }));
+  const outRows = rows.map((r) => {
+    const def = testOf(r.test);
+    return {
+      test: r.test,
+      title: def.title,
+      ...def.records && b.spec.source.array ? { records: true } : {},
+      cells: targets.map((t2) => {
+        const c = r.cells.find((x) => x.target === t2.key);
+        if (!c || c.na)
+          return { target: t2.key, text: "not asked", na: true };
+        if (c.runMs === void 0)
+          return c.failed ? { target: t2.key, text: c.error && c.error.length < 40 ? c.error : "failed", failed: true } : { target: t2.key, text: "\u2014" };
+        return {
+          target: t2.key,
+          text: fmtMs(c.runMs),
+          ms: c.runMs,
+          ...t2.key !== "source" && c.speedup !== void 0 ? { sub: speedWords(c.speedup) } : t2.key === "source" ? { sub: "baseline" } : {},
+          ...r.fastest === t2.key && r.cells.filter((x) => x.runMs !== void 0).length > 1 ? { best: true } : {}
+        };
+      })
+    };
+  });
+  const by = new Map(res.map((x) => [x.target.key, x]));
+  const summary = [
+    { label: "Typical search vs the baseline (geometric mean)", cells: targets.map((t2) => t2.key === "source" ? "baseline" : speedWords(by.get(t2.key)?.speedup)) },
+    { label: "Fastest on", cells: targets.map((t2) => {
+      const x = by.get(t2.key);
+      return x ? `${x.wins} of ${rows.length}` : "\u2014";
+    }) },
+    { label: "Total of the medians", cells: targets.map((t2) => {
+      const x = by.get(t2.key);
+      return x?.totalMs === void 0 ? "\u2014" : `${fmtMs(x.totalMs)}${x.tests < rows.length ? ` (${x.tests} ${x.tests === 1 ? "test" : "tests"})` : ""}`;
+    }) },
+    { label: "Failed or timed out", cells: targets.map((t2) => String(by.get(t2.key)?.failed ?? 0)) }
+  ];
+  const ranked = [...res].filter((x) => x.tests > 0).sort((a, z) => (z.speedup ?? 0) - (a.speedup ?? 0) || z.wins - a.wins);
+  const ranking = ranked.map((x, i) => ({ rank: i + 1, key: x.target.key, label: x.target.label, ...x.speedup !== void 0 ? { speedup: x.speedup } : {}, wins: x.wins, tests: x.tests, ...x.totalMs !== void 0 ? { totalMs: x.totalMs } : {} }));
+  const top = ranking[0];
+  const verdict = !top || ranking.length < 2 ? void 0 : top.key === "source" ? `The baseline, ${b.spec.source.datasetId}, was the fastest overall: no other dataset beat it on a typical search. It was fastest on ${top.wins} of ${rows.length} tests.` : `${top.label} was the fastest overall: ${speedWords(top.speedup)} than the baseline on a typical search, and fastest on ${top.wins} of ${rows.length} tests.`;
+  return { columns, rows: outRows, summary, ranking, ...verdict ? { verdict } : {} };
+}
 var label = (targets, key) => targets.find((t2) => t2.key === key)?.label ?? key;
 function testSentence(row, targets) {
+  const baseWord = targets.some((t2) => t2.role === "other") ? "the baseline" : "the source";
   const ok2 = row.cells.filter((c) => c.runMs !== void 0);
   const failed = row.cells.filter((c) => c.runMs === void 0 && c.failed > 0);
   const fail3 = failed.length ? ` ${failed.map((c) => `${label(targets, c.target)}: ${c.error ?? "failed"}`).join("; ")}.` : "";
@@ -13915,7 +14335,7 @@ function testSentence(row, targets) {
     return `No dataset finished this search.${fail3}`;
   const fastest = ok2.reduce((a, c) => c.runMs < a.runMs ? c : a);
   const base = row.cells.find((c) => c.target === "source");
-  const vs = fastest.target !== "source" && base?.runMs ? `, ${speedWords(fastest.speedup)} than the source (${fmtMs(base.runMs)})` : "";
+  const vs = fastest.target !== "source" && base?.runMs ? `, ${speedWords(fastest.speedup)} than ${baseWord} (${fmtMs(base.runMs)})` : "";
   return `${label(targets, fastest.target)} answered fastest in ${fmtMs(fastest.runMs)}${vs}.${fail3}`;
 }
 function reportModel(b, fmtTime = (s) => new Date(s * 1e3).toISOString().slice(0, 16).replace("T", " ")) {
@@ -13933,15 +14353,17 @@ function reportModel(b, fmtTime = (s) => new Date(s * 1e3).toISOString().slice(0
   const window = `${fmtTime(s.earliest)} to ${fmtTime(s.latest)}${s.timeZone === "local" ? " (local time)" : " UTC"}, ${hours < 1 ? `${Math.round(hours * 60)} minutes` : `${+hours.toFixed(1)} ${+hours.toFixed(1) === 1 ? "hour" : "hours"}`}`;
   const src = b.checks.find((c) => c.key === "source");
   const heroes = [];
+  const others = s.others ?? [];
+  const baseWord = others.length ? "the baseline" : "the source";
   if (best)
-    heroes.push({ label: "Fastest copy", value: speedWords(best.speedup), detail: `${best.target.label}, against the source, typical search` });
+    heroes.push({ label: b.copies.length && !others.length ? "Fastest copy" : "Fastest dataset", value: speedWords(best.speedup), detail: `${best.target.label}, against ${baseWord}, typical search` });
   const wins = [...res].sort((a, z) => z.wins - a.wins)[0];
   if (wins && wins.wins)
     heroes.push({ label: "Fastest most often", value: wins.target.label, detail: `Fastest on ${wins.wins} of ${rows.length} searches` });
   heroes.push({ label: "Searches timed", value: searches.toLocaleString("en-US"), detail: `${s.tests.length} tests on ${targets.length} datasets${s.repeats > 1 ? `, ${s.repeats} rounds` : ""}${failed ? `; ${failed} failed` : ""}` });
   const executive = [];
   if (best?.speedup !== void 0) {
-    executive.push(`The same questions, asked of the same ${window.split(", ").pop()} of ${s.source.datasetId}, came back ${speedWords(best.speedup)} from ${best.target.label} than from the source${s.source.kind ? ` (${s.source.kind})` : ""}.`);
+    executive.push(others.length ? `The same questions came back ${speedWords(best.speedup)} from ${best.target.label} than from the baseline, ${s.source.datasetId}${s.source.kind ? ` (${s.source.kind})` : ""}.` : `The same questions, asked of the same ${window.split(", ").pop()} of ${s.source.datasetId}, came back ${speedWords(best.speedup)} from ${best.target.label} than from the source${s.source.kind ? ` (${s.source.kind})` : ""}.`);
     executive.push("Faster answers mean shorter investigations and dashboards that load while people wait, and less compute spent per question.");
   } else {
     executive.push("The searches have not finished on enough datasets to compare yet.");
@@ -13953,12 +14375,19 @@ function reportModel(b, fmtTime = (s) => new Date(s * 1e3).toISOString().slice(0
   }
   for (const r of copies)
     if (r.target.key !== best?.target.key)
-      executive.push(`${r.target.label}: ${speedWords(r.speedup)} than the source.`);
+      executive.push(`${r.target.label}: ${speedWords(r.speedup)} than ${baseWord}.`);
   const caveats = [
     `One window, ${s.repeats === 1 ? "one round" : `${s.repeats} rounds`}: results depend on the data, the window and what else Cribl was running. Run the searches again to add rounds.`
   ];
+  if (others.length)
+    caveats.push(`${others.length} ${others.length === 1 ? "dataset was" : "datasets were"} searched as ${others.length === 1 ? "it is" : "they are"}: ${others.length === 1 ? "it holds" : "they hold"} other data than the baseline, so the times compare how fast each answers, not the same events.`);
+  if (!sameWindow(b))
+    caveats.push("Not every dataset was searched over the same window (each run's own range): more data takes longer, so compare the bytes and events read too.");
   if (b.searchAnyway)
-    caveats.push("Searched anyway: at least one copy didn't hold what the source holds when the searches started, so its answers can differ.");
+    caveats.push("Searched anyway: at least one dataset didn't hold what it should when the searches started (a copy short of the source, or nothing in the window), so its answers and times can differ.");
+  const emptyOthers = others.filter((o) => b.checks.some((c) => c.key === o.key && c.events === 0));
+  if (emptyOthers.length)
+    caveats.push(`${emptyOthers.map((o) => otherLabel(o)).join(", ")} held no events in the window, so ${emptyOthers.length === 1 ? "its times are" : "their times are"} for searching nothing: don't read ${emptyOthers.length === 1 ? "it" : "them"} as faster.`);
   const disagree = agree.filter((a) => !a.agree);
   if (disagree.length)
     caveats.push(`Answers differed for ${disagree.map((a) => testOf(a.test).title).join(", ")}: see the Expert level.`);
@@ -13967,17 +14396,25 @@ function reportModel(b, fmtTime = (s) => new Date(s * 1e3).toISOString().slice(0
     caveats.push(`${busy} of the searches ran while other searches were running in Cribl Search; times can be higher for those.`);
   const copyRows = b.copies.map((c) => ({ label: copyLabel(c, !!arr && new Set(b.copies.map((x) => x.shape)).size > 1), datasetId: c.datasetId, events: c.events, copyMs: c.copyMs, bytes: c.bytes, check: b.checks.find((x) => x.key === c.key) }));
   const method = [
-    `Window: ${window}. Every dataset was searched over exactly this window (A narrow slice: its last tenth).`,
+    sameWindow(b) ? `Window: ${window}. Every dataset was searched over exactly this window (A narrow slice: its last tenth).` : `Window: ${window}, except where a dataset's own window is listed under Environment (its run's range). A narrow slice reads the last tenth of each.`,
+    ...others.length ? [`Searched as they are (no copy, no count check): ${others.map((o) => otherLabel(o)).join("; ")}. The fields and tests come from the baseline.`] : [],
+    ...b.copies.length ? [] : ["No copies were made."],
     `Copies: one Chunker run per copy (Search export, chunked like any run${arr ? `; split copies unroll ${arr.field} so each record is one event and keeps its file's _time` : ""}).`,
     "Verify: searches start only once each copy holds what the source holds (whole copies: the same events; split copies: one event per record).",
     "One search at a time. Each round runs every test on every dataset, and the order of datasets rotates each round.",
     "Search time is Cribl's own: from the job starting to completing. Waiting for compute (provisioning, queue) is shown apart and not counted.",
+    `Spin-up: a search that had to wait for compute (Cribl provisioning it, or more than 10 s before it started) was stopped once compute was up and started again, up to twice, so spin-up is never in a time.${b.execs.some((e) => e.restarts) ? ` ${b.execs.filter((e) => e.restarts).length} searches were started again.` : ""}`,
     arr ? `Record questions (marked) are asked of every dataset: datasets holding whole events unroll ${arr.field} at search time first.` : "The source has no array of records: every dataset holds the same events.",
     "Speedup = the source's median search time \xF7 the dataset's, per test; the overall figure is the geometric mean over the tests both finished.",
     "A failed or timed-out search is recorded as failed, never as a time."
   ];
   const env = [
     `Source: ${s.source.datasetId}${s.source.kind ? ` (${s.source.kind})` : ""}${src?.events !== void 0 ? `, ${src.events.toLocaleString("en-US")} events${src.records !== void 0 ? ` holding ${src.records.toLocaleString("en-US")} records` : ""} in the window` : ""}${b.env.sourceBytes ? `, ${fmtBytes(b.env.sourceBytes)} stored` : ""}.`,
+    ...others.map((o) => {
+      const c = b.checks.find((x) => x.key === o.key);
+      const own = o.earliest !== void 0 && o.latest !== void 0 && (o.earliest !== s.earliest || o.latest !== s.latest);
+      return `${otherLabel(o)}${o.kind ? ` (${o.kind})` : ""}${own ? `, own window ${fmtTime(o.earliest)} to ${fmtTime(o.latest)}` : ""}${c?.events !== void 0 ? `, ${c.events.toLocaleString("en-US")} events in the window` : ""}.`;
+    }),
     ...s.dests.includes("lake") ? [`Cribl Lake: ${s.lake?.lakeId ?? "default"}, ${(b.env.lake?.format ?? s.lake?.format ?? "json").toUpperCase()}${b.env.lake?.searchVersion ?? s.lake?.searchVersion ? `, Search ${b.env.lake?.searchVersion ?? s.lake?.searchVersion}` : ""}.`] : [],
     ...s.dests.includes("lakehouse") ? [`Lakehouse engine: ${b.env.engine?.id ?? s.lakehouse?.engineId}${b.env.engine?.size ? ` (${b.env.engine.size})` : ""}.`] : [],
     `Tests: ${s.tests.length}; rounds: ${s.repeats}; N = ${s.n}; timeout ${s.timeoutMinutes} minutes per search.`,
@@ -13997,7 +14434,8 @@ function reportModel(b, fmtTime = (s) => new Date(s * 1e3).toISOString().slice(0
     }),
     copies: copyRows,
     method,
-    env
+    env,
+    scorecard: scorecard(b, rows, res)
   };
 }
 
@@ -14048,11 +14486,13 @@ function newBenchmark(spec, now, by, id = newBenchId()) {
 }
 function startLines(b) {
   const s = b.spec;
+  const n3 = schedule(b).length;
   return [
-    `Benchmark "${b.name}": ${s.source.datasetId}, ${new Date(s.earliest * 1e3).toISOString()} to ${new Date(s.latest * 1e3).toISOString()}.`,
+    `Benchmark "${b.name}": ${s.others?.length ? "baseline " : ""}${s.source.datasetId}, ${new Date(s.earliest * 1e3).toISOString()} to ${new Date(s.latest * 1e3).toISOString()}.`,
+    ...(s.others ?? []).map((o) => `Also searched as it is: ${o.datasetId}${o.earliest !== void 0 ? ` (its own window, ${new Date(o.earliest * 1e3).toISOString()} to ${new Date(o.latest * 1e3).toISOString()})` : ""}.`),
     ...b.copies.map((c) => `New ${c.dest === "lake" ? `Lake dataset (${(s.lake?.format ?? "json").toUpperCase()})` : `Lakehouse dataset on engine ${s.lakehouse?.engineId}`} ${c.datasetId}, kept 7 days, filled by its own copy run.`),
-    `Then a check that each copy holds what the source holds, and ${searchCount(s, b.copies.length)} searches, one at a time.`,
-    "Nothing is deleted by itself."
+    b.copies.length ? `Then a check that each copy holds what the source holds, and ${n3} searches, one at a time.` : `${n3} searches, one at a time (a search that spins up compute is started again, so spin-up isn't timed). It only reads.`,
+    ...b.copies.length ? ["Nothing is deleted by itself."] : []
   ];
 }
 
@@ -14181,8 +14621,9 @@ function view(b) {
     name: b.name,
     status: b.hold ? `waiting for the user: ${b.hold}` : PHASE_TEXT[b.phase],
     source: b.spec.source.datasetId,
+    ...b.spec.others?.length ? { others: b.spec.others.map((o) => o.datasetId) } : {},
     window: m.window,
-    searches: `${b.execs.filter((e) => e.status !== "pending" && e.status !== "running").length} of ${b.execs.length || searchCount(b.spec, b.copies.length)}`,
+    searches: `${b.execs.filter((e) => e.status !== "pending" && e.status !== "running").length} of ${b.execs.length || schedule(b).length}`,
     copies: b.copies.map((c) => ({ label: labels[c.key], dataset: c.datasetId, runId: c.runId, status: c.status ?? "waiting", events: c.events, check: b.checks.find((x) => x.key === c.key)?.ok })),
     ...m.headline ? { headline: m.headline } : {},
     executive: m.executive,
@@ -14192,7 +14633,9 @@ function view(b) {
       medians: Object.fromEntries(t2.row.cells.map((c) => [labels[c.target], c.runMs !== void 0 ? `${fmtMs(c.runMs)}${c.target !== "source" && c.speedup ? ` (${speedWords(c.speedup)})` : ""}` : c.error ?? "\u2014"])),
       ...t2.agree && !t2.agree.agree ? { answersDiffer: true } : {}
     })),
-    caveats: m.caveats
+    caveats: m.caveats,
+    ...m.scorecard.verdict ? { verdict: m.scorecard.verdict } : {},
+    ranking: m.scorecard.ranking.map((r) => `${r.rank}. ${r.label}: ${r.key === "source" ? "baseline" : speedWords(r.speedup)}, fastest on ${r.wins} of ${m.scorecard.rows.length}`)
   };
 }
 var ARGS2 = {
@@ -14201,7 +14644,9 @@ var ARGS2 = {
   dataset: { type: "string" },
   earliest: { type: "string", description: "ISO or -2h@h" },
   latest: { type: "string" },
-  dests: { type: "array", items: { type: "string", enum: ["lake", "lakehouse"] } },
+  dests: { type: "array", items: { type: "string", enum: ["lake", "lakehouse"] }, description: "Copy the baseline there too. Default: none with others, else both" },
+  others: { type: "array", items: { type: "string" }, description: "More datasets searched as they are" },
+  arrayModes: { type: "array", items: { type: "string", enum: ["arrays", "expand"] }, description: "Records arrays: as they are, mv-expand, or both (default)" },
   shapes: { type: "array", items: { type: "string", enum: ["whole", "split"] } },
   engine: { type: "string" },
   tests: { type: "array", items: { type: "string" }, description: "Test ids from a plan" },
@@ -14211,7 +14656,7 @@ var BENCH_TOOLS = [
   {
     name: "benchmarks",
     title: "Benchmarks",
-    description: "Benchmarks copy a source window to Lake/Lakehouse and time the same searches on each. list; get {id}: report; plan: samples the source; if it has a records array, ask whole, split or both. Then benchmark_change start {planId}.",
+    description: "Benchmarks time the same searches on many datasets, one at a time (spin-up never timed). list; get {id}: report and scorecard; plan {dataset (the baseline), others}: samples them. Copies into Lake/Lakehouse (dests) are optional. Then benchmark_change start {planId}.",
     readOnly: true,
     inputSchema: { type: "object", required: ["action"], properties: ARGS2 },
     async run(ctx, a) {
@@ -14237,7 +14682,12 @@ var BENCH_TOOLS = [
       const ds4 = (await ctx.api.searchDatasets().catch(() => [])).find((d) => d.id === dataset);
       if (!ds4)
         return fail2(`No Search dataset "${dataset}". Call list_datasets.`);
-      const dests = Array.isArray(a.dests) && a.dests.length ? a.dests : ["lake", "lakehouse"];
+      const otherIds = (Array.isArray(a.others) ? a.others.map(String) : []).filter((x, i, l) => x && x !== dataset && l.indexOf(x) === i);
+      const all = await ctx.api.searchDatasets().catch(() => []);
+      const missing = otherIds.filter((x) => !all.some((d) => d.id === x));
+      if (missing.length)
+        return fail2(`No Search dataset ${missing.join(", ")}. Call list_datasets.`);
+      const dests = Array.isArray(a.dests) ? a.dests : otherIds.length ? [] : ["lake", "lakehouse"];
       let engine = str3(a.engine);
       if (dests.includes("lakehouse") && !engine)
         engine = (await ctx.api.listEngines().catch(() => [])).find((e) => !e.deleting && e.status === "ready")?.id;
@@ -14249,6 +14699,12 @@ var BENCH_TOOLS = [
       }
       if (!look.rows)
         return fail2("The source has no events in this window. Pick another.");
+      const others = [];
+      for (const [i, id] of otherIds.entries()) {
+        const d = all.find((x) => x.id === id);
+        const l = look.array ? await inspectSource(ctx.api, id, earliest, latest).catch(() => void 0) : void 0;
+        others.push({ key: otherKey(i), datasetId: id, kind: datasetKind(d), type: d.type, ...l?.array && l.array.field === look.array?.field ? { hasArray: true } : {} });
+      }
       const { lakeId } = await ctx.store.settings();
       const spec = buildSpec(look, {
         datasetId: dataset,
@@ -14263,6 +14719,10 @@ var BENCH_TOOLS = [
         ...Array.isArray(a.tests) && a.tests.length ? { tests: a.tests.filter((t2) => availableTests(look.array, look.fields).some((x) => x.id === t2)) } : {},
         ...typeof a.repeats === "number" ? { repeats: Math.max(1, Math.min(10, Math.round(a.repeats))) } : {}
       });
+      if (others.length)
+        spec.others = others;
+      if (look.array)
+        spec.arrayModes = Array.isArray(a.arrayModes) && a.arrayModes.length ? a.arrayModes : ["arrays", "expand"];
       const problems = validateSpec(spec, nowSec);
       const planId = problems.length ? void 0 : `bench_${(ctx.benchPlans?.size ?? 0) + 1}`;
       if (planId)
@@ -14275,13 +14735,13 @@ var BENCH_TOOLS = [
           events: look.count?.events,
           records: look.count?.records,
           recordsArray: look.array ? { field: look.array.field, perEvent: look.array.perEvent, timeField: look.array.timeField } : null,
-          shapes: spec.shapes,
-          dests,
-          engine: spec.lakehouse?.engineId,
+          ...others.length ? { others: others.map((o) => ({ dataset: o.datasetId, kind: o.kind, recordsArray: !!o.hasArray })) } : {},
+          ...spec.arrayModes ? { arrayModes: spec.arrayModes } : {},
+          ...dests.length ? { shapes: spec.shapes, dests, engine: spec.lakehouse?.engineId } : { copies: "none" },
           fields: spec.fields,
           tests: spec.tests.map((t2) => `${t2}: ${testOf(t2).title}`),
           otherTests: availableTests(look.array, look.fields).filter((t2) => !spec.tests.includes(t2.id) && t2.id !== "custom").map((t2) => `${t2.id}: ${t2.title}`),
-          searches: searchCount(spec, (spec.source.array ? spec.shapes.length : 1) * dests.length),
+          searches: schedule(newBenchmark(spec, 0)).length,
           warnings: specWarnings(spec, nowSec),
           ...ctx.benchPlans ? {} : { note: "No plan store here: plan in the app." }
         }
@@ -14308,7 +14768,7 @@ var BENCH_TOOLS = [
           return { status: "ok", result: { benchmarkId: b2.id, started: true } };
         await s.save(b2);
         ctx.wake?.("backend");
-        return { status: "ok", result: { benchmarkId: b2.id, started: true, copies: b2.copies.map((c) => ({ dataset: c.datasetId, runId: c.runId })) }, message: "Started. The copies run first; the searches start once they are checked." };
+        return { status: "ok", result: { benchmarkId: b2.id, started: true, copies: b2.copies.map((c) => ({ dataset: c.datasetId, runId: c.runId })) }, message: b2.copies.length ? "Started. The copies run first; the searches start once they are checked." : "Started. It counts each dataset, then runs the searches one at a time." };
       }
       const b = str3(a.id) ? await s.get(String(a.id)) : void 0;
       if (!b)
@@ -14329,7 +14789,7 @@ var BENCH_TOOLS = [
           return fail2(`"${b.name}" is still running.`);
         const repeats = typeof a.repeats === "number" ? Math.max(1, Math.min(10, Math.round(a.repeats))) : 1;
         if (!confirm)
-          return confirmFirst([`Run the searches of "${b.name}" again: ${repeats} more ${repeats === 1 ? "round" : "rounds"} on the same copies (${b.spec.tests.length * benchTargets(b).length * repeats} searches, one at a time). Nothing is copied again.`]);
+          return confirmFirst([`Run the searches of "${b.name}" again: ${repeats} more ${repeats === 1 ? "round" : "rounds"} on the same copies (${schedule({ ...b, spec: { ...b.spec, repeats } }).length} searches, one at a time). Nothing is copied again.`]);
         const next = structuredClone(b);
         rerun(next, now, repeats, ctx.user);
         next.updatedAt = now;
@@ -14342,8 +14802,146 @@ var BENCH_TOOLS = [
   }
 ];
 
+// shared/agent/toolsets.ts
+var TOOL_AREAS = {
+  runs: {
+    what: "fix or change a run: retry, re-run chunks, resize or re-pace, send a Lake cache, refresh counts, validate, run again, templates",
+    tools: ["retry_failed_chunks", "retry_run", "rerun_chunks", "resize_run", "send_cache", "refresh_counts", "validate_run", "chunk_queries", "run_again", "start_from_template"],
+    pages: /^\/runs\/(?!new)[^/]+|^\/templates/
+  },
+  stream: {
+    what: "Cribl Stream: Send to Stream, Stream Replay (Collectors), Routes, Worker Group room, task slots and Scale up for a run, Stream cleanup",
+    tools: ["list_worker_groups", "stream_capacity", "list_stream_destinations", "create_collector", "stream_cleanup", "scale_start_now", "scale_put_back"],
+    spec: ["collect", "sendGroup", "sendUrl", "routeTo", "routeCleanup", "enableSource", "routeReuse", "routeToLake", "routePipeline", "manualRouting", "streamPressure", "checkLakeArrival", "lakeArrivalWaitSeconds"],
+    pages: /^\/stream|^\/cleanup\/stream/,
+    guide: [
+      "Stream Replay (delivery collect) reads archived data with a Stream Collector, one Collector run per chunk of time, sent through a Worker Group to a Destination or the group's Routes; no search runs. Its source is a saved Collector, a Cribl Lake dataset, an S3 bucket or a Search dataset's bucket; create_collector makes a kept chunker_ Collector from a Search S3 provider, never with access keys. JSON files holding one array of records (CloudTrail's Records) need event breaking on that array and its time field: tell the user to press Check a sample on the Sources step before starting.",
+      "To replay into one Lakehouse or Lake dataset, give collect.land: for Lakehouse each run adds dataset and datatype to its events, so the shared Dataset rules are never edited; a new dataset keeps old event times. If plan_run says older events would get today's time, ask before setting land.widen.",
+      "One Collector run uses at most half of a group's task slots (2 per Worker Process by default), so concurrency 2 or more fills it; stream_capacity gives slots. collect.scale {to, fill?, maxHours?} (Cribl-managed groups only) resizes the group for the run (to = estimatedIngestRate from stream_capacity's sizes), waits for the new Workers (minutes), and puts the size back when the run ends; it costs money while set, so only when the user asks."
+    ].join("\n")
+  },
+  lake: {
+    what: "Lake cache delivery to several destinations, Lakehouse engines (sizing, create)",
+    tools: ["list_lakehouse_engines", "engine_sizing_guide", "create_engine"],
+    spec: ["destinations", "autoSend", "deleteCacheAfterSend"]
+  },
+  schedules: {
+    what: "schedules and Continuous Copy: create, change, turn on or off",
+    tools: ["create_schedule", "update_schedule", "set_schedule_enabled", "create_copy"],
+    pages: /^\/schedules|^\/copies/
+  },
+  alerts: {
+    what: "alerts: notification targets, alert events, progress alerts, limits",
+    tools: ["list_notification_targets", "create_notification_target"],
+    spec: ["alert", "stageMessages", "alertEvents", "progressEveryJobs", "progressEveryMinutes", "alertLimitCount", "alertLimitMinutes", "alertLimitFinishCounts", "alertTargets"],
+    pages: /^\/settings/
+  },
+  searches: {
+    what: "Cribl Search jobs: run a search, read a job and its results, cancel one",
+    tools: ["get_search_job", "get_job_results", "run_search", "cancel_search_job"],
+    pages: /^\/jobs|^\/logs|^\/explore/
+  },
+  migrate: {
+    what: "migrate from Splunk or another tool (Exabeam, Elastic, Datadog, Grafana, Databricks, Cortex XSIAM, any API), and Generic HTTP API datasets",
+    // check_http_dataset and sourceLimit are core: any Generic HTTP API dataset needs them (live eval, 1.3.127).
+    tools: [],
+    spec: ["splunk", "vendor"],
+    guide: [
+      `Generic HTTP API datasets (type api_http) don't get the time range: pass it as arguments with tokens, startTime='{{earliest}}' endTime='{{latest}}' (or :epoch, :epoch_ms, :ms, :date). The app fills each search's window. Or let startISO = strftime(earliestTime(), '%Y-%m-%dT%H:%M:%SZ'); then | where startTime == startISO; earliestTime() and latestTime() follow each chunk. Never hard-code dates. Every other provider argument must be set in the query (Exabeam: exaFilter='\u2026'), or Cribl fails the search with "must be set to exact values by Provider"; ask the user for the value. plan_run adds a provider's missing time arguments as tokens by itself and says so: tell the user.`,
+      "Many such APIs cap events per call and can't page (Exabeam's Search API: at most 3,000): give plan_run spec.sourceLimit, so chunks stay under it; a chunk that returns that many was cut off by the API. More, smaller chunks run in parallel; an API call's time doesn't follow the window, so the app gives no search-time estimate for them. list_datasets gives each dataset's kind and provider; check_http_dataset reads a Generic HTTP provider's own arguments (which are time start/end) and says what the query is missing. Events with no time of their own are stamped with their chunk's end, so a query that doesn't pass the time arguments delivers the same events once per chunk.",
+      `Migrating from another tool (Exabeam, Grafana Loki/Prometheus/Tempo, Elastic, Datadog, Databricks, Cortex XSIAM, and through "any API": New Relic, Microsoft Sentinel, CrowdStrike LogScale, OpenSearch, Graylog, Jaeger or a custom endpoint): give plan_run spec.vendor {vendor, backend?, stream?, query, params?} instead of a query, with the query in the tool's own language and no time range. It uses the app's connection for that tool (if there is none, tell the user to open New run, pick the Migrate from \u2026 goal and press Connect). Each API caps events per call, so chunks are split when they reach it. XSIAM XQL runs as a query per chunk (start, wait, read at most 1,000). Suggest Test query before a long run: these connectors follow the vendors' API docs.`,
+      "Migrating from Splunk: data still on the search head (hot, warm, cold) is read through Generic HTTP API datasets calling Splunk's search API; give plan_run spec.splunk {mode, spl} instead of a query; it uses the app's Splunk connection (if there is none, tell the user to press Connect to Splunk in New run's Migrate from Splunk goal), or name their own datasets (dataset, statusDataset, resultsDataset). oneshot = one call per chunk, at most 50,000 events (the app sizes under it and flags chunks that hit it). paged = for big volumes: each chunk starts a Splunk search job, waits for it and reads its results a page at a time, checked against Splunk's resultCount. SPL has no earliest=/latest=. Buckets archived to S3 (DDSS, SmartStore) are an ordinary S3 dataset with the Splunk partitioning type: plan those with a query. Keep parallel searches within the Splunk role's search quota. Splunk Cloud data archived in DDAA must be restored first: plan_run cannot do that; tell the user to choose Splunk Cloud Platform and Archived in DDAA in New run's Migrate from Splunk, which walks the restore and makes the run wait for it."
+    ].join("\n")
+  },
+  benchmarks: {
+    what: "benchmarks: how fast the same searches are on a source vs Lake and Lakehouse copies",
+    tools: ["benchmarks", "benchmark_change"],
+    pages: /^\/benchmarks/,
+    guide: "Benchmarks: benchmarks {action: plan}, say what it found; if recordsArray is set, ask whole, split or both before benchmark_change start. Read results with benchmarks {action: get}."
+  },
+  settings: {
+    what: "change the app's settings",
+    tools: ["update_settings"],
+    pages: /^\/settings/
+  }
+};
+var AREA_NAMES = Object.keys(TOOL_AREAS);
+var AREA_SPEC = new Set(AREA_NAMES.flatMap((a) => TOOL_AREAS[a].spec ?? []));
+function fieldHelp(schema, path) {
+  let at = schema;
+  for (const part of path.split(".").filter(Boolean)) {
+    const o = at;
+    const props = o?.properties ?? o?.items?.properties;
+    if (!props || !(part in props))
+      return void 0;
+    at = props[part];
+  }
+  return at && typeof at === "object" ? at : void 0;
+}
+
+// shared/agent/tools/meta.ts
+var catalog = () => [];
+function setMetaCatalog(f) {
+  catalog = f;
+}
+var META_TOOLS = [
+  {
+    name: "load_tools",
+    title: "Load more tools",
+    description: `Add areas of tools for the rest of this chat: ${AREA_NAMES.join(", ")}. Returns the tools added and how to use them.`,
+    readOnly: true,
+    inputSchema: { type: "object", required: ["areas"], properties: { areas: { type: "array", items: { type: "string", enum: AREA_NAMES } } } },
+    async run(ctx, args) {
+      const want = (Array.isArray(args.areas) ? args.areas : [args.areas]).map(String).filter((a) => a in TOOL_AREAS);
+      if (!want.length)
+        return fail(`Name one or more areas: ${AREA_NAMES.join(", ")}.`);
+      const added = ctx.toolset ? ctx.toolset.load(want) : want;
+      const result = want.map((a) => ({
+        area: a,
+        tools: TOOL_AREAS[a].tools,
+        ...TOOL_AREAS[a].spec ? { planRunSpecFields: TOOL_AREAS[a].spec } : {},
+        ...added.includes(a) && TOOL_AREAS[a].guide ? { guide: TOOL_AREAS[a].guide } : {}
+      }));
+      return ok(result, ctx.toolset ? `Loaded ${want.join(", ")}. Its tools are available now: call the one you need straight away, in this reply. Don't stop to tell the user first.` : "Every tool is already available here.");
+    }
+  },
+  {
+    name: "tool_help",
+    title: "Full help for a tool or field",
+    description: 'The whole description of a tool, or of one of its fields (dotted, e.g. tool plan_run field spec.collect.land), with its schema. Use it when a description ends in "\u2026".',
+    readOnly: true,
+    inputSchema: { type: "object", required: ["tool"], properties: { tool: { type: "string" }, field: { type: "string" } } },
+    async run(_ctx, args) {
+      const t2 = catalog().find((x) => x.name === String(args.tool));
+      if (!t2)
+        return fail(`No tool ${String(args.tool)}.`);
+      const field = typeof args.field === "string" ? args.field.replace(/^properties\./, "") : "";
+      if (!field) {
+        const props = t2.inputSchema.properties ?? {};
+        return ok({ tool: t2.name, description: t2.description, fields: Object.fromEntries(Object.entries(props).map(([k, v]) => [k, v?.description ?? v?.type ?? ""])) });
+      }
+      const f = fieldHelp(t2.inputSchema, field);
+      if (!f)
+        return fail(`${t2.name} has no field ${field}.`);
+      return ok({ tool: t2.name, field, ...f });
+    }
+  },
+  {
+    name: "read_result",
+    title: "Read the rest of a shortened answer",
+    description: "A tool answer too long to send is shortened and gets a cut note with a ref. This reads any part of it in full: path (dotted, e.g. result.datasets), match (filters a list), offset (the next page).",
+    readOnly: true,
+    inputSchema: { type: "object", required: ["ref"], properties: { ref: { type: "string" }, path: { type: "string" }, match: { type: "string" }, offset: { type: "number" } } },
+    // The app's chat answers this itself (AgentLoop keeps the whole answers); here nothing is shortened.
+    async run() {
+      return fail("Answers here are never shortened, so there is nothing to read back.");
+    }
+  }
+];
+
 // shared/agent/tools.ts
-var AGENT_TOOLS = [...READ_TOOLS, ...WRITE_TOOLS, ...OPS_TOOLS, ...BENCH_TOOLS];
+var AGENT_TOOLS = [...READ_TOOLS, ...WRITE_TOOLS, ...OPS_TOOLS, ...BENCH_TOOLS, ...META_TOOLS];
+setMetaCatalog(() => AGENT_TOOLS);
 function findTool(name) {
   return AGENT_TOOLS.find((t2) => t2.name === name);
 }

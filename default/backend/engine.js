@@ -1347,11 +1347,11 @@ function jobQuery(s) {
 function statusQuery(s, sid) {
   return `${ds2(s.statusDataset ?? "")} ${arg(params(s).sid, sid)}`;
 }
-function pageQuery(s, sid, offset, size) {
+function pageQuery(s, sid, offset, size2) {
   if (isXsiam(s))
     return `${ds2(s.resultsDataset ?? "")} ${arg("sid", sid)}${xsiamCleanup()}`;
   const p = params(s);
-  return `${ds2(s.resultsDataset ?? "")} ${arg(p.sid, sid)} ${p.offset}='${offset}' ${p.count}='${size}'${cleanupStage()}`;
+  return `${ds2(s.resultsDataset ?? "")} ${arg(p.sid, sid)} ${p.offset}='${offset}' ${p.count}='${size2}'${cleanupStage()}`;
 }
 function pageRowCap(config) {
   const d = config.delivery;
@@ -2051,6 +2051,57 @@ function readProvider(raw) {
       headers: Array.isArray(e.headers) ? e.headers : void 0
     }))
   };
+}
+
+// shared/groupScale.ts
+var JOB_LIMIT_DEFAULTS = { taskLimit: 2, maxTaskPerc: 0.5, jobLimit: 10 };
+function jobLimitsOf(raw) {
+  const num4 = (v, min, max2 = Infinity) => typeof v === "number" && Number.isFinite(v) && v >= min && v <= max2 ? v : void 0;
+  return {
+    taskLimit: num4(raw?.concurrentTaskLimit, 1) ?? JOB_LIMIT_DEFAULTS.taskLimit,
+    maxTaskPerc: num4(raw?.maxTaskPerc, 0.01, 1) ?? JOB_LIMIT_DEFAULTS.maxTaskPerc,
+    jobLimit: num4(raw?.concurrentJobLimit, 1) ?? JOB_LIMIT_DEFAULTS.jobLimit
+  };
+}
+var SIZE_PROCESSES = [
+  { rate: 512, processes: 3, mbps: 6 },
+  { rate: 1024, processes: 6, mbps: 12 },
+  { rate: 2048, processes: 9, mbps: 24 },
+  { rate: 3072, processes: 14, mbps: 36 },
+  { rate: 4096, processes: 21, mbps: 48 },
+  { rate: 5120, processes: 30, mbps: 60 },
+  { rate: 7168, processes: 45, mbps: 84 },
+  { rate: 10240, processes: 62, mbps: 120 },
+  { rate: 13312, processes: 93, mbps: 156 },
+  { rate: 15360, processes: 186, mbps: 180 }
+];
+var processesFor = (rate) => SIZE_PROCESSES.find((s) => s.rate === rate)?.processes;
+var mbpsOf = (rate) => SIZE_PROCESSES.find((s) => s.rate === rate)?.mbps ?? Math.round(rate * 1e9 / 86400 / 1e6);
+function slotsOf(processes, limits = JOB_LIMIT_DEFAULTS) {
+  const slots = Math.max(0, Math.floor(processes)) * limits.taskLimit;
+  const perJob = Math.max(1, Math.floor(slots * limits.maxTaskPerc));
+  const jobsToFill = slots ? Math.max(1, Math.min(limits.jobLimit, Math.ceil(slots / perJob))) : 1;
+  return { slots, perJob, jobsToFill };
+}
+var SCALE_READY_MS = 20 * 6e4;
+var SCALE_STEADY_MS = 6e4;
+var SCALE_POLL_MS = 15e3;
+var SCALE_MAX_HOURS = 12;
+var SCALE_RESTORE_TRIES = 10;
+var restoreOwed = (s) => !!s && s.applied === true && (s.state === "pending" || s.state === "ready" || s.state === "waiting" || s.state === "restoring");
+function workersReady(ws, target2, before, version) {
+  const healthy = ws.filter((w) => w.status === "healthy");
+  const processes = healthy.reduce((n4, w) => n4 + w.processes, 0);
+  const all = ws.length > 0 && healthy.length === ws.length && (!version || ws.every((w) => !w.version || w.version === version));
+  const enough = target2 > 0 ? processes >= target2 : processes > before;
+  return { ready: all && enough, healthy: healthy.length, processes };
+}
+function restorePlan(s, currentRate) {
+  if (currentRate === s.from)
+    return "done";
+  if (currentRate !== s.to)
+    return "changed";
+  return "restore";
 }
 
 // shared/text.ts
@@ -3036,6 +3087,55 @@ var CriblStream = class extends CriblBase {
       ...typeof w.info?.cribl?.config?.version === "string" ? { version: w.info.cribl.config.version } : {},
       processes: Math.max(1, Number(w.workerProcesses ?? 1))
     }));
+  }
+  // ---- 1.3.127 Worker Group slots and Scale up for this run (shared/groupScale.ts) ---------------
+  /** The group's job limits (job-limits.yml), Cribl's defaults for what is unset. Read-only. */
+  async jobLimits(group) {
+    const res = await this.call(this.gp(group, "/system/job-limits"));
+    if (res.status === 404)
+      return jobLimitsOf(void 0);
+    if (!res.ok)
+      return toError(res);
+    return jobLimitsOf((await res.json())?.items?.[0]);
+  }
+  /** Collector tasks running now across the group's running jobs (stats.tasks.inFlight), with each job's id. Read-only. */
+  async groupTasksInFlight(group) {
+    const res = await this.call(this.gp(group, "/jobs"));
+    if (!res.ok)
+      return toError(res);
+    const jobs = {};
+    let total = 0;
+    for (const j of (await res.json())?.items ?? []) {
+      if (j?.status?.state !== "running")
+        continue;
+      const n4 = Number(j?.stats?.tasks?.inFlight ?? 0);
+      if (!Number.isFinite(n4) || n4 <= 0)
+        continue;
+      jobs[String(j.id ?? "")] = n4;
+      total += n4;
+    }
+    return { total, jobs };
+  }
+  /**
+   * Resizes a Cribl-managed group: sends the whole group back with a new estimatedIngestRate (a partial
+   * body is rejected, live 1.3.53). Refuses a group that isn't Cribl-managed. Returns the rate it had.
+   */
+  async resizeGroup(group, rate) {
+    const gr = await this.call("/products/stream/groups");
+    if (!gr.ok)
+      return toError(gr);
+    const g = ((await gr.json())?.items ?? []).find((x) => x.id === group);
+    if (!g)
+      throw new Error(`Worker Group ${group} was not found.`);
+    if (g.provisioned !== true || g.onPrem)
+      throw new Error(`Worker Group ${group} is not Cribl-managed, so its size can't be changed from here.`);
+    const was = typeof g.estimatedIngestRate === "number" ? g.estimatedIngestRate : void 0;
+    if (was === rate)
+      return was;
+    const res = await this.call(`/products/stream/groups/${encodeURIComponent(group)}`, { method: "PATCH", headers: { "content-type": "application/json" }, body: JSON.stringify({ ...g, estimatedIngestRate: rate }) });
+    if (!res.ok)
+      return toError(res);
+    return was;
   }
   /** A Worker Group's throughput and its Destinations' and Cribl HTTP Source's health over the last `seconds`. */
   async streamGroupLoad(group, seconds) {
@@ -4467,20 +4567,20 @@ function chunkLabel(amount, unit) {
   const singular = unit.slice(0, -1);
   return `${amount} ${amount === 1 ? singular : unit}`;
 }
-function countChunks(earliest, latest, size) {
-  if (!(size > 0) || !(latest > earliest))
+function countChunks(earliest, latest, size2) {
+  if (!(size2 > 0) || !(latest > earliest))
     return 0;
-  return Math.ceil((latest - earliest) / size);
+  return Math.ceil((latest - earliest) / size2);
 }
-function planChunks(earliest, latest, size) {
-  const n4 = countChunks(earliest, latest, size);
+function planChunks(earliest, latest, size2) {
+  const n4 = countChunks(earliest, latest, size2);
   const chunks = [];
   for (let i = 0; i < n4; i++) {
-    const start = earliest + i * size;
+    const start = earliest + i * size2;
     chunks.push({
       id: `c${i + 1}`,
       earliest: start,
-      latest: Math.min(start + size, latest),
+      latest: Math.min(start + size2, latest),
       status: "pending",
       attempts: 0
     });
@@ -4515,8 +4615,8 @@ function leafChunks(chunks) {
 function isUnstarted(c) {
   return c.status === "pending" && c.attempts === 0 && !c.jobId && !c.lastJobId && !c.part && !c.skipTags?.length && !c.keptTags?.length;
 }
-function replanUnstarted(chunks, size, prefix) {
-  if (!(size > 0) || chunks.some((c) => c.sourceJobId))
+function replanUnstarted(chunks, size2, prefix) {
+  if (!(size2 > 0) || chunks.some((c) => c.sourceJobId))
     return { chunks, removed: 0, added: 0 };
   const leaves = leafChunks(chunks);
   const stretches = [];
@@ -4544,7 +4644,7 @@ function replanUnstarted(chunks, size, prefix) {
   };
   const added = [];
   for (const s of stretches)
-    for (const c of planChunks(s.earliest, s.latest, size))
+    for (const c of planChunks(s.earliest, s.latest, size2))
       added.push({ ...c, id: nextId() });
   const out = [...chunks.filter((c) => !drop.has(c.id)), ...added].sort((a, b) => a.earliest - b.earliest || (a.status === "split" ? -1 : 0));
   return { chunks: out, removed: drop.size, added: added.length };
@@ -5720,12 +5820,12 @@ function tuneFlow(run, now, pending) {
   const f = run.flow;
   if (f.limit > max2)
     f.limit = max2;
-  const restart = () => {
+  const restart2 = () => {
     f.since = now;
     f.movedAtStart = moved;
   };
   if (!pending) {
-    restart();
+    restart2();
     return { limit: f.limit };
   }
   const elapsed = now - f.since;
@@ -5735,7 +5835,7 @@ function tuneFlow(run, now, pending) {
   const L = f.limit;
   const rate = (moved - f.movedAtStart) / (elapsed / 6e4);
   f.rates[L] = rate;
-  restart();
+  restart2();
   const fmt2 = (n4) => Math.round(n4).toLocaleString();
   if (f.holdUntil && now < f.holdUntil)
     return { limit: L };
@@ -6407,7 +6507,7 @@ function splunkPageDone(run, c, now) {
   st.jobs = [...st.jobs ?? [], c.jobId].slice(-50);
   const d = run.config.delivery;
   const got = d === "lake" ? page.written : d === "direct" ? page.sent === void 0 ? void 0 : page.sent + (page.dropped ?? 0) : page.events;
-  const size = runPageSize(run.config);
+  const size2 = runPageSize(run.config);
   const offset = st.offset ?? 0;
   c.eventCount = t.events;
   c.sentCount = t.sent;
@@ -6423,14 +6523,14 @@ function splunkPageDone(run, c, now) {
   if (run.config.splunk?.api === "xsiam")
     more = false;
   else if (st.expected !== void 0)
-    more = offset + size < st.expected;
+    more = offset + size2 < st.expected;
   else if (got === void 0) {
     failAttempt(run, c, now, `Could not tell how many events the ${tool} page had, so the next page is unknown.`, retrySafe(run));
     return true;
   } else
-    more = got >= size;
+    more = got >= size2;
   if (more) {
-    st.offset = offset + size;
+    st.offset = offset + size2;
     c.status = "pending";
     c.jobStatus = "reading pages";
     delete c.jobId;
@@ -8975,6 +9075,172 @@ function collectApi(api, run) {
   return a;
 }
 
+// shared/engine/scale.ts
+var size = (rate) => `${mbpsOf(rate)} MB/s (${rate.toLocaleString("en-US")} GB a day)`;
+function scalePending(run) {
+  const want = run.config.delivery === "collect" ? run.config.collect?.scale : void 0;
+  if (!want)
+    return false;
+  const s = run.scale;
+  return !s || s.state === "pending" || s.state === "waiting";
+}
+async function stepScale(run, deps) {
+  const want = run.config.collect?.scale;
+  const group = run.config.collect?.group;
+  if (!want || !group)
+    return true;
+  const now = deps.now();
+  if (run.scale && (run.scale.retryAt ?? 0) > now && run.scale.state === "pending")
+    return false;
+  if (run.scale && run.scale.state === "waiting" && (run.scale.checkedAt ?? 0) + SCALE_POLL_MS > now)
+    return false;
+  if (deps.canSpend && !deps.canSpend(3))
+    return false;
+  try {
+    if (!run.scale || run.scale.state === "pending") {
+      const sz = await deps.api.groupSize(group);
+      if (!sz?.managed || !sz.estimatedIngestRate) {
+        run.scale = { group, from: sz?.estimatedIngestRate ?? 0, to: want.to, state: "skipped", note: `${group} is not a Cribl-managed group, so its size can't be changed from here.` };
+        log(run, now, "warn", `Scale up skipped: ${run.scale.note} The run goes on at the size it has.`);
+        return true;
+      }
+      if (run.scale?.requestedAt && run.scale.from && sz.estimatedIngestRate === want.to) {
+        run.scale.applied = true;
+        run.scale.state = "waiting";
+        run.scale.checkedAt = now;
+        return false;
+      }
+      if (sz.estimatedIngestRate >= want.to) {
+        run.scale = { group, from: sz.estimatedIngestRate, to: want.to, state: "skipped", note: `${group} is already ${size(sz.estimatedIngestRate)}.` };
+        log(run, now, "info", `Scale up not needed: ${run.scale.note}`);
+        await fill(run, deps, sz.processes, now);
+        return true;
+      }
+      const hours = Math.min(48, Math.max(1, want.maxHours ?? SCALE_MAX_HOURS));
+      run.scale = { group, from: sz.estimatedIngestRate, to: want.to, state: "pending", ...run.scale?.tries ? { tries: run.scale.tries } : {}, before: sz.processes, target: processesFor(want.to) ?? 0, requestedAt: now, restoreBy: now + hours * 36e5 };
+      run.scale.applied = true;
+      await deps.checkpoint?.(run);
+      await deps.api.resizeGroup(group, want.to);
+      run.scale.state = "waiting";
+      run.scale.checkedAt = now;
+      log(run, now, "info", `Scaling Worker Group ${group} up from ${size(run.scale.from)} to ${size(want.to)} for this run. The first chunk starts once the new Workers are healthy (usually a few minutes). The original size is put back when the run ends, or by ${new Date(run.scale.restoreBy).toISOString().slice(0, 16).replace("T", " ")} UTC at the latest.`);
+      return false;
+    }
+    const s = run.scale;
+    s.checkedAt = now;
+    const [ws, version] = await Promise.all([deps.api.groupWorkers(group), deps.api.groupConfigVersion(group).catch(() => void 0)]);
+    const r = workersReady(ws, s.target ?? 0, s.before ?? 0, version);
+    const grew = r.processes !== s.processes || r.healthy !== s.workers;
+    s.processes = r.processes;
+    s.workers = r.healthy;
+    if (grew)
+      log(run, now, "info", `Worker Group ${group}: ${r.healthy} healthy ${r.healthy === 1 ? "Worker" : "Workers"}, ${r.processes} Worker Processes${s.target ? ` of ${s.target}` : ""}.`);
+    if (!r.ready) {
+      delete s.steadySince;
+      if (now - (s.requestedAt ?? now) < SCALE_READY_MS)
+        return false;
+      s.state = "ready";
+      s.timedOut = true;
+      s.readyAt = now;
+      log(run, now, "warn", `The new Workers in ${group} were not all ready after ${Math.round(SCALE_READY_MS / 6e4)} minutes (${r.processes} Worker Processes${s.target ? ` of ${s.target}` : ""}), so the run starts now. More Workers join as Cribl.Cloud adds them.`);
+      await fill(run, deps, Math.max(r.processes, s.target ?? 0), now);
+      return true;
+    }
+    s.steadySince ??= now;
+    if (now - s.steadySince < SCALE_STEADY_MS)
+      return false;
+    s.state = "ready";
+    s.readyAt = now;
+    log(run, now, "info", `Worker Group ${group} is ready at ${size(s.to)}: ${r.healthy} healthy Workers, ${r.processes} Worker Processes, after ${Math.round((now - (s.requestedAt ?? now)) / 1e3)} seconds.`);
+    await fill(run, deps, r.processes, now);
+    return true;
+  } catch (e) {
+    const msg = errMessage(e);
+    const s = run.scale;
+    if (s && s.state === "pending" && s.applied) {
+      s.applied = false;
+      s.tries = (s.tries ?? 0) + 1;
+      if (s.tries < 2) {
+        s.retryAt = now + SCALE_POLL_MS;
+        log(run, now, "warn", `Could not scale ${group} up (${msg}). Trying again in ${SCALE_POLL_MS / 1e3} seconds.`);
+        return false;
+      }
+      s.state = "failed";
+      s.error = msg;
+      log(run, now, "warn", `Could not scale ${group} up (${msg}). The run goes on at ${size(s.from)}.`);
+      return true;
+    }
+    if (!s) {
+      run.scale = { group, from: 0, to: want.to, state: "failed", error: msg };
+      log(run, now, "warn", `Could not read ${group}'s size to scale it up (${msg}). The run goes on at the size it has.`);
+      return true;
+    }
+    s.error = msg;
+    return false;
+  }
+}
+async function fill(run, deps, processes, now) {
+  if (!run.config.collect?.scale?.fill || !run.config.collect.group)
+    return;
+  const limits = await deps.api.jobLimits(run.config.collect.group).catch(() => jobLimitsOf(void 0));
+  const want = Math.min(CONCURRENCY_LIMIT, slotsOf(processes, limits).jobsToFill);
+  if (want <= run.config.concurrency)
+    return;
+  if (run.scale)
+    run.scale.concurrencyFrom = run.config.concurrency;
+  log(run, now, "info", `${want} Collector runs at a time (was ${run.config.concurrency}), to fill the ${slotsOf(processes, limits).slots} task slots of ${processes} Worker Processes.`);
+  run.config.concurrency = want;
+}
+function scaleRestoreDue(run, now, terminal) {
+  const s = run.scale;
+  if (!restoreOwed(s))
+    return false;
+  if ((s.retryAt ?? 0) > now)
+    return false;
+  return terminal || s.restoreBy !== void 0 && now >= s.restoreBy;
+}
+async function restoreScale(run, deps) {
+  const s = run.scale;
+  if (!s || !restoreOwed(s))
+    return;
+  const now = deps.now();
+  const early = s.restoreBy !== void 0 && now >= s.restoreBy && run.status !== "completed" && run.status !== "completed_with_errors" && run.status !== "failed" && run.status !== "canceled";
+  s.state = "restoring";
+  try {
+    const sz = await deps.api.groupSize(s.group);
+    const plan = restorePlan(s, sz?.estimatedIngestRate);
+    if (plan === "changed") {
+      s.state = "kept";
+      s.applied = false;
+      s.note = `Someone changed ${s.group}'s size to ${sz?.estimatedIngestRate ? size(sz.estimatedIngestRate) : "another size"} while the run ran, so the app left it as it is.`;
+      log(run, now, "warn", `Scale up: ${s.note}`);
+      return;
+    }
+    if (plan === "restore")
+      await deps.api.resizeGroup(s.group, s.from);
+    s.state = "restored";
+    s.applied = false;
+    s.restoredAt = now;
+    delete s.error;
+    delete s.retryAt;
+    if (early && s.concurrencyFrom !== void 0 && run.config.concurrency > s.concurrencyFrom)
+      run.config.concurrency = s.concurrencyFrom;
+    log(run, now, "info", early ? `Put Worker Group ${s.group} back to ${size(s.from)}: the run's safety deadline passed while it still runs. It goes on at the original size.` : `Put Worker Group ${s.group} back to ${size(s.from)}. Cribl.Cloud removes the extra Workers over the next few minutes.`);
+  } catch (e) {
+    const msg = errMessage(e);
+    s.restoreTries = (s.restoreTries ?? 0) + 1;
+    s.error = msg;
+    if (s.restoreTries >= SCALE_RESTORE_TRIES) {
+      s.state = "failed";
+      log(run, now, "error", `Could not put Worker Group ${s.group} back to ${size(s.from)} after ${s.restoreTries} tries (${msg}). Set it in Stream: Worker Group Settings, or use Put size back on the run page.`);
+      return;
+    }
+    s.state = "ready";
+    s.retryAt = now + Math.min(10 * 6e4, SCALE_POLL_MS * 2 ** s.restoreTries);
+    log(run, now, "warn", `Could not put Worker Group ${s.group} back to ${size(s.from)} yet (${msg}). Trying again.`);
+  }
+}
+
 // shared/engine/stop.ts
 async function stopRun(run, deps, now, message) {
   const cancel = async (id) => {
@@ -9184,7 +9450,8 @@ async function stepRun(input, deps) {
   const restoreChore = restoreChoreDue(input, deps.now());
   const confirmDue = TERMINAL.has(input.status) && alertConfirmDue(input, deps.now());
   const resendDue = TERMINAL.has(input.status) && !!input.alertResend;
-  if (input.status !== "running" && !paused && !sendPending && !cancels && !alertDue && !cleanupDue && !lateDue && !arrival && !restoreChore && !confirmDue && !resendDue)
+  const scaleDue = scaleRestoreDue(input, deps.now(), TERMINAL.has(input.status));
+  if (input.status !== "running" && !paused && !sendPending && !cancels && !alertDue && !cleanupDue && !lateDue && !arrival && !restoreChore && !confirmDue && !resendDue && !scaleDue)
     return { run: input, changed: false };
   const run = clone(input);
   const before = JSON.stringify(run);
@@ -9193,11 +9460,14 @@ async function stepRun(input, deps) {
   const jobs = run.config.delivery === "collect" && run.config.collect ? { ...deps, api: collectApi(deps.api, run) } : deps;
   try {
     await retryCancels(run, jobs);
+    const scaling = run.status === "running" && scalePending(run) && !waitingToStart(run, now) ? !await stepScale(run, deps) : false;
     if (run.status === "running" && collectPending(run) && !waitingToStart(run, now)) {
       const ready2 = await setupCollect(run, deps);
       if (!ready2)
         return run.status === "failed" ? finishAfterAlert(run, before, now, deps) : finish(run, before, now, deps);
     }
+    if (scaling)
+      return finish(run, before, now, deps);
     if ((run.status === "running" || run.status === "waiting_to_send" && run.cache?.sendRequested) && routingPending(run).length && !waitingToStart(run, now) && !restoreHolding(run)) {
       const ready2 = await setupStreamRouting(run, deps);
       if (!ready2)
@@ -9305,6 +9575,8 @@ async function stepRun(input, deps) {
       await cleanupStreamRouting(run, deps);
       await checkCleanupLive(run, deps);
     }
+    if (scaleRestoreDue(run, deps.now(), TERMINAL.has(run.status)))
+      await restoreScale(run, deps);
     if (TERMINAL.has(run.status) && finishAlertDue(run))
       await raiseAlert(run, deps);
     if (TERMINAL.has(run.status) && run.alertResend && finishAlertDue(run) === false)
@@ -9338,6 +9610,8 @@ async function stoppedOutside(run, deps) {
 async function finishAfterAlert(run, before, now, deps) {
   if (TERMINAL.has(run.status))
     scheduleArrival(run, deps.now());
+  if (scaleRestoreDue(run, deps.now(), TERMINAL.has(run.status)))
+    await restoreScale(run, deps).catch(() => void 0);
   if (TERMINAL.has(run.status) && routingCleanupDue(run, deps.now())) {
     await cleanupStreamRouting(run, deps).catch(() => void 0);
     await checkCleanupLive(run, deps).catch(() => void 0);
@@ -12082,6 +12356,8 @@ var lateWakeId = (runId) => `${LATE_WAKE_PREFIX}${runId}`;
 function needsEngine(run) {
   if (run.status === "running")
     return true;
+  if (restoreOwed(run.scale) && (FINISHED3.has(run.status) || run.status === "paused"))
+    return true;
   if (run.pendingCancels?.length)
     return true;
   if (run.status === "paused")
@@ -12977,6 +13253,30 @@ async function applyCommand(input, cmd, deps) {
       log(run, now, "error", `The DDAA restore was marked failed by ${cmd.by ?? "user"} (Splunk Web shows Failed or Expired). Restore it again, then Retry.`);
       break;
     }
+    case "scaleRestore": {
+      const sc = run.scale;
+      if (!sc || sc.state === "restored" || sc.state === "skipped" || sc.state === "kept" || !sc.applied && sc.state !== "failed")
+        break;
+      sc.applied = true;
+      if (sc.state === "failed" || sc.state === "pending" || sc.state === "waiting")
+        sc.state = "ready";
+      delete sc.retryAt;
+      sc.restoreTries = 0;
+      sc.restoreBy = now;
+      log(run, now, "info", `Put size back requested by ${cmd.by ?? "user"}.`);
+      await restoreScale(run, deps);
+      break;
+    }
+    case "scaleSkip": {
+      const sc = run.scale;
+      if (!sc || sc.state !== "waiting")
+        break;
+      sc.state = "ready";
+      sc.readyAt = now;
+      sc.note = "Started before every new Worker was ready.";
+      log(run, now, "info", `Starting without waiting for the new Workers, requested by ${cmd.by ?? "user"}.`);
+      break;
+    }
     case "clearRestore": {
       await clearRestore(run, deps);
       break;
@@ -13475,16 +13775,44 @@ async function fireCopy(store, s, at, prev, opts, out) {
 }
 
 // shared/benchmark.ts
+var arraysKey = (key) => `${key}_arr`;
 var DEST_LABEL = { lake: "Cribl Lake", lakehouse: "Lakehouse" };
 var SHAPE_LABEL = { whole: "whole events", split: "one event per record" };
 function copyLabel(c, withShape) {
   return withShape ? `${DEST_LABEL[c.dest]} (${SHAPE_LABEL[c.shape]})` : DEST_LABEL[c.dest];
 }
+var SIDE_LABEL = { source: "source", destination: "destination" };
+function otherLabel(o) {
+  return o.from ? `${o.datasetId} (${o.from.runName ?? o.from.runId}, ${SIDE_LABEL[o.from.side]})` : o.datasetId;
+}
 function benchTargets(b) {
+  const base = baseTargets(b);
+  const modes = b.spec.source.array ? b.spec.arrayModes ?? ["expand"] : ["expand"];
+  if (!modes.includes("arrays"))
+    return base;
+  const both = modes.includes("expand");
+  return base.flatMap((t) => {
+    if (t.stored !== "whole")
+      return [t];
+    const arr = { ...t, key: arraysKey(t.key), label: `${t.label}, Records as arrays`, arrays: true, variantOf: t.key };
+    return both ? [{ ...t, label: `${t.label}, mv-expand` }, arr] : [{ ...arr, key: t.key, variantOf: void 0 }];
+  });
+}
+function baseTargets(b) {
   const arr = !!b.spec.source.array;
   const both = arr && new Set(b.copies.map((c) => c.shape)).size > 1;
+  const many = (b.spec.others ?? []).length > 0;
   return [
-    { key: "source", label: `Source: ${b.spec.source.datasetId}`, datasetId: b.spec.source.datasetId, stored: arr ? "whole" : "flat", role: "source" },
+    { key: "source", label: many ? `Baseline: ${b.spec.source.datasetId}` : `Source: ${b.spec.source.datasetId}`, datasetId: b.spec.source.datasetId, stored: arr ? "whole" : "flat", role: "source" },
+    ...(b.spec.others ?? []).map((o) => ({
+      key: o.key,
+      label: otherLabel(o),
+      datasetId: o.datasetId,
+      stored: arr && o.hasArray ? "whole" : "flat",
+      role: "other",
+      ...o.earliest !== void 0 && o.latest !== void 0 && (o.earliest !== b.spec.earliest || o.latest !== b.spec.latest) ? { earliest: o.earliest, latest: o.latest } : {},
+      ...o.from ? { from: o.from } : {}
+    })),
     ...b.copies.filter((c) => !c.skipped).map((c) => ({
       key: c.key,
       label: copyLabel(c, both),
@@ -13494,6 +13822,10 @@ function benchTargets(b) {
     }))
   ];
 }
+function targetWindow(s, t) {
+  return t?.earliest !== void 0 && t.latest !== void 0 ? { earliest: t.earliest, latest: t.latest } : { earliest: s.earliest, latest: s.latest };
+}
+var sameWindow = (b) => benchTargets(b).every((t) => t.earliest === void 0);
 var IDENT = /^[A-Za-z_][A-Za-z0-9_]*$/;
 var ref = (name) => IDENT.test(name) ? name : `['${name.replace(/'/g, "\\'")}']`;
 var ds3 = (c) => `dataset=${kqlString(c.dataset)}`;
@@ -13535,6 +13867,12 @@ function recordsOf(c, id) {
     return ds3(c);
   return `${ds3(c)} | ${unrollStage(c.array, fieldsUsed(id, c.fields))}`;
 }
+function arrayLengthStage(array) {
+  return `extend _bench_o=parse_json(_raw) | extend _bench_n=array_length(_bench_o.${ref(array.field)})`;
+}
+function arrayHas(c, value) {
+  return `${ds3(c)} | extend _bench_o=parse_json(_raw) | extend _bench_r=tostring(_bench_o.${ref(c.array.field)}) | where _bench_r has ${kqlString(value)} | summarize Count=count()`;
+}
 function timechartSpan(seconds) {
   const nice = [60, 300, 600, 900, 1800, 3600, 7200, 14400, 21600, 43200, 86400];
   const s = nice.find((x) => seconds / x <= 60) ?? 86400;
@@ -13565,7 +13903,8 @@ var BENCH_TESTS = [
     records: true,
     what: "Counts the records inside the events. Whole events have to unroll their array at search time first.",
     why: "A split copy already holds one record per event, so it just counts. Whole events are parsed and unrolled on every search: that is the price of not splitting at ingest.",
-    query: (c) => `${recordsOf(c, "records")} | summarize Records=count()`
+    query: (c) => `${recordsOf(c, "records")} | summarize Records=count()`,
+    arrayQuery: (c) => `${ds3(c)} | ${arrayLengthStage(c.array)} | summarize Records=sum(_bench_n)`
   },
   {
     id: "groupBy",
@@ -13585,7 +13924,9 @@ var BENCH_TESTS = [
     needs: ["needle"],
     what: "Looks for one exact value of a field that is different in nearly every event (a needle in a haystack).",
     why: "Lakehouse can skip what can't match; Lake and S3 read every file in the window to find a few events.",
-    query: (c) => `${recordsOf(c, "needle")} | where ${ref(needleOf(c).field)} == ${kqlValue(needleOf(c))} | summarize Count=count()`
+    query: (c) => `${recordsOf(c, "needle")} | where ${ref(needleOf(c).field)} == ${kqlValue(needleOf(c))} | summarize Count=count()`,
+    arrayQuery: (c) => arrayHas(c, needleOf(c).value),
+    arrayWhat: "Records as arrays: counts the events whose Records hold the value anywhere (a term match), not the records."
   },
   {
     id: "timechart",
@@ -13614,7 +13955,9 @@ var BENCH_TESTS = [
     needs: ["filter"],
     what: "Keeps events with a common value of a field, then counts them.",
     why: "A typical first question in an investigation. A filter on a common value still reads much of the window.",
-    query: (c) => `${recordsOf(c, "filterCount")} | where ${ref(c.fields.filter.field)} == ${kqlValue(c.fields.filter)} | summarize Count=count()`
+    query: (c) => `${recordsOf(c, "filterCount")} | where ${ref(c.fields.filter.field)} == ${kqlValue(c.fields.filter)} | summarize Count=count()`,
+    arrayQuery: (c) => arrayHas(c, c.fields.filter.value),
+    arrayWhat: "Records as arrays: counts the events whose Records hold the value anywhere (a term match), not the records."
   },
   {
     id: "distinct",
@@ -13683,7 +14026,21 @@ function benchQuery(b, test, targetKey) {
   if (!t)
     throw new Error(`No dataset ${targetKey} in this benchmark.`);
   const s = b.spec;
-  return testOf(test).query({ dataset: t.datasetId, stored: t.stored, array: s.source.array, fields: s.fields, n: s.n, seconds: s.latest - s.earliest, custom: s.custom });
+  const w = targetWindow(s, t);
+  const def = testOf(test);
+  const c = { dataset: t.datasetId, stored: t.stored, array: s.source.array, fields: s.fields, n: s.n, seconds: w.latest - w.earliest, custom: s.custom, ...t.arrays ? { arrays: true } : {} };
+  if (t.arrays && def.records) {
+    if (!def.arrayQuery)
+      throw new Error(`${def.title} needs mv-expand: it isn't asked of Records as arrays.`);
+    return def.arrayQuery(c);
+  }
+  return def.query(c);
+}
+function runsOn(test, t) {
+  if (!t.arrays)
+    return true;
+  const def = testOf(test);
+  return def.records ? !!def.arrayQuery : !t.variantOf;
 }
 function copyQuery(source, shape) {
   const base = `dataset=${kqlString(source.datasetId)}`;
@@ -13708,7 +14065,7 @@ function copyChunk(seconds) {
 function checkQuery2(t, array) {
   const base = `dataset=${kqlString(t.datasetId)}`;
   if (t.stored === "whole" && array) {
-    return `${base} | extend _bench_n=array_length(parse_json(_raw).${ref(array.field)}) | summarize events=count(), records=sum(_bench_n), first=min(_time), last=max(_time)`;
+    return `${base} | ${arrayLengthStage(array)} | summarize events=count(), records=sum(_bench_n), first=min(_time), last=max(_time)`;
   }
   return `${base} | summarize events=count(), first=min(_time), last=max(_time)`;
 }
@@ -13737,9 +14094,20 @@ function gradeChecks(b, checks) {
   if (!src || src.error)
     return { checks, ok: false, problems: [`The source could not be counted${src?.error ? `: ${src.error}` : "."}`] };
   const arr = !!b.spec.source.array;
+  const empty2 = [];
+  if (!src.events)
+    empty2.push(`The baseline, ${b.spec.source.datasetId}, holds no events in the window.`);
   const out = checks.map((c) => {
     if (c.key === "source")
       return c;
+    const other = b.spec.others?.find((o) => o.key === c.key);
+    if (other) {
+      if (c.error)
+        problems.push(`${otherLabel(other)} could not be counted: ${c.error}`);
+      else if (!c.events)
+        empty2.push(`${otherLabel(other)} holds no events in ${other.earliest !== void 0 ? "its" : "the"} window, so its searches would read nothing.`);
+      return { ...c, ok: !c.error && !!c.events };
+    }
     const copy = b.copies.find((x) => x.key === c.key);
     if (!copy)
       return c;
@@ -13751,7 +14119,7 @@ function gradeChecks(b, checks) {
     }
     return { ...c, expected, ok };
   });
-  return { checks: out, ok: problems.length === 0, problems };
+  return { checks: out, ok: problems.length === 0 && empty2.length === 0, problems: [...problems, ...empty2], ...empty2.length ? { empty: empty2 } : {} };
 }
 function schedule(b, fromRound = 0) {
   const targets = benchTargets(b);
@@ -13759,10 +14127,14 @@ function schedule(b, fromRound = 0) {
   const out = [];
   for (let r = fromRound; r < fromRound + s.repeats; r++) {
     for (const test of s.tests) {
-      const w = testWindow(test, s.earliest, s.latest);
       const k = r % targets.length;
-      for (const t of [...targets.slice(k), ...targets.slice(0, k)])
+      for (const t of [...targets.slice(k), ...targets.slice(0, k)]) {
+        if (!runsOn(test, t))
+          continue;
+        const tw = targetWindow(s, t);
+        const w = testWindow(test, tw.earliest, tw.latest);
         out.push({ test, target: t.key, round: r, earliest: w.earliest, latest: w.latest, status: "pending" });
+      }
     }
   }
   return out;
@@ -13800,7 +14172,10 @@ function testRows(b) {
   const targets = benchTargets(b);
   return b.spec.tests.map((test) => {
     const cells = targets.map((t) => {
+      if (!runsOn(test, t))
+        return { target: t.key, done: 0, failed: 0, na: true };
       const xs = b.execs.filter((e) => e.test === test && e.target === t.key);
+      const spun = xs.filter((e) => e.spinupMs !== void 0);
       const done = xs.filter((e) => e.status === "done" && e.runMs !== void 0);
       const runs = done.map((e) => e.runMs);
       const first = done.find((e) => e.round === Math.min(...done.map((d) => d.round)));
@@ -13817,6 +14192,7 @@ function testRows(b) {
         events: median2(done.filter((e) => e.events !== void 0).map((e) => e.events)),
         done: done.length,
         failed: failed.length,
+        ...spun.length ? { spinupMs: median2(spun.map((e) => e.spinupMs)), restarts: spun.reduce((a, e) => a + (e.restarts ?? 0), 0) } : {},
         ...failed[0]?.error ? { error: failed[0].error } : failed[0] ? { error: failed[0].status === "timeout" ? "Timed out" : "Failed" } : {}
       };
     });
@@ -13838,7 +14214,8 @@ function targetResults(b, rows = testRows(b)) {
       totalMs: ok.length ? ok.reduce((a, c) => a + c.runMs, 0) : void 0,
       wins: rows.filter((r) => r.fastest === target2.key).length,
       tests: ok.length,
-      failed: cells.filter((c) => c.failed > 0 && c.runMs === void 0).length
+      failed: cells.filter((c) => c.failed > 0 && c.runMs === void 0).length,
+      ...cells.some((c) => c.na) ? { na: cells.filter((c) => c.na).length } : {}
     };
   });
 }
@@ -13864,7 +14241,8 @@ function headline(b) {
     return void 0;
   const n4 = Math.max(...res.map((r) => r.tests));
   const parts = res.sort((a, z) => (z.speedup ?? 0) - (a.speedup ?? 0)).map((r) => `${r.target.label} ${speedWords(r.speedup)}`);
-  return `On the same ${n4} ${n4 === 1 ? "search" : "searches"} over the same window: ${parts.join("; ")} than the source (typical search, geometric mean).`;
+  const base = (b.spec.others ?? []).length ? `the baseline (${b.spec.source.datasetId})` : "the source";
+  return `On the same ${n4} ${n4 === 1 ? "search" : "searches"} over ${sameWindow(b) ? "the same window" : "each dataset's own window"}: ${parts.join("; ")} than ${base} (typical search, geometric mean).`;
 }
 function benchSummary(b) {
   return {
@@ -13879,6 +14257,7 @@ function benchSummary(b) {
     latest: b.spec.latest,
     ...b.spec.timeZone ? { timeZone: b.spec.timeZone } : {},
     copies: b.copies.map((c) => ({ shape: c.shape, dest: c.dest, datasetId: c.datasetId })),
+    ...b.spec.others?.length ? { others: b.spec.others.map((o) => o.datasetId) } : {},
     done: b.execs.filter((e) => e.status !== "pending" && e.status !== "running").length,
     total: b.execs.length,
     ...headline(b) ? { headline: headline(b) } : {}
@@ -14061,10 +14440,10 @@ function configFromSpec(spec, settings, opts) {
   const delivery = spec.delivery ?? "search";
   if (!SPEC_DELIVERIES.includes(delivery))
     errors.push(`Delivery must be one of ${SPEC_DELIVERIES.join(", ")}.`);
-  const size = spec.chunk ? parseChunk(spec.chunk) : opts.size;
-  if (spec.chunk && !size)
+  const size2 = spec.chunk ? parseChunk(spec.chunk) : opts.size;
+  if (spec.chunk && !size2)
     errors.push(`Can't read the chunk size "${spec.chunk}". Use 15m, 1h, 1d or 1w.`);
-  if (!size)
+  if (!size2)
     errors.push("Give a chunk size such as 1h, or plan the run first to get a recommendation.");
   if (spec.newEngineSize && !ENGINE_SIZES.includes(spec.newEngineSize))
     errors.push(`Engine size must be one of ${ENGINE_SIZES.join(", ")}.`);
@@ -14099,8 +14478,8 @@ function configFromSpec(spec, settings, opts) {
     earliest,
     latest,
     ...spec.dataFirst !== void 0 && spec.dataFirst > earliest ? { dataFirst: spec.dataFirst } : {},
-    chunkSeconds: size.seconds,
-    chunkLabel: chunkLabel(size.amount, size.unit),
+    chunkSeconds: size2.seconds,
+    chunkLabel: chunkLabel(size2.amount, size2.unit),
     order: spec.order ?? "newest",
     concurrency: spec.concurrency ?? settings.defaultConcurrency,
     delivery: collecting ? "collect" : sends ? delivery : exportKind ? "export" : "search",
@@ -14218,6 +14597,8 @@ var VERIFY_SETTLE_MS = 10 * 6e4;
 var VERIFY_RETRY_MS = 6e4;
 var CHECK_TIMEOUT_MS = 15 * 6e4;
 var LOG_MAX = 200;
+var SPINUP_MS = 1e4;
+var MAX_RESTARTS = 2;
 var OBJECTS_KEY = "__objects";
 function log2(b, at, level, message) {
   b.log.push({ at, level, message });
@@ -14390,7 +14771,7 @@ async function waitCopies(b, d, now) {
     b.phase = "verify";
     b.verifyStartedAt = now;
     b.checks = [];
-    log2(b, now, "info", "Every copy finished. Checking that each holds what the source holds.");
+    log2(b, now, "info", b.copies.length ? "Every copy finished. Checking that each holds what the source holds." : "No copies to make. Counting the events in each dataset's window.");
     changed = true;
   }
   return changed;
@@ -14402,8 +14783,9 @@ async function verify(b, d, now) {
     if (!spend(d, targets.length + 2))
       return false;
     const checks = [];
-    for (const t of targets) {
-      const jobId = await d.api.createJob(checkQuery2(t, s.source.array), s.earliest, s.latest);
+    for (const t of targets.filter((x) => !x.variantOf)) {
+      const w = targetWindow(s, t);
+      const jobId = await d.api.createJob(checkQuery2(t, s.source.array), w.earliest, w.latest);
       checks.push({ key: t.key, jobId });
     }
     const listable = [s.source.datasetId, ...b.copies.filter((c) => c.dest === "lake" && !c.skipped).map((c) => c.datasetId)];
@@ -14451,13 +14833,14 @@ async function verify(b, d, now) {
   const graded = gradeChecks(b, b.checks.filter((c) => c.key !== OBJECTS_KEY));
   b.checks = [...graded.checks, ...b.checks.filter((c) => c.key === OBJECTS_KEY)];
   if (!graded.ok && !b.searchAnyway) {
-    if (now - (b.verifyStartedAt ?? now) < VERIFY_SETTLE_MS) {
+    const settling = graded.problems.length > (graded.empty?.length ?? 0);
+    if (settling && now - (b.verifyStartedAt ?? now) < VERIFY_SETTLE_MS) {
       log2(b, now, "info", `Counts don't match yet (${graded.problems.join(" ")}). Counting again in a minute: a copy can take a few minutes to settle.`);
       b.checks = [];
       b.nextAt = now + VERIFY_RETRY_MS;
       return true;
     }
-    const hold2 = `The copies don't hold what the source holds: ${graded.problems.join(" ")} Check the copy runs, or choose Search anyway.`;
+    const hold2 = settling ? `The copies don't hold what the source holds: ${graded.problems.join(" ")} Check the copy runs, or choose Search anyway.` : `Not every dataset has data to search: ${graded.problems.join(" ")} Pick another window or dataset, or choose Search anyway.`;
     if (b.hold !== hold2) {
       b.hold = hold2;
       log2(b, now, "warn", hold2);
@@ -14468,7 +14851,7 @@ async function verify(b, d, now) {
   if (!graded.ok)
     log2(b, now, "warn", `Searching anyway: ${graded.problems.join(" ")}`);
   else
-    log2(b, now, "info", "Every copy holds what the source holds. Starting the searches.");
+    log2(b, now, "info", b.copies.length ? "Every copy holds what the source holds. Starting the searches." : "Counted. Starting the searches, one at a time.");
   await readEnv(b, d);
   b.hold = void 0;
   b.phase = "search";
@@ -14494,6 +14877,19 @@ async function search2(b, d, now) {
     const st = (await d.api.jobStates([cur.jobId])).get(cur.jobId);
     const status = st?.status ?? await d.api.jobStatus(cur.jobId).catch(() => "unknown");
     if (!isTerminalJobStatus(status)) {
+      if (st?.provisioning) {
+        if (!cur.spinning) {
+          cur.spinning = true;
+          log2(b, now, "info", `${cur.test} on ${cur.target}: compute is spinning up. The search is started again once it has, so spin-up isn't timed.`);
+          return true;
+        }
+        if (now - (cur.submittedAt ?? now) <= timeoutMs + PROVISIONING_GRACE_MS)
+          return false;
+      } else if (cur.spinning && (cur.restarts ?? 0) < MAX_RESTARTS) {
+        await d.api.cancelJob(cur.jobId).catch(() => false);
+        restart(b, cur, now, "compute spun up");
+        return true;
+      }
       if (now - (cur.submittedAt ?? now) <= timeoutMs)
         return false;
       await d.api.cancelJob(cur.jobId).catch(() => false);
@@ -14517,6 +14913,10 @@ async function search2(b, d, now) {
       cur.totalMs = Math.max(0, cur.completedAt - cur.createdAt);
     if (cur.createdAt && cur.startedAt)
       cur.waitMs = Math.max(0, cur.startedAt - cur.createdAt);
+    if ((cur.spinning || (cur.waitMs ?? 0) > SPINUP_MS) && (cur.restarts ?? 0) < MAX_RESTARTS && (status === "completed" || cur.spinning)) {
+      restart(b, cur, now, cur.spinning ? "compute spun up" : `it waited ${Math.round((cur.waitMs ?? 0) / 1e3)} s to start`);
+      return true;
+    }
     if (status !== "completed") {
       cur.status = "failed";
       cur.error = await d.api.jobFailureReason(cur.jobId).catch(() => void 0) ?? `The search ${status}.`;
@@ -14567,6 +14967,14 @@ async function search2(b, d, now) {
     log2(b, now, "warn", `${next.test} on ${next.target}: ${next.error}`);
   }
   return true;
+}
+function restart(b, e, now, why) {
+  e.spinupMs = (e.spinupMs ?? 0) + Math.max(0, (e.startedAt ?? now) - (e.createdAt ?? e.submittedAt ?? now));
+  e.restarts = (e.restarts ?? 0) + 1;
+  log2(b, now, "info", `${e.test} on ${e.target}: stopped and started again (${why}); spin-up isn't counted.`);
+  for (const k of ["jobId", "submittedAt", "createdAt", "startedAt", "completedAt", "totalMs", "waitMs", "runMs", "spinning"])
+    delete e[k];
+  e.status = "pending";
 }
 async function driveBenchmarks(d, opts = {}) {
   const ids = opts.ids ?? await d.bench.activeIds();
