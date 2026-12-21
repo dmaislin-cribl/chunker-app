@@ -13788,6 +13788,11 @@ function otherLabel(o) {
   return o.from ? `${o.datasetId} (${o.from.runName ?? o.from.runId}, ${SIDE_LABEL[o.from.side]})` : o.datasetId;
 }
 function benchTargets(b) {
+  const names = b.spec.labels;
+  const built = builtTargets(b);
+  return names ? built.map((t) => names[t.key]?.trim() ? { ...t, label: names[t.key].trim() } : t) : built;
+}
+function builtTargets(b) {
   const base = baseTargets(b);
   const modes = b.spec.source.array ? b.spec.arrayModes ?? ["expand"] : ["expand"];
   if (!modes.includes("arrays"))
@@ -14779,6 +14784,10 @@ function applyCommand2(b, cmd, now) {
     retryFailed(b, now, cmd.by);
   } else if (cmd.kind === "timeout") {
     setTimeoutMinutes(b, now, cmd.minutes, cmd.by);
+  } else if (cmd.kind === "rename") {
+    renameBench(b, now, cmd, cmd.by);
+  } else if (cmd.kind === "addTests") {
+    addTests(b, now, cmd.tests, cmd.searches ?? [], cmd.by);
   }
 }
 var checkTimeoutMs = (b) => Math.max(CHECK_TIMEOUT_MS, b.spec.timeoutMinutes * 6e4);
@@ -14844,6 +14853,55 @@ function retryFailed(b, now, by) {
   log2(b, now, "info", `Running the ${failed.length} failed or timed-out ${failed.length === 1 ? "search" : "searches"} again${by ? ` (${by})` : ""}.`);
   return failed.length;
 }
+var MAX_BENCH_NAME = 120;
+var MAX_LABEL = 80;
+function renameBench(b, now, change, by) {
+  let changed = false;
+  const name = change.name?.trim().slice(0, MAX_BENCH_NAME);
+  if (name && name !== b.name) {
+    log2(b, now, "info", `Renamed${by ? ` by ${by}` : ""}: ${b.name} \u2192 ${name}.`);
+    b.name = name;
+    b.spec.name = name;
+    changed = true;
+  }
+  if (change.labels) {
+    const keys = new Set(builtTargets(b).map((t) => t.key));
+    const next = { ...b.spec.labels };
+    for (const [k, v] of Object.entries(change.labels)) {
+      if (!keys.has(k))
+        continue;
+      const clean = v.trim().slice(0, MAX_LABEL);
+      if (clean)
+        next[k] = clean;
+      else
+        delete next[k];
+    }
+    if (JSON.stringify(next) !== JSON.stringify(b.spec.labels ?? {})) {
+      if (Object.keys(next).length)
+        b.spec.labels = next;
+      else
+        delete b.spec.labels;
+      log2(b, now, "info", `Datasets renamed${by ? ` by ${by}` : ""}.`);
+      changed = true;
+    }
+  }
+  if (changed)
+    b.updatedAt = now;
+  return changed;
+}
+function addTests(b, now, tests, searches, by) {
+  const have = new Set(b.spec.tests);
+  const lib = searches.filter((l) => !have.has(libTestId(l.id)));
+  const ids = [.../* @__PURE__ */ new Set([...tests.filter((t) => !isLibTest(t)), ...lib.map((l) => libTestId(l.id))])].filter((t) => !have.has(t) && (isLibTest(t) || BENCH_TESTS.some((x) => x.id === t)));
+  if (!ids.length)
+    return 0;
+  b.spec.tests = [...b.spec.tests, ...ids];
+  if (lib.length)
+    b.spec.searches = [...(b.spec.searches ?? []).filter((x) => !lib.some((l) => l.id === x.id)), ...lib.map((l) => structuredClone(l))];
+  log2(b, now, "info", `Searches added${by ? ` by ${by}` : ""}: ${ids.map((t) => testOf(t, b.spec).title).join(", ")}.`);
+  b.updatedAt = now;
+  return canAddSearches(b) ? runMissing(b, now, by) : 0;
+}
 function rerun(b, now, repeats, by) {
   if (b.phase !== "done" && b.phase !== "stopped")
     return;
@@ -14893,6 +14951,8 @@ async function stepBenchmark(input, d) {
 }
 async function startCopies(b, d, now) {
   for (const c of b.copies) {
+    if (c.status === "completed" || c.skipped)
+      continue;
     if (!spend(d, 6))
       return true;
     const existing = await d.store.getRun(c.runId);
@@ -14963,7 +15023,8 @@ async function waitCopies(b, d, now) {
     b.hold = void 0;
     b.phase = "verify";
     b.verifyStartedAt = now;
-    b.checks = [];
+    if (!b.adding?.length)
+      b.checks = [];
     log2(b, now, "info", b.copies.length ? "Every copy finished. Checking that each holds what the source holds." : "No copies to make. Counting the events in each dataset's window.");
     changed = true;
   }
@@ -14972,6 +15033,16 @@ async function waitCopies(b, d, now) {
 async function verify(b, d, now) {
   const targets = benchTargets(b);
   const s = b.spec;
+  const uncounted = b.checks.length ? targets.filter((t) => !t.variantOf && !b.checks.some((c) => c.key === t.key)) : [];
+  if (uncounted.length) {
+    if (!spend(d, uncounted.length))
+      return false;
+    for (const t of uncounted) {
+      const w = targetWindow(s, t);
+      b.checks.push({ key: t.key, jobId: await d.api.createJob(checkQuery2(t, s.source.array), w.earliest, w.latest) });
+    }
+    return true;
+  }
   if (!b.checks.length) {
     if (!spend(d, targets.length + 2))
       return false;
@@ -15052,6 +15123,11 @@ async function verify(b, d, now) {
   b.phase = "search";
   if (!b.execs.length)
     b.execs = schedule(b);
+  else if (b.adding?.length) {
+    const keys = new Set(b.adding);
+    b.execs.push(...missingExecs(b).filter((e) => keys.has(e.target)));
+  }
+  delete b.adding;
   return true;
 }
 async function readEnv(b, d) {

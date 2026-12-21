@@ -13675,6 +13675,11 @@ function otherLabel(o) {
   return o.from ? `${o.datasetId} (${o.from.runName ?? o.from.runId}, ${SIDE_LABEL[o.from.side]})` : o.datasetId;
 }
 function benchTargets(b) {
+  const names = b.spec.labels;
+  const built = builtTargets(b);
+  return names ? built.map((t2) => names[t2.key]?.trim() ? { ...t2, label: names[t2.key].trim() } : t2) : built;
+}
+function builtTargets(b) {
   const base = baseTargets(b);
   const modes = b.spec.source.array ? b.spec.arrayModes ?? ["expand"] : ["expand"];
   if (!modes.includes("arrays"))
@@ -14004,6 +14009,7 @@ var BENCH_TESTS = [
 ];
 var libTestId = (id) => `lib:${id}`;
 var isLibTest = (id) => id.startsWith("lib:");
+var LIB_ID = /^[a-z0-9][a-z0-9_-]{0,47}$/;
 var LIB_TOKENS = [
   { token: "{{dataset}}", means: 'the dataset term, dataset="\u2026" (required, or start the search with |)' },
   { token: "{{n}}", means: "N, the rows to show" },
@@ -14018,6 +14024,7 @@ var LIB_TOKENS = [
   { token: "{{latest}}", means: "the window's end" }
 ];
 var LIB_TOKEN = /\{\{\s*([a-zA-Z.]+)(?::[a-z_]+)?\s*\}\}/g;
+var TIME_TOKENS = /* @__PURE__ */ new Set(["earliest", "latest"]);
 function libNeeds(query, fields) {
   const out = /* @__PURE__ */ new Set();
   for (const m of query.matchAll(LIB_TOKEN)) {
@@ -14026,6 +14033,25 @@ function libNeeds(query, fields) {
       out.add(t2.needs);
   }
   return [...out];
+}
+function validateLibSearch(s) {
+  const out = [];
+  if (!LIB_ID.test(s.id))
+    out.push("The id needs lowercase letters, digits, - or _ (up to 48).");
+  if (!s.title.trim())
+    out.push("Give the search a title.");
+  const q = s.query.trim();
+  if (!q)
+    out.push("Write the search.");
+  else if (!/\{\{\s*dataset\s*\}\}/.test(q) && !q.startsWith("|"))
+    out.push("Put {{dataset}} where the dataset goes, or start the search with | (the dataset is added in front).");
+  for (const m of q.matchAll(LIB_TOKEN)) {
+    if (!TIME_TOKENS.has(m[1]) && !LIB_TOKENS.some((x) => x.token === `{{${m[1]}}}`))
+      out.push(`Unknown token {{${m[1]}}}. Use one of: ${LIB_TOKENS.map((x) => x.token).join(" ")}.`);
+  }
+  if (/\|\s*(export|send)\b/i.test(q))
+    out.push("A benchmark search can't export or send: it only reads.");
+  return [...new Set(out)];
 }
 function fillLibQuery(query, c) {
   const missing = libNeeds(query, c.fields);
@@ -14775,6 +14801,95 @@ function retryFailed(b, now, by) {
   log2(b, now, "info", `Running the ${failed.length} failed or timed-out ${failed.length === 1 ? "search" : "searches"} again${by ? ` (${by})` : ""}.`);
   return failed.length;
 }
+var MAX_BENCH_NAME = 120;
+var MAX_LABEL = 80;
+function renameBench(b, now, change, by) {
+  let changed = false;
+  const name = change.name?.trim().slice(0, MAX_BENCH_NAME);
+  if (name && name !== b.name) {
+    log2(b, now, "info", `Renamed${by ? ` by ${by}` : ""}: ${b.name} \u2192 ${name}.`);
+    b.name = name;
+    b.spec.name = name;
+    changed = true;
+  }
+  if (change.labels) {
+    const keys = new Set(builtTargets(b).map((t2) => t2.key));
+    const next = { ...b.spec.labels };
+    for (const [k, v] of Object.entries(change.labels)) {
+      if (!keys.has(k))
+        continue;
+      const clean = v.trim().slice(0, MAX_LABEL);
+      if (clean)
+        next[k] = clean;
+      else
+        delete next[k];
+    }
+    if (JSON.stringify(next) !== JSON.stringify(b.spec.labels ?? {})) {
+      if (Object.keys(next).length)
+        b.spec.labels = next;
+      else
+        delete b.spec.labels;
+      log2(b, now, "info", `Datasets renamed${by ? ` by ${by}` : ""}.`);
+      changed = true;
+    }
+  }
+  if (changed)
+    b.updatedAt = now;
+  return changed;
+}
+function addTests(b, now, tests, searches, by) {
+  const have = new Set(b.spec.tests);
+  const lib = searches.filter((l) => !have.has(libTestId(l.id)));
+  const ids = [.../* @__PURE__ */ new Set([...tests.filter((t2) => !isLibTest(t2)), ...lib.map((l) => libTestId(l.id))])].filter((t2) => !have.has(t2) && (isLibTest(t2) || BENCH_TESTS.some((x) => x.id === t2)));
+  if (!ids.length)
+    return 0;
+  b.spec.tests = [...b.spec.tests, ...ids];
+  if (lib.length)
+    b.spec.searches = [...(b.spec.searches ?? []).filter((x) => !lib.some((l) => l.id === x.id)), ...lib.map((l) => structuredClone(l))];
+  log2(b, now, "info", `Searches added${by ? ` by ${by}` : ""}: ${ids.map((t2) => testOf(t2, b.spec).title).join(", ")}.`);
+  b.updatedAt = now;
+  return canAddSearches(b) ? runMissing(b, now, by) : 0;
+}
+function addDatasets(b, now, add, by) {
+  if (benchActive(b))
+    throw new Error(`"${b.name}" is still running: add datasets once it has finished, or stop it first.`);
+  const before = new Set(builtTargets(b).map((t2) => t2.key));
+  const s = b.spec;
+  const inUse = /* @__PURE__ */ new Set([s.source.datasetId, ...(s.others ?? []).map((o) => o.datasetId), ...b.copies.map((c) => c.datasetId)]);
+  const others = (add.others ?? []).filter((o, i, l) => o.datasetId && !inUse.has(o.datasetId) && l.findIndex((x) => x.datasetId === o.datasetId) === i);
+  const used = (s.others ?? []).map((o) => Number(o.key.replace(/^o/, "")) || 0);
+  let n3 = Math.max(0, ...used);
+  if (others.length)
+    s.others = [...s.others ?? [], ...others.map((o) => ({ ...o, key: otherKey(n3++) }))];
+  const dests = (add.dests ?? []).filter((x, i, l) => !s.dests.includes(x) && l.indexOf(x) === i);
+  if (dests.includes("lakehouse") && !(add.lakehouse?.engineId ?? s.lakehouse?.engineId))
+    throw new Error("A Lakehouse copy needs a Lakehouse engine.");
+  if (dests.includes("lake") && !(add.lake?.lakeId ?? s.lake?.lakeId))
+    throw new Error("A Lake copy needs a Lake.");
+  if (dests.length) {
+    s.dests = [...s.dests, ...dests];
+    if (dests.includes("lake") && !s.lake && add.lake)
+      s.lake = add.lake;
+    if (dests.includes("lakehouse") && add.lakehouse)
+      s.lakehouse = add.lakehouse;
+    const have = new Set(b.copies.map((c) => c.key));
+    b.copies.push(...benchCopies(b.id, s).filter((c) => !have.has(c.key)).map((c) => ({ ...c, status: "waiting" })));
+  }
+  const added = builtTargets(b).map((t2) => t2.key).filter((k) => !before.has(k));
+  if (!added.length)
+    return [];
+  b.adding = [.../* @__PURE__ */ new Set([...b.adding ?? [], ...added])];
+  const copying = b.copies.some((c) => c.status !== "completed" && !c.skipped);
+  b.phase = copying ? "copy" : "verify";
+  b.verifyStartedAt = now;
+  b.finishedAt = void 0;
+  b.nextAt = void 0;
+  b.hold = void 0;
+  const names = [...others.map((o) => o.datasetId), ...dests.map((x) => x === "lake" ? "a Cribl Lake copy" : "a Lakehouse copy")];
+  log2(b, now, "info", `Datasets added${by ? ` by ${by}` : ""}: ${names.join(", ")}. ${copying ? "The copies run first, then" : "Counting them, then"} every test runs on them over the same window.`);
+  b.updatedAt = now;
+  return added;
+}
 function rerun(b, now, repeats, by) {
   if (b.phase !== "done" && b.phase !== "stopped")
     return;
@@ -14786,6 +14901,36 @@ function rerun(b, now, repeats, by) {
   b.nextAt = void 0;
   log2(b, now, "info", `Running the searches again${by ? ` (${by})` : ""}: ${spec.repeats} more ${spec.repeats === 1 ? "round" : "rounds"}.`);
 }
+
+// shared/benchLibrary.ts
+var BENCH_LIB = "bench/lib/";
+var BenchLibrary = class {
+  constructor(kv) {
+    this.kv = kv;
+  }
+  async list() {
+    const keys = await this.kv.keys(BENCH_LIB);
+    const out = [];
+    for (const k of keys) {
+      const v = await this.kv.get(k).catch(() => void 0);
+      if (v && typeof v.query === "string")
+        out.push(v);
+    }
+    return out.sort((a, z) => a.title.localeCompare(z.title));
+  }
+  get(id) {
+    return this.kv.get(`${BENCH_LIB}${id}`);
+  }
+  async save(s) {
+    const problems = validateLibSearch(s);
+    if (problems.length)
+      throw new Error(problems.join(" "));
+    await this.kv.put(`${BENCH_LIB}${s.id}`, s);
+  }
+  delete(id) {
+    return this.kv.delete(`${BENCH_LIB}${id}`);
+  }
+};
 
 // shared/agent/tools/bench.ts
 var store = (ctx) => new BenchStore(ctx.store.kv);
@@ -14936,9 +15081,9 @@ var BENCH_TOOLS = [
   {
     name: "benchmark_change",
     title: "Change a benchmark",
-    description: "start {planId}: new chunker_bench_* datasets (7 days); stop, search_anyway (past a failed check), run_again {repeats}: same copies; run_missing: fill cells not run; rerun_failed; timeout {minutes}: per search and count (recounts a count that timed out).",
+    description: "start {planId}: new chunker_bench_* datasets (7 days); stop, search_anyway (past a failed check), run_again {repeats}: same copies; run_missing: fill cells not run; rerun_failed; timeout {minutes}: per search and count (recounts a count that timed out); rename {name?, labels: {targetKey or current name: new name}}; add_searches {tests}: built-in ids or lib:<id>, run on every dataset; add_datasets {others?, dests?, engine?} (finished only): new columns, only they are counted and searched.",
     readOnly: false,
-    inputSchema: { type: "object", required: ["action"], properties: { action: { type: "string", enum: ["start", "stop", "search_anyway", "run_again", "run_missing", "rerun_failed", "timeout"] }, planId: { type: "string" }, id: { type: "string" }, repeats: { type: "integer" }, minutes: { type: "integer" } } },
+    inputSchema: { type: "object", required: ["action"], properties: { action: { type: "string", enum: ["start", "stop", "search_anyway", "run_again", "run_missing", "rerun_failed", "timeout", "rename", "add_searches", "add_datasets"] }, planId: { type: "string" }, id: { type: "string" }, repeats: { type: "integer" }, minutes: { type: "integer" }, name: { type: "string" }, labels: { type: "object" }, tests: { type: "array", items: { type: "string" } }, others: { type: "array", items: { type: "string" } }, dests: { type: "array", items: { type: "string", enum: ["lake", "lakehouse"] } }, engine: { type: "string" } } },
     async run(ctx, a, { confirm }) {
       const s = store(ctx);
       const now = nowMs(ctx);
@@ -15018,7 +15163,88 @@ var BENCH_TOOLS = [
         ctx.wake?.("backend");
         return { status: "ok", result: { benchmarkId: b.id, minutes: m, recount } };
       }
-      return fail2("action must be start, stop, search_anyway, run_again, run_missing, rerun_failed or timeout.");
+      if (a.action === "rename") {
+        const targets = benchTargets(b);
+        const labels = {};
+        const given = a.labels && typeof a.labels === "object" ? a.labels : {};
+        for (const [k, v] of Object.entries(given)) {
+          const t2 = targets.find((x) => x.key === k || x.label === k || x.datasetId === k);
+          if (!t2)
+            return fail2(`No dataset "${k}" in "${b.name}": use a key or name from benchmarks get.`);
+          labels[t2.key] = String(v ?? "");
+        }
+        const name = str3(a.name);
+        if (!name && !Object.keys(labels).length)
+          return fail2("rename needs name or labels.");
+        const next = structuredClone(b);
+        if (!renameBench(next, now, { ...name ? { name } : {}, labels }, ctx.user))
+          return fail2("Those are already the names.");
+        if (!confirm)
+          return confirmFirst([...name ? [`Rename "${b.name}" to "${next.name}".`] : [], ...Object.keys(labels).map((k) => `${targets.find((t2) => t2.key === k).label} \u2192 ${benchTargets(next).find((t2) => t2.key === k).label}`), "Only the names in the report and exports change; the datasets keep their ids."]);
+        if (benchActive(b))
+          await s.queueCommand(b.id, { kind: "rename", at: now, ...ctx.user ? { by: ctx.user } : {}, ...name ? { name } : {}, labels });
+        else
+          await s.save(next);
+        return { status: "ok", result: { benchmarkId: b.id, name: next.name, datasets: benchTargets(next).map((t2) => ({ key: t2.key, name: t2.label })) } };
+      }
+      if (a.action === "add_searches") {
+        const ids = Array.isArray(a.tests) ? a.tests.map(String) : [];
+        const lib = ids.some(isLibTest) ? await new BenchLibrary(ctx.store.kv).list() : [];
+        const searches = lib.filter((l) => ids.includes(libTestId(l.id)));
+        const builtins = availableTests(b.spec.source.array, b.spec.fields, b.spec.custom).filter((t2) => ids.includes(t2.id) && !b.spec.tests.includes(t2.id));
+        const unknown = ids.filter((t2) => !builtins.some((x) => x.id === t2) && !searches.some((l) => libTestId(l.id) === t2) && !b.spec.tests.includes(t2));
+        if (unknown.length)
+          return fail2(`Can't add ${unknown.join(", ")}: not a built-in search this benchmark's fields allow, nor a Search library search.`);
+        if (!builtins.length && !searches.length)
+          return fail2(`"${b.name}" already runs those searches.`);
+        const per = benchTargets(b).length;
+        if (!confirm)
+          return confirmFirst([`Add ${[...builtins.map((t2) => t2.title), ...searches.map((l) => l.title)].join(", ")} to "${b.name}": each runs once on its ${per} datasets over the same window (${(builtins.length + searches.length) * per} searches, one at a time).`, "It only reads."]);
+        if (benchActive(b))
+          await s.queueCommand(b.id, { kind: "addTests", at: now, ...ctx.user ? { by: ctx.user } : {}, tests: builtins.map((t2) => t2.id), ...searches.length ? { searches } : {} });
+        else {
+          const next = structuredClone(b);
+          addTests(next, now, builtins.map((t2) => t2.id), searches, ctx.user);
+          await s.save(next);
+        }
+        ctx.wake?.("backend");
+        return { status: "ok", result: { benchmarkId: b.id, added: [...builtins.map((t2) => t2.id), ...searches.map((l) => libTestId(l.id))] } };
+      }
+      if (a.action === "add_datasets") {
+        if (benchActive(b))
+          return fail2(`"${b.name}" is still running: add datasets once it has finished, or stop it first.`);
+        const ids = Array.isArray(a.others) ? a.others.map(String) : [];
+        const dests = (Array.isArray(a.dests) ? a.dests.map(String) : []).filter((x) => x === "lake" || x === "lakehouse");
+        const all = ids.length ? await ctx.api.searchDatasets().catch(() => []) : [];
+        const missing = ids.filter((x) => !all.some((d) => d.id === x));
+        if (missing.length)
+          return fail2(`No Search dataset ${missing.join(", ")}. Call list_datasets.`);
+        let engine = str3(a.engine) ?? b.spec.lakehouse?.engineId;
+        if (dests.includes("lakehouse") && !engine)
+          engine = (await ctx.api.listEngines().catch(() => [])).find((e) => !e.deleting && e.status === "ready")?.id;
+        const others = [];
+        for (const id of ids) {
+          const d = all.find((x) => x.id === id);
+          const l = b.spec.source.array ? await inspectSource(ctx.api, id, b.spec.earliest, b.spec.latest).catch(() => void 0) : void 0;
+          others.push({ key: "", datasetId: id, kind: datasetKind(d), type: d.type, ...l?.array && l.array.field === b.spec.source.array?.field ? { hasArray: true } : {} });
+        }
+        const next = structuredClone(b);
+        const { lakeId } = await ctx.store.settings();
+        let added;
+        try {
+          added = addDatasets(next, now, { others, dests, ...dests.includes("lake") ? { lake: b.spec.lake ?? { lakeId, format: "json", searchVersion: "v2" } } : {}, ...engine ? { lakehouse: { engineId: engine } } : {} }, ctx.user);
+        } catch (e) {
+          return fail2(errMsg(e));
+        }
+        if (!added.length)
+          return fail2(`Nothing new: "${b.name}" already has those datasets.`);
+        if (!confirm)
+          return confirmFirst([`Add to "${b.name}": ${[...ids, ...dests.map((x) => x === "lake" ? `a new Cribl Lake copy of ${b.spec.source.datasetId}` : `a new Lakehouse copy of ${b.spec.source.datasetId} (engine ${engine})`)].join(", ")}.`, `${dests.length ? "The copies are new chunker_bench_* datasets kept 7 days. " : ""}Only the new datasets are counted, then every test runs on them over the same window; the report keeps its times.`]);
+        await s.save(next);
+        ctx.wake?.("backend");
+        return { status: "ok", result: { benchmarkId: b.id, added: benchTargets(next).filter((t2) => added.includes(t2.key)).map((t2) => ({ key: t2.key, name: t2.label, dataset: t2.datasetId })) } };
+      }
+      return fail2("action must be start, stop, search_anyway, run_again, run_missing, rerun_failed, timeout, rename, add_searches or add_datasets.");
     }
   }
 ];
