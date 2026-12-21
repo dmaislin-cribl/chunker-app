@@ -13647,6 +13647,8 @@ var WRITE_TOOLS = [
 var BENCH_PREFIX = "chunker_bench_";
 var BENCH_MAX_DATASETS = 8;
 var otherKey = (i) => `o${i + 1}`;
+var MAX_TIMEOUT_MINUTES = 240;
+var COUNT_UNFINISHED = "The count search did not finish.";
 var arraysKey = (key) => `${key}_arr`;
 function newBenchId(now = Date.now()) {
   return `b${now.toString(36)}${Math.random().toString(36).slice(2, 5)}`;
@@ -14000,7 +14002,91 @@ var BENCH_TESTS = [
     query: (c) => `${ds3(c)} ${(c.custom ?? "").trim().replace(/^\|?\s*/, "| ")}`
   }
 ];
-var testOf = (id) => BENCH_TESTS.find((t2) => t2.id === id);
+var libTestId = (id) => `lib:${id}`;
+var isLibTest = (id) => id.startsWith("lib:");
+var LIB_TOKENS = [
+  { token: "{{dataset}}", means: 'the dataset term, dataset="\u2026" (required, or start the search with |)' },
+  { token: "{{n}}", means: "N, the rows to show" },
+  { token: "{{span}}", means: "a time bin that gives about 60 points over the window" },
+  { token: "{{groupBy}}", means: "the Count by field", needs: "groupBy" },
+  { token: "{{timeBy}}", means: "the Events over time split field", needs: "timeBy" },
+  { token: "{{needle.field}}", means: "the high-cardinality field", needs: "needle" },
+  { token: "{{needle.value}}", means: "the value to find, quoted", needs: "needle" },
+  { token: "{{filter.field}}", means: "the Filter on field", needs: "filter" },
+  { token: "{{filter.value}}", means: "the value it equals, quoted", needs: "filter" },
+  { token: "{{earliest}}", means: "the window's start (filled by Cribl, as in any Chunker search)" },
+  { token: "{{latest}}", means: "the window's end" }
+];
+var LIB_TOKEN = /\{\{\s*([a-zA-Z.]+)(?::[a-z_]+)?\s*\}\}/g;
+function libNeeds(query, fields) {
+  const out = /* @__PURE__ */ new Set();
+  for (const m of query.matchAll(LIB_TOKEN)) {
+    const t2 = LIB_TOKENS.find((x) => x.token === `{{${m[1]}}}`);
+    if (t2?.needs && fields[t2.needs] === void 0)
+      out.add(t2.needs);
+  }
+  return [...out];
+}
+function fillLibQuery(query, c) {
+  const missing = libNeeds(query, c.fields);
+  if (missing.length)
+    throw new Error(`Needs ${missing.join(", ")} chosen under Fields the searches use.`);
+  const f = c.fields;
+  const filled = query.trim().replace(LIB_TOKEN, (all, name) => {
+    switch (name) {
+      case "dataset":
+        return ds3(c);
+      case "n":
+        return String(c.n);
+      case "span":
+        return timechartSpan(c.seconds);
+      case "groupBy":
+        return ref(f.groupBy);
+      case "timeBy":
+        return ref(f.timeBy ?? f.groupBy);
+      case "needle.field":
+        return ref(f.needle.field);
+      case "needle.value":
+        return kqlValue(f.needle);
+      case "filter.field":
+        return ref(f.filter.field);
+      case "filter.value":
+        return kqlValue(f.filter);
+      default:
+        return all;
+    }
+  });
+  return filled.startsWith("|") ? `${ds3(c)} ${filled}` : filled;
+}
+function libTest(l) {
+  return {
+    id: libTestId(l.id),
+    title: l.title,
+    what: l.what?.trim() || "A search from your library.",
+    why: "Your own search, run as written on every dataset (same window, one at a time).",
+    compare: l.compare ? "stored" : "none",
+    library: l,
+    query: (c) => fillLibQuery(l.query, c)
+  };
+}
+function testOf(id, spec) {
+  const builtin = BENCH_TESTS.find((t2) => t2.id === id);
+  if (builtin)
+    return builtin;
+  const l = isLibTest(id) ? spec?.searches?.find((x) => libTestId(x.id) === id) : void 0;
+  if (l)
+    return libTest(l);
+  return {
+    id,
+    title: id.replace(/^lib:/, ""),
+    what: "A library search this benchmark no longer holds.",
+    why: "",
+    compare: "none",
+    query: () => {
+      throw new Error(`The search ${id} isn't in this benchmark.`);
+    }
+  };
+}
 function availableTests(array, fields, custom) {
   return BENCH_TESTS.filter((t2) => (!t2.arrayOnly || !!array) && (t2.needs ?? []).every((k) => fields[k] !== void 0 && (!Array.isArray(fields[k]) || fields[k].length > 0)) && (t2.id !== "custom" || !!custom?.trim()));
 }
@@ -14012,12 +14098,61 @@ function testWindow(id, earliest, latest) {
     return { earliest, latest };
   return { earliest: Math.floor(latest - Math.max(60, (latest - earliest) / 10)), latest };
 }
-function runsOn(test, t2) {
+function benchQuery(b, test, targetKey) {
+  const t2 = benchTargets(b).find((x) => x.key === targetKey);
+  if (!t2)
+    throw new Error(`No dataset ${targetKey} in this benchmark.`);
+  const s = b.spec;
+  const w = targetWindow(s, t2);
+  const def = testOf(test, b.spec);
+  const c = { dataset: t2.datasetId, stored: t2.stored, array: s.source.array, fields: s.fields, n: s.n, seconds: w.latest - w.earliest, custom: s.custom, ...t2.arrays ? { arrays: true } : {} };
+  if (t2.arrays && def.records && def.arrayQuery)
+    return def.arrayQuery(c);
+  return def.query(c);
+}
+function runsOn(test, t2, spec) {
   if (!t2.arrays)
     return true;
-  const def = testOf(test);
+  const def = testOf(test, spec);
   return def.records ? !!def.arrayQuery : !t2.variantOf;
 }
+function sameSearchAs(test, t2, spec) {
+  if (!t2.arrays || !t2.variantOf)
+    return void 0;
+  const def = testOf(test, spec);
+  return def.records && def.arrayQuery ? void 0 : t2.variantOf;
+}
+function canAsk(b, test, key) {
+  try {
+    return !!benchQuery(b, test, key);
+  } catch {
+    return false;
+  }
+}
+function missingExecs(b) {
+  const s = b.spec;
+  const have = new Set(b.execs.map((e) => `${e.test}\0${e.target}`));
+  const seen = [...new Set(b.execs.map((e) => e.round))].sort((x, y) => x - y);
+  const rounds = (seen.length ? seen : [0]).slice(0, Math.max(1, s.repeats));
+  const out = [];
+  const targets = benchTargets(b);
+  for (const r of rounds) {
+    for (const test of s.tests) {
+      for (const t2 of targets) {
+        if (have.has(`${test}\0${t2.key}`) || !canAsk(b, test, t2.key))
+          continue;
+        const tw = targetWindow(s, t2);
+        const w = testWindow(test, tw.earliest, tw.latest);
+        out.push({ test, target: t2.key, round: r, earliest: w.earliest, latest: w.latest, status: "pending" });
+      }
+    }
+  }
+  return out;
+}
+function missingCount(b) {
+  return missingExecs(b).length + (b.phase === "stopped" ? b.execs.filter((e) => e.status === "pending" || e.status === "running").length : 0);
+}
+var failedCount = (b) => b.execs.filter((e) => e.status === "failed" || e.status === "timeout").length;
 function checkQuery2(t2, array) {
   const base = `dataset=${kqlString(t2.datasetId)}`;
   if (t2.stored === "whole" && array) {
@@ -14052,7 +14187,7 @@ function schedule(b, fromRound = 0) {
     for (const test of s.tests) {
       const k = r % targets.length;
       for (const t2 of [...targets.slice(k), ...targets.slice(0, k)]) {
-        if (!runsOn(test, t2))
+        if (!runsOn(test, t2, s))
           continue;
         const tw = targetWindow(s, t2);
         const w = testWindow(test, tw.earliest, tw.latest);
@@ -14065,7 +14200,7 @@ function schedule(b, fromRound = 0) {
 function answersAgree(b) {
   const targets = benchTargets(b);
   return b.spec.tests.flatMap((test) => {
-    const t2 = testOf(test);
+    const t2 = testOf(test, b.spec);
     if (t2.compare === "none")
       return [];
     const latest = /* @__PURE__ */ new Map();
@@ -14114,9 +14249,10 @@ function testRows(b) {
   const targets = benchTargets(b);
   return b.spec.tests.map((test) => {
     const cells = targets.map((t2) => {
-      if (!runsOn(test, t2))
-        return { target: t2.key, done: 0, failed: 0, na: true };
       const xs = b.execs.filter((e) => e.test === test && e.target === t2.key);
+      if (!xs.length)
+        return { target: t2.key, done: 0, failed: 0, na: true, ...canAsk(b, test, t2.key) ? { missing: true } : {} };
+      const same = sameSearchAs(test, t2, b.spec);
       const spun = xs.filter((e) => e.spinupMs !== void 0);
       const done = xs.filter((e) => e.status === "done" && e.runMs !== void 0);
       const runs = done.map((e) => e.runMs);
@@ -14134,6 +14270,7 @@ function testRows(b) {
         events: median2(done.filter((e) => e.events !== void 0).map((e) => e.events)),
         done: done.length,
         failed: failed.length,
+        ...same ? { sameAs: same } : {},
         ...spun.length ? { spinupMs: median2(spun.map((e) => e.spinupMs)), restarts: spun.reduce((a, e) => a + (e.restarts ?? 0), 0) } : {},
         ...failed[0]?.error ? { error: failed[0].error } : failed[0] ? { error: failed[0].status === "timeout" ? "Timed out" : "Failed" } : {}
       };
@@ -14255,8 +14392,8 @@ function validateSpec(s, nowSec = Date.now() / 1e3) {
     out.push("Repeats must be from 1 to 10.");
   if (!(s.n >= 1 && s.n <= 1e4))
     out.push("N must be from 1 to 10,000.");
-  if (!(s.timeoutMinutes >= 1 && s.timeoutMinutes <= 60))
-    out.push("The timeout per search must be from 1 to 60 minutes.");
+  if (!(s.timeoutMinutes >= 1 && s.timeoutMinutes <= MAX_TIMEOUT_MINUTES))
+    out.push(`The timeout per search must be from 1 to ${MAX_TIMEOUT_MINUTES} minutes.`);
   if (s.tests.includes("custom") && !s.custom?.trim())
     out.push("Write your own search, or untick it.");
   if (s.custom && /\b(export|send|collect)\b/i.test(s.custom))
@@ -14277,6 +14414,7 @@ function specWarnings(s, nowSec = Date.now() / 1e3) {
     out.push("Unrolling whole events at search time can run out of memory over long windows (it did on CloudTrail live). A failed search is recorded as failed, never as a time.");
   return out;
 }
+var SAMPLE_CAVEAT = "Sample report: the numbers are illustrative, modelled on a typical run of these searches, not measured in your workspace. Start a benchmark to measure your own data.";
 function targetKind(t2) {
   const base = t2.role === "source" ? "Baseline" : t2.role === "other" ? t2.from ? `Run ${t2.from.side}` : "Dataset" : `Copy (${DEST_LABEL[t2.role]})`;
   return t2.arrays ? `${base}, Records as arrays` : t2.stored === "whole" ? `${base}, mv-expand` : t2.stored === "split" ? `${base}, one event per record` : base;
@@ -14285,7 +14423,7 @@ function scorecard(b, rows = testRows(b), res = targetResults(b, rows)) {
   const targets = benchTargets(b);
   const columns = targets.map((t2) => ({ key: t2.key, label: t2.label, datasetId: t2.datasetId, kind: targetKind(t2) }));
   const outRows = rows.map((r) => {
-    const def = testOf(r.test);
+    const def = testOf(r.test, b.spec);
     return {
       test: r.test,
       title: def.title,
@@ -14293,13 +14431,15 @@ function scorecard(b, rows = testRows(b), res = targetResults(b, rows)) {
       cells: targets.map((t2) => {
         const c = r.cells.find((x) => x.target === t2.key);
         if (!c || c.na)
-          return { target: t2.key, text: "not asked", na: true };
+          return c?.missing ? { target: t2.key, text: "not run yet", na: true, missing: true } : { target: t2.key, text: "not asked", na: true };
+        const note = c.sameAs ? `same search as ${label(targets, c.sameAs)}` : void 0;
         if (c.runMs === void 0)
           return c.failed ? { target: t2.key, text: c.error && c.error.length < 40 ? c.error : "failed", failed: true } : { target: t2.key, text: "\u2014" };
         return {
           target: t2.key,
           text: fmtMs(c.runMs),
           ms: c.runMs,
+          ...note ? { note } : {},
           ...t2.key !== "source" && c.speedup !== void 0 ? { sub: speedWords(c.speedup) } : t2.key === "source" ? { sub: "baseline" } : {},
           ...r.fastest === t2.key && r.cells.filter((x) => x.runMs !== void 0).length > 1 ? { best: true } : {}
         };
@@ -14377,6 +14517,7 @@ function reportModel(b, fmtTime = (s) => new Date(s * 1e3).toISOString().slice(0
     if (r.target.key !== best?.target.key)
       executive.push(`${r.target.label}: ${speedWords(r.speedup)} than ${baseWord}.`);
   const caveats = [
+    ...b.sample ? [SAMPLE_CAVEAT] : [],
     `One window, ${s.repeats === 1 ? "one round" : `${s.repeats} rounds`}: results depend on the data, the window and what else Cribl was running. Run the searches again to add rounds.`
   ];
   if (others.length)
@@ -14390,7 +14531,7 @@ function reportModel(b, fmtTime = (s) => new Date(s * 1e3).toISOString().slice(0
     caveats.push(`${emptyOthers.map((o) => otherLabel(o)).join(", ")} held no events in the window, so ${emptyOthers.length === 1 ? "its times are" : "their times are"} for searching nothing: don't read ${emptyOthers.length === 1 ? "it" : "them"} as faster.`);
   const disagree = agree.filter((a) => !a.agree);
   if (disagree.length)
-    caveats.push(`Answers differed for ${disagree.map((a) => testOf(a.test).title).join(", ")}: see the Expert level.`);
+    caveats.push(`Answers differed for ${disagree.map((a) => testOf(a.test, s).title).join(", ")}: see the Expert level.`);
   const busy = b.execs.filter((e) => (e.others ?? 0) > 0).length;
   if (busy)
     caveats.push(`${busy} of the searches ran while other searches were running in Cribl Search; times can be higher for those.`);
@@ -14429,7 +14570,7 @@ function reportModel(b, fmtTime = (s) => new Date(s * 1e3).toISOString().slice(0
     caveats,
     targets: res,
     tests: rows.map((row) => {
-      const t2 = testOf(row.test);
+      const t2 = testOf(row.test, s);
       return { test: t2, row, sentence: testSentence(row, targets), agree: agree.find((a) => a.test === row.test) };
     }),
     copies: copyRows,
@@ -14590,6 +14731,50 @@ function log2(b, at, level, message) {
   if (b.log.length > LOG_MAX)
     b.log.splice(0, b.log.length - LOG_MAX);
 }
+var canAddSearches = (b) => b.phase === "search" || (b.phase === "done" || b.phase === "stopped") && b.execs.length > 0;
+function reopen(b) {
+  if (b.phase === "search")
+    return;
+  b.phase = "search";
+  b.finishedAt = void 0;
+  b.nextAt = void 0;
+}
+function runMissing(b, now, by, only) {
+  if (!canAddSearches(b))
+    return 0;
+  const add = missingExecs(b).filter((e) => !only || e.test === only.test && e.target === only.target);
+  if (!only) {
+    for (const e of b.execs)
+      if (e.status === "running" && b.phase === "stopped") {
+        e.status = "pending";
+        delete e.jobId;
+        delete e.submittedAt;
+      }
+  }
+  const waiting = only ? 0 : b.execs.filter((e) => e.status === "pending").length;
+  if (!add.length && !waiting)
+    return 0;
+  b.execs.push(...add);
+  reopen(b);
+  log2(b, now, "info", `Running what wasn't run${by ? ` (${by})` : ""}: ${add.length} ${add.length === 1 ? "search" : "searches"} for empty cells${waiting ? `, and ${waiting} still waiting` : ""}.`);
+  return add.length + waiting;
+}
+function retryFailed(b, now, by) {
+  if (!canAddSearches(b))
+    return 0;
+  const failed = b.execs.filter((e) => e.status === "failed" || e.status === "timeout");
+  if (!failed.length)
+    return 0;
+  for (const e of failed) {
+    const keep = { test: e.test, target: e.target, round: e.round, earliest: e.earliest, latest: e.latest, status: "pending" };
+    for (const k of Object.keys(e))
+      delete e[k];
+    Object.assign(e, keep);
+  }
+  reopen(b);
+  log2(b, now, "info", `Running the ${failed.length} failed or timed-out ${failed.length === 1 ? "search" : "searches"} again${by ? ` (${by})` : ""}.`);
+  return failed.length;
+}
 function rerun(b, now, repeats, by) {
   if (b.phase !== "done" && b.phase !== "stopped")
     return;
@@ -14739,7 +14924,7 @@ var BENCH_TOOLS = [
           ...spec.arrayModes ? { arrayModes: spec.arrayModes } : {},
           ...dests.length ? { shapes: spec.shapes, dests, engine: spec.lakehouse?.engineId } : { copies: "none" },
           fields: spec.fields,
-          tests: spec.tests.map((t2) => `${t2}: ${testOf(t2).title}`),
+          tests: spec.tests.map((t2) => `${t2}: ${testOf(t2, spec).title}`),
           otherTests: availableTests(look.array, look.fields).filter((t2) => !spec.tests.includes(t2.id) && t2.id !== "custom").map((t2) => `${t2.id}: ${t2.title}`),
           searches: schedule(newBenchmark(spec, 0)).length,
           warnings: specWarnings(spec, nowSec),
@@ -14751,9 +14936,9 @@ var BENCH_TOOLS = [
   {
     name: "benchmark_change",
     title: "Change a benchmark",
-    description: "start {planId}: new chunker_bench_* datasets (7 days); stop, search_anyway (past a failed check), run_again {repeats}: same copies.",
+    description: "start {planId}: new chunker_bench_* datasets (7 days); stop, search_anyway (past a failed check), run_again {repeats}: same copies; run_missing: fill cells not run; rerun_failed; timeout {minutes}: per search and count (recounts a count that timed out).",
     readOnly: false,
-    inputSchema: { type: "object", required: ["action"], properties: { action: { type: "string", enum: ["start", "stop", "search_anyway", "run_again"] }, planId: { type: "string" }, id: { type: "string" }, repeats: { type: "integer" } } },
+    inputSchema: { type: "object", required: ["action"], properties: { action: { type: "string", enum: ["start", "stop", "search_anyway", "run_again", "run_missing", "rerun_failed", "timeout"] }, planId: { type: "string" }, id: { type: "string" }, repeats: { type: "integer" }, minutes: { type: "integer" } } },
     async run(ctx, a, { confirm }) {
       const s = store(ctx);
       const now = nowMs(ctx);
@@ -14797,7 +14982,43 @@ var BENCH_TOOLS = [
         ctx.wake?.("backend");
         return { status: "ok", result: { benchmarkId: b.id, rounds: repeats } };
       }
-      return fail2("action must be start, stop, search_anyway or run_again.");
+      if (a.action === "run_missing" || a.action === "rerun_failed") {
+        const miss = a.action === "run_missing";
+        const n3 = miss ? missingCount(b) : failedCount(b);
+        if (!n3)
+          return fail2(miss ? `Every cell of "${b.name}" already has a search.` : `No search of "${b.name}" failed.`);
+        if (!b.execs.length || b.hold)
+          return fail2(`"${b.name}" hasn't started its searches yet.`);
+        if (!confirm)
+          return confirmFirst([miss ? `Run the ${n3} searches of "${b.name}" with no time yet, one at a time, and add them to its report.` : `Run the ${n3} failed or timed-out searches of "${b.name}" again.`, "It only reads."]);
+        if (benchActive(b))
+          await s.queueCommand(b.id, { kind: miss ? "runMissing" : "retryFailed", at: now, ...ctx.user ? { by: ctx.user } : {} });
+        else {
+          const next = structuredClone(b);
+          if (miss)
+            runMissing(next, now, ctx.user);
+          else
+            retryFailed(next, now, ctx.user);
+          next.updatedAt = now;
+          await s.save(next);
+        }
+        ctx.wake?.("backend");
+        return { status: "ok", result: { benchmarkId: b.id, searches: n3 } };
+      }
+      if (a.action === "timeout") {
+        const m = typeof a.minutes === "number" ? Math.round(a.minutes) : NaN;
+        if (!(m >= 1 && m <= MAX_TIMEOUT_MINUTES))
+          return fail2(`minutes must be from 1 to ${MAX_TIMEOUT_MINUTES}.`);
+        if (!benchActive(b))
+          return fail2(`"${b.name}" is ${PHASE_TEXT[b.phase].toLowerCase()}.`);
+        const recount = b.phase === "verify" && b.checks.some((c) => c.error === COUNT_UNFINISHED);
+        if (!confirm)
+          return confirmFirst([`Let each search and count of "${b.name}" run up to ${m} minutes (now ${b.spec.timeoutMinutes}).${recount ? " It counts again first." : ""}`]);
+        await s.queueCommand(b.id, { kind: "timeout", minutes: m, at: now, ...ctx.user ? { by: ctx.user } : {} });
+        ctx.wake?.("backend");
+        return { status: "ok", result: { benchmarkId: b.id, minutes: m, recount } };
+      }
+      return fail2("action must be start, stop, search_anyway, run_again, run_missing, rerun_failed or timeout.");
     }
   }
 ];

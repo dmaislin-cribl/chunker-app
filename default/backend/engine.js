@@ -13775,6 +13775,8 @@ async function fireCopy(store, s, at, prev, opts, out) {
 }
 
 // shared/benchmark.ts
+var MAX_TIMEOUT_MINUTES = 240;
+var COUNT_UNFINISHED = "The count search did not finish.";
 var arraysKey = (key) => `${key}_arr`;
 var DEST_LABEL = { lake: "Cribl Lake", lakehouse: "Lakehouse" };
 var SHAPE_LABEL = { whole: "whole events", split: "one event per record" };
@@ -14015,7 +14017,91 @@ var BENCH_TESTS = [
     query: (c) => `${ds3(c)} ${(c.custom ?? "").trim().replace(/^\|?\s*/, "| ")}`
   }
 ];
-var testOf = (id) => BENCH_TESTS.find((t) => t.id === id);
+var libTestId = (id) => `lib:${id}`;
+var isLibTest = (id) => id.startsWith("lib:");
+var LIB_TOKENS = [
+  { token: "{{dataset}}", means: 'the dataset term, dataset="\u2026" (required, or start the search with |)' },
+  { token: "{{n}}", means: "N, the rows to show" },
+  { token: "{{span}}", means: "a time bin that gives about 60 points over the window" },
+  { token: "{{groupBy}}", means: "the Count by field", needs: "groupBy" },
+  { token: "{{timeBy}}", means: "the Events over time split field", needs: "timeBy" },
+  { token: "{{needle.field}}", means: "the high-cardinality field", needs: "needle" },
+  { token: "{{needle.value}}", means: "the value to find, quoted", needs: "needle" },
+  { token: "{{filter.field}}", means: "the Filter on field", needs: "filter" },
+  { token: "{{filter.value}}", means: "the value it equals, quoted", needs: "filter" },
+  { token: "{{earliest}}", means: "the window's start (filled by Cribl, as in any Chunker search)" },
+  { token: "{{latest}}", means: "the window's end" }
+];
+var LIB_TOKEN = /\{\{\s*([a-zA-Z.]+)(?::[a-z_]+)?\s*\}\}/g;
+function libNeeds(query, fields) {
+  const out = /* @__PURE__ */ new Set();
+  for (const m of query.matchAll(LIB_TOKEN)) {
+    const t = LIB_TOKENS.find((x) => x.token === `{{${m[1]}}}`);
+    if (t?.needs && fields[t.needs] === void 0)
+      out.add(t.needs);
+  }
+  return [...out];
+}
+function fillLibQuery(query, c) {
+  const missing = libNeeds(query, c.fields);
+  if (missing.length)
+    throw new Error(`Needs ${missing.join(", ")} chosen under Fields the searches use.`);
+  const f = c.fields;
+  const filled = query.trim().replace(LIB_TOKEN, (all, name) => {
+    switch (name) {
+      case "dataset":
+        return ds3(c);
+      case "n":
+        return String(c.n);
+      case "span":
+        return timechartSpan(c.seconds);
+      case "groupBy":
+        return ref(f.groupBy);
+      case "timeBy":
+        return ref(f.timeBy ?? f.groupBy);
+      case "needle.field":
+        return ref(f.needle.field);
+      case "needle.value":
+        return kqlValue(f.needle);
+      case "filter.field":
+        return ref(f.filter.field);
+      case "filter.value":
+        return kqlValue(f.filter);
+      default:
+        return all;
+    }
+  });
+  return filled.startsWith("|") ? `${ds3(c)} ${filled}` : filled;
+}
+function libTest(l) {
+  return {
+    id: libTestId(l.id),
+    title: l.title,
+    what: l.what?.trim() || "A search from your library.",
+    why: "Your own search, run as written on every dataset (same window, one at a time).",
+    compare: l.compare ? "stored" : "none",
+    library: l,
+    query: (c) => fillLibQuery(l.query, c)
+  };
+}
+function testOf(id, spec) {
+  const builtin = BENCH_TESTS.find((t) => t.id === id);
+  if (builtin)
+    return builtin;
+  const l = isLibTest(id) ? spec?.searches?.find((x) => libTestId(x.id) === id) : void 0;
+  if (l)
+    return libTest(l);
+  return {
+    id,
+    title: id.replace(/^lib:/, ""),
+    what: "A library search this benchmark no longer holds.",
+    why: "",
+    compare: "none",
+    query: () => {
+      throw new Error(`The search ${id} isn't in this benchmark.`);
+    }
+  };
+}
 function testWindow(id, earliest, latest) {
   if (id !== "narrow")
     return { earliest, latest };
@@ -14027,20 +14113,50 @@ function benchQuery(b, test, targetKey) {
     throw new Error(`No dataset ${targetKey} in this benchmark.`);
   const s = b.spec;
   const w = targetWindow(s, t);
-  const def = testOf(test);
+  const def = testOf(test, b.spec);
   const c = { dataset: t.datasetId, stored: t.stored, array: s.source.array, fields: s.fields, n: s.n, seconds: w.latest - w.earliest, custom: s.custom, ...t.arrays ? { arrays: true } : {} };
-  if (t.arrays && def.records) {
-    if (!def.arrayQuery)
-      throw new Error(`${def.title} needs mv-expand: it isn't asked of Records as arrays.`);
+  if (t.arrays && def.records && def.arrayQuery)
     return def.arrayQuery(c);
-  }
   return def.query(c);
 }
-function runsOn(test, t) {
+function runsOn(test, t, spec) {
   if (!t.arrays)
     return true;
-  const def = testOf(test);
+  const def = testOf(test, spec);
   return def.records ? !!def.arrayQuery : !t.variantOf;
+}
+function sameSearchAs(test, t, spec) {
+  if (!t.arrays || !t.variantOf)
+    return void 0;
+  const def = testOf(test, spec);
+  return def.records && def.arrayQuery ? void 0 : t.variantOf;
+}
+function canAsk(b, test, key) {
+  try {
+    return !!benchQuery(b, test, key);
+  } catch {
+    return false;
+  }
+}
+function missingExecs(b) {
+  const s = b.spec;
+  const have = new Set(b.execs.map((e) => `${e.test}\0${e.target}`));
+  const seen = [...new Set(b.execs.map((e) => e.round))].sort((x, y) => x - y);
+  const rounds = (seen.length ? seen : [0]).slice(0, Math.max(1, s.repeats));
+  const out = [];
+  const targets = benchTargets(b);
+  for (const r of rounds) {
+    for (const test of s.tests) {
+      for (const t of targets) {
+        if (have.has(`${test}\0${t.key}`) || !canAsk(b, test, t.key))
+          continue;
+        const tw = targetWindow(s, t);
+        const w = testWindow(test, tw.earliest, tw.latest);
+        out.push({ test, target: t.key, round: r, earliest: w.earliest, latest: w.latest, status: "pending" });
+      }
+    }
+  }
+  return out;
 }
 function copyQuery(source, shape) {
   const base = `dataset=${kqlString(source.datasetId)}`;
@@ -14129,7 +14245,7 @@ function schedule(b, fromRound = 0) {
     for (const test of s.tests) {
       const k = r % targets.length;
       for (const t of [...targets.slice(k), ...targets.slice(0, k)]) {
-        if (!runsOn(test, t))
+        if (!runsOn(test, t, s))
           continue;
         const tw = targetWindow(s, t);
         const w = testWindow(test, tw.earliest, tw.latest);
@@ -14139,10 +14255,16 @@ function schedule(b, fromRound = 0) {
   }
   return out;
 }
-function answerOf(test, rows) {
-  const f = testOf(test);
+function answerOf(test, rows, spec) {
+  const f = testOf(test, spec);
   if (f.compare === "none")
     return `${rows.length} rows`;
+  if (f.library) {
+    if (rows.length !== 1)
+      return `${rows.length} rows`;
+    const v2 = Object.entries(rows[0]).filter(([k]) => !k.startsWith("_")).map(([, x]) => num2(x)).find((x) => x !== void 0);
+    return v2 === void 0 ? "1 row" : String(v2);
+  }
   if (test === "groupBy" || test === "top10") {
     const key = (r2) => Object.entries(r2).find(([k]) => k !== "Count" && !k.startsWith("_"))?.[1];
     return rows.slice(0, 5).map((r2) => `${String(key(r2))}=${num2(r2.Count) ?? "?"}`).join(", ");
@@ -14172,9 +14294,10 @@ function testRows(b) {
   const targets = benchTargets(b);
   return b.spec.tests.map((test) => {
     const cells = targets.map((t) => {
-      if (!runsOn(test, t))
-        return { target: t.key, done: 0, failed: 0, na: true };
       const xs = b.execs.filter((e) => e.test === test && e.target === t.key);
+      if (!xs.length)
+        return { target: t.key, done: 0, failed: 0, na: true, ...canAsk(b, test, t.key) ? { missing: true } : {} };
+      const same = sameSearchAs(test, t, b.spec);
       const spun = xs.filter((e) => e.spinupMs !== void 0);
       const done = xs.filter((e) => e.status === "done" && e.runMs !== void 0);
       const runs = done.map((e) => e.runMs);
@@ -14192,6 +14315,7 @@ function testRows(b) {
         events: median2(done.filter((e) => e.events !== void 0).map((e) => e.events)),
         done: done.length,
         failed: failed.length,
+        ...same ? { sameAs: same } : {},
         ...spun.length ? { spinupMs: median2(spun.map((e) => e.spinupMs)), restarts: spun.reduce((a, e) => a + (e.restarts ?? 0), 0) } : {},
         ...failed[0]?.error ? { error: failed[0].error } : failed[0] ? { error: failed[0].status === "timeout" ? "Timed out" : "Failed" } : {}
       };
@@ -14649,7 +14773,76 @@ function applyCommand2(b, cmd, now) {
     b.hold = void 0;
   } else if (cmd.kind === "rerun") {
     rerun(b, now, cmd.repeats, cmd.by);
+  } else if (cmd.kind === "runMissing") {
+    runMissing(b, now, cmd.by, cmd.test && cmd.target ? { test: cmd.test, target: cmd.target } : void 0);
+  } else if (cmd.kind === "retryFailed") {
+    retryFailed(b, now, cmd.by);
+  } else if (cmd.kind === "timeout") {
+    setTimeoutMinutes(b, now, cmd.minutes, cmd.by);
   }
+}
+var checkTimeoutMs = (b) => Math.max(CHECK_TIMEOUT_MS, b.spec.timeoutMinutes * 6e4);
+function setTimeoutMinutes(b, now, minutes, by) {
+  const m = Math.round(minutes);
+  if (!(m >= 1 && m <= MAX_TIMEOUT_MINUTES) || b.phase === "done" || b.phase === "stopped")
+    return false;
+  const was = b.spec.timeoutMinutes;
+  const recount = b.phase === "verify" && !!b.hold && b.checks.some((c) => c.error === COUNT_UNFINISHED);
+  if (m === was && !recount)
+    return false;
+  b.spec.timeoutMinutes = m;
+  if (recount) {
+    b.hold = void 0;
+    b.checks = [];
+    b.verifyStartedAt = now;
+    b.nextAt = void 0;
+  }
+  log2(b, now, "info", `Timeout per search and count: ${was} \u2192 ${m} minutes${by ? ` (${by})` : ""}.${recount ? " Counting again." : ""}`);
+  return true;
+}
+var canAddSearches = (b) => b.phase === "search" || (b.phase === "done" || b.phase === "stopped") && b.execs.length > 0;
+function reopen(b) {
+  if (b.phase === "search")
+    return;
+  b.phase = "search";
+  b.finishedAt = void 0;
+  b.nextAt = void 0;
+}
+function runMissing(b, now, by, only) {
+  if (!canAddSearches(b))
+    return 0;
+  const add = missingExecs(b).filter((e) => !only || e.test === only.test && e.target === only.target);
+  if (!only) {
+    for (const e of b.execs)
+      if (e.status === "running" && b.phase === "stopped") {
+        e.status = "pending";
+        delete e.jobId;
+        delete e.submittedAt;
+      }
+  }
+  const waiting = only ? 0 : b.execs.filter((e) => e.status === "pending").length;
+  if (!add.length && !waiting)
+    return 0;
+  b.execs.push(...add);
+  reopen(b);
+  log2(b, now, "info", `Running what wasn't run${by ? ` (${by})` : ""}: ${add.length} ${add.length === 1 ? "search" : "searches"} for empty cells${waiting ? `, and ${waiting} still waiting` : ""}.`);
+  return add.length + waiting;
+}
+function retryFailed(b, now, by) {
+  if (!canAddSearches(b))
+    return 0;
+  const failed = b.execs.filter((e) => e.status === "failed" || e.status === "timeout");
+  if (!failed.length)
+    return 0;
+  for (const e of failed) {
+    const keep = { test: e.test, target: e.target, round: e.round, earliest: e.earliest, latest: e.latest, status: "pending" };
+    for (const k of Object.keys(e))
+      delete e[k];
+    Object.assign(e, keep);
+  }
+  reopen(b);
+  log2(b, now, "info", `Running the ${failed.length} failed or timed-out ${failed.length === 1 ? "search" : "searches"} again${by ? ` (${by})` : ""}.`);
+  return failed.length;
 }
 function rerun(b, now, repeats, by) {
   if (b.phase !== "done" && b.phase !== "stopped")
@@ -14804,9 +14997,10 @@ async function verify(b, d, now) {
     for (const c of pending) {
       const st = states.get(c.jobId)?.status ?? await d.api.jobStatus(c.jobId).catch(() => "unknown");
       if (!isTerminalJobStatus(st)) {
-        if (now - (b.verifyStartedAt ?? now) > CHECK_TIMEOUT_MS + VERIFY_SETTLE_MS) {
-          c.error = "The count search did not finish.";
+        if (now - (b.verifyStartedAt ?? now) > checkTimeoutMs(b) + VERIFY_SETTLE_MS) {
+          c.error = COUNT_UNFINISHED;
           changed = true;
+          await d.api.cancelJob(c.jobId).catch(() => false);
         }
         continue;
       }
@@ -14834,13 +15028,14 @@ async function verify(b, d, now) {
   b.checks = [...graded.checks, ...b.checks.filter((c) => c.key === OBJECTS_KEY)];
   if (!graded.ok && !b.searchAnyway) {
     const settling = graded.problems.length > (graded.empty?.length ?? 0);
-    if (settling && now - (b.verifyStartedAt ?? now) < VERIFY_SETTLE_MS) {
+    if (settling && b.copies.length && !b.checks.some((c) => c.error === COUNT_UNFINISHED) && now - (b.verifyStartedAt ?? now) < VERIFY_SETTLE_MS) {
       log2(b, now, "info", `Counts don't match yet (${graded.problems.join(" ")}). Counting again in a minute: a copy can take a few minutes to settle.`);
       b.checks = [];
       b.nextAt = now + VERIFY_RETRY_MS;
       return true;
     }
-    const hold2 = settling ? `The copies don't hold what the source holds: ${graded.problems.join(" ")} Check the copy runs, or choose Search anyway.` : `Not every dataset has data to search: ${graded.problems.join(" ")} Pick another window or dataset, or choose Search anyway.`;
+    const ranOut = b.checks.some((c) => c.error === COUNT_UNFINISHED);
+    const hold2 = ranOut ? `A count ran out of time (${Math.round(checkTimeoutMs(b) / 6e4)} minutes): ${graded.problems.join(" ")} Count again with a longer timeout, or choose Search anyway.` : settling && b.copies.length ? `The copies don't hold what the source holds: ${graded.problems.join(" ")} Check the copy runs, or choose Search anyway.` : (graded.empty?.length ?? 0) >= graded.problems.length ? `Not every dataset has data to search: ${graded.problems.join(" ")} Pick another window or dataset, or choose Search anyway.` : `Not every dataset could be counted: ${graded.problems.join(" ")} Choose Search anyway, or Stop and try another window.`;
     if (b.hold !== hold2) {
       b.hold = hold2;
       log2(b, now, "warn", hold2);
@@ -14931,7 +15126,7 @@ async function search2(b, d, now) {
       cur.events = stats.events;
     const res = await d.api.results(cur.jobId, 20).catch(() => ({ rows: [], total: void 0 }));
     cur.results = res.total ?? res.rows.length;
-    cur.answer = answerOf(cur.test, res.rows);
+    cur.answer = answerOf(cur.test, res.rows, b.spec);
     cur.status = "done";
     if (cur.runMs === void 0)
       cur.runMs = cur.totalMs ?? Math.max(0, now - (cur.submittedAt ?? now));
