@@ -315,7 +315,7 @@ function trimAwsLink(m) {
 
 // shared/api/util.ts
 function parseExportStats(rows) {
-  const num2 = (r, re) => {
+  const num4 = (r, re) => {
     for (const [k, v] of Object.entries(r)) {
       if (re.test(k) && typeof v === "number" && Number.isFinite(v))
         return v;
@@ -330,8 +330,8 @@ function parseExportStats(rows) {
   let deltas = false;
   let totals = 0;
   for (const r of rows) {
-    const delta = num2(r, /^eventsOut$/);
-    const total = num2(r, /^totalEventsOut$/);
+    const delta = num4(r, /^eventsOut$/);
+    const total = num4(r, /^totalEventsOut$/);
     if (delta === void 0 && total === void 0)
       continue;
     seen = true;
@@ -340,17 +340,17 @@ function parseExportStats(rows) {
       deltas = true;
     } else if (/complete|stopped/i.test(String(r.status ?? "")))
       totals += total;
-    const d = num2(r, /^(events_?dropped|dropped(_?events)?|totalEventsDropped)$/i);
+    const d = num4(r, /^(events_?dropped|dropped(_?events)?|totalEventsDropped)$/i);
     if (d !== void 0)
       dropped = Math.max(dropped ?? 0, d);
   }
   if (seen)
     return { sent: deltas ? sum : totals, dropped };
   for (const r of rows) {
-    const sent = num2(r, /^(events_?sent|events_?out|sent|events_?written|written)$/i);
+    const sent = num4(r, /^(events_?sent|events_?out|sent|events_?written|written)$/i);
     if (sent === void 0)
       continue;
-    return { sent, dropped: num2(r, /^(events_?dropped|dropped(_?events)?)$/i) };
+    return { sent, dropped: num4(r, /^(events_?dropped|dropped(_?events)?)$/i) };
   }
   return void 0;
 }
@@ -833,8 +833,8 @@ var GRAFANA = {
     }
   ]
 };
-var dbWrap = (q) => {
-  const t = q.trim().replace(/;+\s*$/, "");
+var dbWrap = (q2) => {
+  const t = q2.trim().replace(/;+\s*$/, "");
   return /^\s*(select|with)\b/i.test(t) ? t : `SELECT * FROM ${t}`;
 };
 var DATABRICKS = {
@@ -1326,6 +1326,18 @@ var ds2 = (id) => `dataset=${JSON.stringify(id)}`;
 function cleanupStage() {
   return ` | extend _time=coalesce(todouble(${SPLUNK_TIME_FIELD}), _time) | project-away ${[SPLUNK_TIME_FIELD, ...SPLUNK_INTERNAL_FIELDS].join(", ")}`;
 }
+function oneshotQuery(s) {
+  const p = params(s);
+  return `${ds2(s.dataset)} ${arg(p.spl, encodeSpl(splForSearch(s.spl)))} ${p.start}='{{earliest:epoch}}' ${p.end}='{{latest:epoch}}'${cleanupStage()}`;
+}
+function pagedQuery(s) {
+  if (isXsiam(s))
+    return `${ds2(s.resultsDataset ?? "")}${xsiamCleanup()}`;
+  return `${ds2(s.resultsDataset ?? "")}${cleanupStage()}`;
+}
+function splunkRunQuery(s) {
+  return s.mode === "paged" ? pagedQuery(s) : oneshotQuery(s);
+}
 function jobQuery(s) {
   if (isXsiam(s))
     return `${ds2(s.dataset)} ${kqlArg("query", templateValue(s.spl.trim()))} startTime='{{earliest:epoch_ms}}' endTime='{{latest:epoch_ms}}'`;
@@ -1391,9 +1403,9 @@ function readStatus(rows) {
     const isDone = get("isDone");
     if (isDone === void 0 && !state)
       continue;
-    const num2 = (v) => v === void 0 || v === null || v === "" ? void 0 : Number.isFinite(Number(v)) ? Number(v) : void 0;
+    const num4 = (v) => v === void 0 || v === null || v === "" ? void 0 : Number.isFinite(Number(v)) ? Number(v) : void 0;
     const failed = state === "FAILED" || isTrue(get("isFailed")) ? String(get("messages")?.map((m) => m.text ?? "").filter(Boolean).join(" ") || "Splunk reports the search job failed.") : void 0;
-    return { done: isTrue(isDone) || state === "DONE" || !!failed, ...failed ? { failed } : {}, resultCount: num2(get("resultCount")), eventCount: num2(get("eventCount")) };
+    return { done: isTrue(isDone) || state === "DONE" || !!failed, ...failed ? { failed } : {}, resultCount: num4(get("resultCount")), eventCount: num4(get("eventCount")) };
   }
   return void 0;
 }
@@ -1528,6 +1540,7 @@ var DEFAULT_SETTINGS = {
 };
 
 // shared/tags.ts
+var DEFAULT_TAG_FIELD = "ss_tags";
 var MAX_TAGS = 20;
 var TAG_TOKENS = ["{YYmmddHH}", "{YYYYmmddHH}", "{YYYYmmdd}", "{run}"];
 var TAG_VALUE = /^[A-Za-z0-9_.:\-{}]{1,128}$/;
@@ -1720,39 +1733,39 @@ function fillTimeTokens(query, earliest, latest, nowMs = Date.now()) {
   return out;
 }
 function checkQuery(query, delivery) {
-  const q = query.trim();
+  const q2 = query.trim();
   const issues = [];
-  if (!q) {
+  if (!q2) {
     issues.push({ level: "error", message: "Enter a KQL query." });
     return issues;
   }
-  if (/\b(earliest|latest)\s*=/i.test(q)) {
+  if (/\b(earliest|latest)\s*=/i.test(q2)) {
     issues.push({
       level: "warning",
       message: "The query sets earliest or latest. Each chunk supplies its own time range, so remove these."
     });
   }
   try {
-    fillTimeTokens(q, 0, 1);
+    fillTimeTokens(q2, 0, 1);
   } catch (e) {
     issues.push({ level: "error", message: e.message });
   }
-  if (endsWithSend(q) && delivery !== "search") {
+  if (endsWithSend(q2) && delivery !== "search") {
     issues.push({
       level: "error",
       message: "Remove the send operator from the query. The app adds it from the Delivery settings."
     });
   }
-  if (endsWithSend(q) && delivery === "search") {
+  if (endsWithSend(q2) && delivery === "search") {
     issues.push({
       level: "warning",
       message: "This query sends data itself. Retried chunks can deliver events twice. Choose Direct to Stream or Lake cache instead."
     });
   }
-  if (/\|\s*export\b/i.test(q) && delivery === "export") {
+  if (/\|\s*export\b/i.test(q2) && delivery === "export") {
     issues.push({ level: "error", message: "Remove the export operator from the query. The app adds it from the Delivery settings." });
   }
-  if (/\|\s*(export|limit|take)\b/i.test(q) && delivery === "lake") {
+  if (/\|\s*(export|limit|take)\b/i.test(q2) && delivery === "lake") {
     issues.push({ level: "warning", message: "The Lake cache adds its own export stage. Avoid export, limit or take in the query." });
   }
   return issues;
@@ -1898,11 +1911,11 @@ function eventTimeValue(et2) {
     throw new Error(err2);
   const f = fieldRef(et2.field);
   const n4 = `todouble(${f})`;
-  const num2 = et2.unit === "text" ? void 0 : et2.unit === "auto" ? `${n4} / iff(${n4} > 100000000000000000, 1000000000, iff(${n4} > 100000000000000, 1000000, iff(${n4} > 100000000000, 1000, 1)))` : EVENT_TIME_DIVISOR[et2.unit] === "1" ? n4 : `${n4} / ${EVENT_TIME_DIVISOR[et2.unit]}`;
+  const num4 = et2.unit === "text" ? void 0 : et2.unit === "auto" ? `${n4} / iff(${n4} > 100000000000000000, 1000000000, iff(${n4} > 100000000000000, 1000000, iff(${n4} > 100000000000, 1000, 1)))` : EVENT_TIME_DIVISOR[et2.unit] === "1" ? n4 : `${n4} / ${EVENT_TIME_DIVISOR[et2.unit]}`;
   const t = `todouble(todatetime(${f}))`;
   const zone = et2.zoneMinutes ? `iff(tostring(${f}) matches regex "${ZONE_SUFFIX_REGEX}", ${t}, ${t} - ${et2.zoneMinutes * 60})` : t;
   const text = et2.unit === "auto" || et2.unit === "text" ? zone : void 0;
-  const parts = [num2, text].filter(Boolean);
+  const parts = [num4, text].filter(Boolean);
   return parts.length === 1 ? parts[0] : `coalesce(${parts.join(", ")})`;
 }
 function eventTimeStage(et2) {
@@ -1910,25 +1923,25 @@ function eventTimeStage(et2) {
   return et2.keepSource ? `extend _time_source=_time | ${set}` : set;
 }
 function withExtraFields(query, fields, tags, eventTime) {
-  let q = query;
+  let q2 = query;
   if (eventTime)
-    q = `${trimTrailingPipe(q)} | ${eventTimeStage(eventTime)}`;
+    q2 = `${trimTrailingPipe(q2)} | ${eventTimeStage(eventTime)}`;
   if (fields.length) {
     for (const f of fields) {
       const err2 = validateExtraField(f);
       if (err2)
         throw new Error(err2);
     }
-    q = `${trimTrailingPipe(q)} | extend ${fields.map((f) => `${f.name}=${kqlString(f.value)}`).join(", ")}`;
+    q2 = `${trimTrailingPipe(q2)} | extend ${fields.map((f) => `${f.name}=${kqlString(f.value)}`).join(", ")}`;
   }
   const t = tagsStage(tags);
   if (t) {
     const err2 = validateTags(tags);
     if (err2)
       throw new Error(err2);
-    q = `${trimTrailingPipe(q)} | ${t}`;
+    q2 = `${trimTrailingPipe(q2)} | ${t}`;
   }
-  return q;
+  return q2;
 }
 function resultsLimitPrefix(maxResults) {
   if (maxResults === void 0)
@@ -2351,6 +2364,51 @@ function rulesHash(ids) {
   return h.toString(36).slice(0, 6);
 }
 
+// shared/landing.ts
+var jsString = (t) => `'${t.replace(/\\/g, "\\\\").replace(/'/g, "\\'")}'`;
+function landFields(land) {
+  if (!land || land.kind !== "lakehouse" || !land.dataset)
+    return [];
+  return [{ name: "dataset", value: jsString(land.dataset) }, ...land.datatype ? [{ name: "datatype", value: jsString(land.datatype) }] : []];
+}
+function withLandFields(input, land) {
+  const add = landFields(land);
+  if (!add.length)
+    return input;
+  const names = new Set(add.map((f) => f.name));
+  const have = Array.isArray(input.metadata) ? input.metadata.filter((m) => !names.has(String(m?.name))) : [];
+  return { ...input, metadata: [...have, ...add] };
+}
+function widenEarliest(earliestSec, nowSec) {
+  return `-${Math.max(1, Math.ceil((nowSec - earliestSec) / 86400)) + 7}d`;
+}
+function newDatasetRange(runEarliestSec, nowSec) {
+  return { earliest: widenEarliest(runEarliestSec, nowSec), latest: "7d" };
+}
+var LAND_ID = /^[A-Za-z0-9][A-Za-z0-9_]{0,99}$/;
+function validateLand(land, output) {
+  if (!land)
+    return [];
+  const out = [];
+  const what = land.kind === "lake" ? "Cribl Lake dataset" : "Lakehouse dataset";
+  if (!land.dataset.trim())
+    out.push(`Stream Replay: choose the ${what}, or name a new one.`);
+  else if (land.create && !LAND_ID.test(land.dataset))
+    out.push(`Stream Replay: "${land.dataset}" can't be a ${what} name (letters, digits and _, starting with a letter or digit).`);
+  if (land.kind === "lakehouse") {
+    if (land.create && !land.engine)
+      out.push("Stream Replay: choose the Lakehouse engine for the new dataset.");
+    if (!output)
+      out.push("Stream Replay: the Worker Group has no Lakehouse Destination (type Cribl Search) to send through. Add one in Stream first.");
+  }
+  if (land.create && !(land.create.retentionDays >= 1))
+    out.push(`Stream Replay: the new ${what} needs a retention of at least a day.`);
+  return out;
+}
+function landText(land) {
+  return land.kind === "lake" ? `Cribl Lake dataset ${land.dataset}${land.create ? " (new)" : ""}${land.datatype ? `, read as ${land.datatype}` : ""}` : `Lakehouse dataset ${land.dataset}${land.engine ? ` on engine ${land.engine}` : ""}${land.create ? " (new)" : ""}${land.datatype ? `, datatype ${land.datatype}` : ""}`;
+}
+
 // shared/collect.ts
 var COLLECTOR_PREFIX = "chunker_";
 function collectorId(source) {
@@ -2362,12 +2420,12 @@ function collectorId(source) {
   const rules = collectorRulesets(source);
   return `${COLLECTOR_PREFIX}s3_${slug2(`${source.bucket}_${source.path ?? ""}`)}${rules.length ? `_b${rulesHash(rules)}` : ""}`;
 }
-var jsString = (t) => `'${t.replace(/\\/g, "\\\\").replace(/'/g, "\\'")}'`;
+var jsString2 = (t) => `'${t.replace(/\\/g, "\\\\").replace(/'/g, "\\'")}'`;
 function buildCollector(source, description) {
   const collector = source.kind === "lake" ? { type: "cribl_lake", conf: { storageLocationId: "cribl_lake", dataset: source.dataset }, destructive: false } : {
     type: "s3",
     conf: {
-      bucket: jsString(source.bucket),
+      bucket: jsString2(source.bucket),
       path: source.path ?? "",
       ...source.region ? { region: source.region } : {},
       // The Workers' own IAM role (auto); with an ARN, Stream assumes that role on top of it.
@@ -2409,7 +2467,7 @@ function sameCollector(have, want) {
 }
 function runBody(job, cfg, earliest, latest, mode = "run") {
   const { history: _h, savedState: _s, ...rest } = job;
-  const input = { ...job.input };
+  const input = withLandFields({ ...job.input }, cfg.land);
   if (needsLakeRuleset(job))
     input.breakerRulesets = [LAKE_RULESET];
   if (cfg.output) {
@@ -2509,6 +2567,8 @@ function validateCollectTarget(cfg) {
   if (!cfg)
     return [];
   const out = [];
+  if (cfg.land)
+    return validateLand(cfg.land, cfg.output);
   if (cfg.output === "")
     out.push("Stream Replay: choose the Destination, or send through the group's Routes.");
   if (cfg.pipeline && !cfg.output)
@@ -2561,10 +2621,10 @@ var CriblBase = class {
     const out = /* @__PURE__ */ new Map();
     if (!ids.length)
       return out;
-    const q = new URLSearchParams({ limit: String(ids.length), offset: "0" });
+    const q2 = new URLSearchParams({ limit: String(ids.length), offset: "0" });
     for (const id of ids)
-      q.append("id", id);
-    const res = await this.call(this.jobs(`?${q}`));
+      q2.append("id", id);
+    const res = await this.call(this.jobs(`?${q2}`));
     if (!res.ok)
       return toError(res);
     const body = await res.json();
@@ -2650,8 +2710,8 @@ var CriblBase = class {
       if (sent === void 0)
         return void 0;
       const t = m?.totalMetrics ?? {};
-      const num2 = (v) => typeof v === "number" && Number.isFinite(v) && v >= 0 ? v : void 0;
-      return { sent, dropped: m?.sendMetrics?.droppedEvents, ...num2(t.bytesIn) !== void 0 ? { bytesIn: num2(t.bytesIn) } : {}, ...num2(t.eventsIn) !== void 0 ? { eventsIn: num2(t.eventsIn) } : {} };
+      const num4 = (v) => typeof v === "number" && Number.isFinite(v) && v >= 0 ? v : void 0;
+      return { sent, dropped: m?.sendMetrics?.droppedEvents, ...num4(t.bytesIn) !== void 0 ? { bytesIn: num4(t.bytesIn) } : {}, ...num4(t.eventsIn) !== void 0 ? { eventsIn: num4(t.eventsIn) } : {} };
     } catch {
       return void 0;
     }
@@ -2664,8 +2724,8 @@ var CriblBase = class {
         return {};
       const body = await res.json();
       const t = (body?.metrics ?? body?.items?.[0]?.metrics ?? body)?.totalMetrics ?? {};
-      const num2 = (v) => typeof v === "number" && Number.isFinite(v) && v >= 0 ? v : void 0;
-      return { bytes: num2(t.bytesIn), events: num2(t.eventsIn) };
+      const num4 = (v) => typeof v === "number" && Number.isFinite(v) && v >= 0 ? v : void 0;
+      return { bytes: num4(t.bytesIn), events: num4(t.eventsIn) };
     } catch {
       return {};
     }
@@ -2825,10 +2885,10 @@ var CriblBase = class {
   }
   /** Search job history visible to the caller, newest first. */
   async listJobs(opts = {}) {
-    const q = new URLSearchParams({ output: "short", sortExp: "timeCreated", sortDir: "desc", limit: String(opts.limit ?? 50), offset: String(opts.offset ?? 0) });
+    const q2 = new URLSearchParams({ output: "short", sortExp: "timeCreated", sortDir: "desc", limit: String(opts.limit ?? 50), offset: String(opts.offset ?? 0) });
     for (const id of opts.ids ?? [])
-      q.append("id", id);
-    const res = await this.call(this.jobs(`?${q}`));
+      q2.append("id", id);
+    const res = await this.call(this.jobs(`?${q2}`));
     if (!res.ok)
       return toError(res);
     const body = await res.json();
@@ -2933,15 +2993,15 @@ var CriblStream = class extends CriblBase {
   /** A Worker Group's throughput and its Destinations' and Cribl HTTP Source's health over the last `seconds`. */
   async streamGroupLoad(group, seconds) {
     const latest = Math.floor(Date.now() / 1e3);
-    const q = (aggregations, splitBys) => this.call("/system/metrics/query", {
+    const q2 = (aggregations, splitBys) => this.call("/system/metrics/query", {
       method: "POST",
       headers: { "content-type": "application/json" },
       // earliest/latest must be epoch seconds: relative strings ("-5m") match nothing.
       body: JSON.stringify({ where: `__worker_group==${JSON.stringify(group)}`, aggs: { aggregations, splitBys, timeWindowSeconds: seconds }, earliest: latest - seconds, latest })
     });
     const [tr, hr] = await Promise.all([
-      q(['sum("total.in_bytes").as("inBytes")', 'sum("total.out_bytes").as("outBytes")'], ["__worker_group"]),
-      q(['max("health.outputs").as("h")', 'sum("backpressure.outputs").as("bp")', 'sum("blocked.outputs").as("bl")', 'max("health.inputs").as("hi")'], ["__worker_group", "output", "input"])
+      q2(['sum("total.in_bytes").as("inBytes")', 'sum("total.out_bytes").as("outBytes")'], ["__worker_group"]),
+      q2(['max("health.outputs").as("h")', 'sum("backpressure.outputs").as("bp")', 'sum("blocked.outputs").as("bl")', 'max("health.inputs").as("hi")'], ["__worker_group", "output", "input"])
     ]);
     if (!tr.ok)
       return toError(tr);
@@ -2949,15 +3009,15 @@ var CriblStream = class extends CriblBase {
       return toError(hr);
     const totals = (await tr.json())?.results ?? [];
     const rows = (await hr.json())?.results ?? [];
-    const num2 = (v) => typeof v === "number" && Number.isFinite(v) ? v : 0;
+    const num4 = (v) => typeof v === "number" && Number.isFinite(v) ? v : 0;
     const covered = (rs) => {
-      const s = Math.max(latest - seconds, Math.min(...rs.map((r) => num2(r.starttime))));
-      const e = Math.min(latest, Math.max(...rs.map((r) => num2(r.endtime))));
+      const s = Math.max(latest - seconds, Math.min(...rs.map((r) => num4(r.starttime))));
+      const e = Math.min(latest, Math.max(...rs.map((r) => num4(r.endtime))));
       return Number.isFinite(s) && Number.isFinite(e) && e > s ? e - s : seconds;
     };
     const span = totals.length ? covered(totals) : seconds;
-    const inBytes = totals.reduce((n4, r) => n4 + num2(r.inBytes), 0);
-    const outBytes = totals.reduce((n4, r) => n4 + num2(r.outBytes), 0);
+    const inBytes = totals.reduce((n4, r) => n4 + num4(r.inBytes), 0);
+    const outBytes = totals.reduce((n4, r) => n4 + num4(r.outBytes), 0);
     let source;
     const outputs = /* @__PURE__ */ new Map();
     for (const r of rows) {
@@ -2965,13 +3025,13 @@ var CriblStream = class extends CriblBase {
         const [type, ...rest] = r.output.split(":");
         const id = rest.join(":") || type;
         const o = outputs.get(id) ?? { id, type, health: 0, backpressure: 0, blocked: 0 };
-        o.health = Math.max(o.health, num2(r.h));
-        o.backpressure += num2(r.bp);
-        o.blocked += num2(r.bl);
+        o.health = Math.max(o.health, num4(r.h));
+        o.backpressure += num4(r.bp);
+        o.blocked += num4(r.bl);
         outputs.set(id, o);
       }
       if (r.input === `cribl_http:${CRIBL_HTTP_ID}`)
-        source = Math.max(source ?? 0, num2(r.hi));
+        source = Math.max(source ?? 0, num4(r.hi));
     }
     return { inRate: inBytes / span, outRate: outBytes / span, outputs: [...outputs.values()], source };
   }
@@ -3239,10 +3299,10 @@ var CriblStream = class extends CriblBase {
     const now = opts.now ?? Date.now;
     const sleep2 = opts.sleep ?? ((ms2) => new Promise((r) => setTimeout(r, ms2)));
     const t0 = now();
-    const log2 = [];
+    const log3 = [];
     const note2 = (step, text, level = "info") => {
       const l = { ms: now() - t0, step, text, level };
-      log2.push(l);
+      log3.push(l);
       opts.onLog?.(l);
     };
     const body = runBody(job, {}, earliest, latest, "preview");
@@ -3257,7 +3317,7 @@ var CriblStream = class extends CriblBase {
       jobId = await this.runCollectJob(group, body);
     } catch (e) {
       note2("job", `Stream refused the Preview run: ${errMsg(e)}`, "error");
-      throw Object.assign(e instanceof Error ? e : new Error(String(e)), { sampleLog: log2 });
+      throw Object.assign(e instanceof Error ? e : new Error(String(e)), { sampleLog: log3 });
     }
     note2("job", `Job ${jobId} created (Stream starts a Preview job paused).`);
     let info;
@@ -3312,7 +3372,7 @@ var CriblStream = class extends CriblBase {
         else if (!events.length)
           note2("errors", "The job reported no task errors.");
       }
-      return { jobId, events, ...info ? { job: info } : {}, ...errors ? { errors } : {}, log: log2 };
+      return { jobId, events, ...info ? { job: info } : {}, ...errors ? { errors } : {}, log: log3 };
     } finally {
       if (!info || !["finished", "failed", "cancelled", "orphaned"].includes(info.state)) {
         const ok = await this.cancelCollectJob(group, jobId).catch(() => false);
@@ -3485,21 +3545,21 @@ var CriblStream = class extends CriblBase {
   * the log can't be read (older Leaders), so callers say they couldn't check.
   */
   async filesChangedSince(group, commit) {
-    const log2 = await this.versionLog(this.gp(group, `/version?count=${CHANGED_LOG_WINDOW}`));
-    if (!log2)
+    const log3 = await this.versionLog(this.gp(group, `/version?count=${CHANGED_LOG_WINDOW}`));
+    if (!log3)
       return void 0;
-    let at = log2.findIndex((c) => sameCommit(c.hash, commit));
+    let at = log3.findIndex((c) => sameCommit(c.hash, commit));
     if (at < 0) {
       const leader = await this.versionLog(`/version?count=${CHANGED_LOG_WINDOW * 2}`).catch(() => void 0);
       const dep = leader?.find((c) => sameCommit(c.hash, commit));
       const depAt = dep && gitDate(dep.date);
       if (depAt === void 0)
         return void 0;
-      at = log2.findIndex((c) => (gitDate(c.date) ?? Infinity) <= depAt);
+      at = log3.findIndex((c) => (gitDate(c.date) ?? Infinity) <= depAt);
       if (at < 0)
-        at = log2.length;
+        at = log3.length;
     }
-    const newer = log2.slice(0, at).slice(0, MAX_CHANGED_COMMITS);
+    const newer = log3.slice(0, at).slice(0, MAX_CHANGED_COMMITS);
     const files = await Promise.all(newer.map((c) => this.commitFilesOf(group, c.hash)));
     return [...new Set(files.flat())].sort();
   }
@@ -3704,7 +3764,7 @@ var CriblData = class extends CriblStream {
    * (Lake Partitions). When Cribl answers 400 to a body with a layout, the dataset is created again
    * without it, so the run still goes ahead, and `layoutRefused` carries Cribl's reason.
    */
-  async createLakeDataset(lakeId, id, retentionDays, description, searchVersion, layout) {
+  async createLakeDataset(lakeId, id, retentionDays, description, searchVersion, layout, datatypes) {
     const extras = {};
     if (layout?.format)
       extras.format = layout.format;
@@ -3713,7 +3773,7 @@ var CriblData = class extends CriblStream {
     const post = (withLayout) => this.call(this.datasets(lakeId), {
       method: "POST",
       headers: { "content-type": "application/json" },
-      body: JSON.stringify({ id, retentionPeriodInDays: retentionDays, description, ...searchVersion ? { searchConfig: { searchVersion } } : {}, ...withLayout ? extras : {} })
+      body: JSON.stringify({ id, retentionPeriodInDays: retentionDays, description, ...searchVersion || datatypes?.length ? { searchConfig: { ...searchVersion ? { searchVersion } : {}, ...datatypes?.length ? { datatypes } : {} } } : {}, ...withLayout ? extras : {} })
     });
     let res = await post(true);
     let layoutRefused;
@@ -3838,11 +3898,11 @@ var CriblData = class extends CriblStream {
     return true;
   }
   /** Creates a Lakehouse (Search) dataset on `engine`. Returns false if it already exists. */
-  async createSearchDataset(id, engine, retentionDays, description) {
+  async createSearchDataset(id, engine, retentionDays, description, expectedRelativeTimeRange) {
     const res = await this.call(`/m/${SEARCH_GROUP}/search/datasets`, {
       method: "POST",
       headers: { "content-type": "application/json" },
-      body: JSON.stringify({ id, provider: "lakehouse", type: "cribl_search", engine, retentionPeriod: retentionDays, description })
+      body: JSON.stringify({ id, provider: "lakehouse", type: "cribl_search", engine, retentionPeriod: retentionDays, description, ...expectedRelativeTimeRange ? { expectedRelativeTimeRange } : {} })
     });
     if (res.status === 409)
       return false;
@@ -4002,14 +4062,27 @@ var CriblData = class extends CriblStream {
   }
   /** Points every path filter of a dataset that uses datatype `from` at `to`; nothing else changes. */
   async repointDatasetDatatype(datasetId, from, to) {
-    const ds3 = await this.searchDatasetConfig(datasetId);
-    if (!ds3)
+    const ds4 = await this.searchDatasetConfig(datasetId);
+    if (!ds4)
       throw new Error(`Dataset ${datasetId} wasn't found in Cribl Search.`);
-    const paths = (Array.isArray(ds3.paths) ? ds3.paths : []).map((p) => ({
+    const paths = (Array.isArray(ds4.paths) ? ds4.paths : []).map((p) => ({
       ...p,
       ...Array.isArray(p.filters) ? { filters: p.filters.map((f) => f.dataTypeId === from ? { ...f, dataTypeId: to } : f) } : {}
     }));
-    const res = await this.call(`/m/${SEARCH_GROUP}/search/datasets/${encodeURIComponent(datasetId)}`, { method: "PATCH", headers: { "content-type": "application/json" }, body: JSON.stringify({ ...ds3, paths }) });
+    const res = await this.call(`/m/${SEARCH_GROUP}/search/datasets/${encodeURIComponent(datasetId)}`, { method: "PATCH", headers: { "content-type": "application/json" }, body: JSON.stringify({ ...ds4, paths }) });
+    if (!res.ok)
+      return toError(res);
+  }
+  /**
+   * 1.3.116: widens a Lakehouse dataset's expected time range (events older than its earliest get
+   * today's time), keeping everything else. Only on the user's confirmed choice in New run.
+   */
+  async setDatasetEarliest(datasetId, earliest) {
+    const ds4 = await this.searchDatasetConfig(datasetId);
+    if (!ds4)
+      throw new Error(`Dataset ${datasetId} wasn't found in Cribl Search.`);
+    const range = { ...ds4.expectedRelativeTimeRange, earliest };
+    const res = await this.call(`/m/${SEARCH_GROUP}/search/datasets/${encodeURIComponent(datasetId)}`, { method: "PATCH", headers: { "content-type": "application/json" }, body: JSON.stringify({ ...ds4, expectedRelativeTimeRange: range }) });
     if (!res.ok)
       return toError(res);
   }
@@ -4157,7 +4230,7 @@ async function cleanupAlertSearches(api, kv, now, maxCalls = Infinity) {
 
 // shared/streamRouting.ts
 var CRIBL_HTTP_INPUT = `cribl_http:${CRIBL_HTTP_ID}`;
-function buildLakeOutput(datasetId) {
+function buildLakeOutput(datasetId, format = "json") {
   return {
     id: lakeOutputId(datasetId),
     type: "cribl_lake",
@@ -4165,7 +4238,7 @@ function buildLakeOutput(datasetId) {
     storageLocationId: "cribl_lake",
     dynamicDataset: false,
     compress: "gzip",
-    format: "json",
+    format,
     onBackpressure: "block",
     systemFields: ["cribl_pipe"],
     streamtags: [],
@@ -4659,9 +4732,9 @@ function layoutText(l) {
     parts.push(`Lake Partitions ${l.partitions.join(", ")}`);
   return parts.length ? ` (${parts.join(", ")}; hourly time partitions are automatic)` : "";
 }
-async function createLakeDatasetLogged(run, deps, lakeId, id, create, description) {
+async function createLakeDatasetLogged(run, deps, lakeId, id, create, description, datatypes) {
   const layout = create.format || create.partitions?.length ? { format: create.format, partitions: create.partitions } : void 0;
-  const r = await deps.api.createLakeDataset(lakeId, id, create.retentionDays, description, create.searchVersion, layout);
+  const r = await deps.api.createLakeDataset(lakeId, id, create.retentionDays, description, create.searchVersion, layout, datatypes);
   if (r.layoutRefused) {
     log(run, deps.now(), "warn", `Cribl did not take the format or Lake Partitions for ${id}, so it was created with Cribl's defaults (still partitioned by hour). Set them in Cribl Lake if you need them. ${r.layoutRefused}`);
   }
@@ -4686,8 +4759,8 @@ var DEST_KIND_LABEL = {
   search: "Lakehouse dataset"
 };
 function routedText(outputs, plans = []) {
-  const ds3 = (o) => plans.find((p) => lakeOutputId(p.datasetId) === o)?.datasetId ?? o.slice(LAKE_OUTPUT_PREFIX.length);
-  return outputs.map((o) => o.startsWith(LAKE_OUTPUT_PREFIX) ? `Lake dataset ${ds3(o)}` : o).join(", ");
+  const ds4 = (o) => plans.find((p) => lakeOutputId(p.datasetId) === o)?.datasetId ?? o.slice(LAKE_OUTPUT_PREFIX.length);
+  return outputs.map((o) => o.startsWith(LAKE_OUTPUT_PREFIX) ? `Lake dataset ${ds4(o)}` : o).join(", ");
 }
 function describeDestination(d) {
   if (d.kind === "stream") {
@@ -4817,6 +4890,17 @@ function deliveryProgress(dests, batches = []) {
 
 // shared/stagger.ts
 var MAX_STAGGER_MINUTES = 24 * 60;
+function applyStart(run, start, now) {
+  if (!start)
+    return run;
+  const at = start.at ?? (start.delayMinutes ? now + Math.min(start.delayMinutes, MAX_STAGGER_MINUTES) * 6e4 : void 0);
+  const out = { ...run };
+  if (at && at > now)
+    out.startAt = at;
+  if (start.afterRunId)
+    out.after = start.afterRunId;
+  return out;
+}
 function jitterOffsetMs(seed, jitterMinutes) {
   if (!jitterMinutes || jitterMinutes <= 0)
     return 0;
@@ -5292,6 +5376,239 @@ function confirmText(c) {
   return parts.join(" ");
 }
 
+// shared/trial.ts
+var TRIAL_MIN_SECONDS = 60;
+var TRIAL_CHECK_MS = 3e4;
+var TRIAL_LAKEHOUSE_DEADLINE_MS = 5 * 6e4;
+var TRIAL_LAKE_WAIT_MS = 5 * 6e4;
+var TRIAL_LAKE_DEADLINE_MS = 15 * 6e4;
+function trialSeconds(c) {
+  if (!c?.trial)
+    return void 0;
+  const s = c.trial.seconds ?? 0;
+  return s > 0 ? Math.max(TRIAL_MIN_SECONDS, Math.round(s)) : 0;
+}
+function withTrialChunk(chunks, order, seconds) {
+  const first = launchOrder(chunks, order)[0];
+  if (!first)
+    return { chunks };
+  const width = first.latest - first.earliest;
+  const take = seconds > 0 ? Math.min(seconds, width) : width;
+  if (chunks.length === 1 && take >= width)
+    return { chunks };
+  if (take >= width)
+    return { chunks, trial: { chunkId: first.id, earliest: first.earliest, latest: first.latest } };
+  const newest = order === "newest";
+  const t = { ...first, id: `${first.id}t`, earliest: newest ? first.latest - take : first.earliest, latest: newest ? first.latest : first.earliest + take };
+  const rest = { ...first, earliest: newest ? first.earliest : first.earliest + take, latest: newest ? first.latest - take : first.latest };
+  const out = chunks.flatMap((c) => c.id === first.id ? newest ? [rest, t] : [t, rest] : [c]);
+  return { chunks: out, trial: { chunkId: t.id, earliest: t.earliest, latest: t.latest } };
+}
+var q = (s) => JSON.stringify(s);
+function trialQuery(c, latest) {
+  const land = c.land;
+  if (!land?.dataset)
+    return void 0;
+  if (land.kind === "lake")
+    return `dataset=${q(land.dataset)} | summarize found=countif(_time < ${latest}), readTime=countif(_time >= ${latest})`;
+  const ds4 = `dataset == ${q(land.dataset)}`;
+  return `(dataset=${q(land.dataset)} or dataset="main") | summarize found=countif(${ds4} and _time < ${latest}), retimed=countif(${ds4} and isnotempty(_original_time)), readTime=countif(${ds4} and _time >= ${latest} and isempty(_original_time)), inMain=countif(dataset == "main" and isnotempty(_dataset_reason))`;
+}
+function trialSampleQuery(c, latest) {
+  const land = c.land;
+  if (!land?.dataset)
+    return void 0;
+  return `dataset=${q(land.dataset)} | where _time < ${latest} | limit 5 | project _time, ${land.kind === "lakehouse" ? "_original_time, datatype, " : ""}dataset`;
+}
+function readCounts(row) {
+  const n4 = (k) => {
+    const v = Number(row?.[k]);
+    return Number.isFinite(v) ? v : 0;
+  };
+  return { found: n4("found"), retimed: n4("retimed"), readTime: n4("readTime"), inMain: n4("inMain") };
+}
+function minus(a, b) {
+  if (!b)
+    return a;
+  const d = (k) => Math.max(0, a[k] - b[k]);
+  return { found: d("found"), retimed: d("retimed"), readTime: d("readTime"), inMain: d("inMain") };
+}
+function trialVerdict(t, kind, dataset, settled2) {
+  const sent = t.sent ?? 0;
+  const c = t.counts ?? { found: 0, retimed: 0, readTime: 0, inMain: 0 };
+  const num4 = (n4) => n4.toLocaleString("en-US");
+  if (!sent)
+    return { verdict: "none", why: "The Collector sent no events for this window, so there was nothing to check. Try a window that holds data, or check the source with Check a sample." };
+  if (c.retimed)
+    return { verdict: "retimed", why: `${num4(c.retimed)} of the events got the time they arrived instead of their own: they are older than ${dataset} expects. Their real time is kept in _original_time, but searches by time will miss them. Widen the dataset's expected time range before you continue.` };
+  if (c.readTime)
+    return { verdict: "readtime", why: `${num4(c.readTime)} of the events in ${dataset} carry the time they were read, not their own: the Collector's Event Breaker didn't read their time. Searches by time will put them in the wrong place. Pick or make a ruleset that reads the time (Event breaking, under Sources) before you continue.` };
+  if (c.inMain)
+    return { verdict: "main", why: `${num4(c.inMain)} events went to main instead of ${dataset}, with _dataset_reason saying why (often a dataset that doesn't exist on that engine). Search dataset="main" | where isnotempty(_dataset_reason) to see the reason.` };
+  if (!c.found)
+    return { verdict: "none", why: settled2 ? `The Collector sent ${num4(sent)} events but none can be found in ${dataset} yet.${kind === "lake" ? " Lake writes each file when it closes; give it a few more minutes and Check again." : " Check again in a minute; if still none, check the Destination and the dataset."}` : "Still counting." };
+  const share = c.found / sent;
+  if (share < 0.95)
+    return { verdict: "partly", why: `${num4(c.found)} of the ${num4(sent)} events sent are in ${dataset} so far (${Math.round(share * 100)}%).${kind === "lake" ? " Lake may still be writing files." : ""} A Collector can count a few more than land; Check again, or continue if that is close enough.` };
+  return { verdict: "landed", why: `${num4(c.found)} events are in ${dataset} with their own time (the Collector sent ${num4(sent)}). Continue sends the rest.` };
+}
+function trialText(t) {
+  if (!t)
+    return void 0;
+  if (t.state === "sending")
+    return "Sending the tried window first.";
+  if (t.state === "checking")
+    return "Checking where the tried window's events landed.";
+  if (t.state === "paused")
+    return `Paused after the tried window: ${t.why ?? t.verdict ?? "checked"}`;
+  return void 0;
+}
+
+// shared/engine/trial.ts
+function trialNeedsBaseline(run) {
+  const land = run.config.collect?.land;
+  return !!land?.dataset && !land.create && !!run.trial && !run.trial.baseline;
+}
+function trialAllows(run, chunkId) {
+  const t = run.trial;
+  if (!t || t.state === "done")
+    return true;
+  return t.state === "sending" && chunkId === t.chunkId && !trialNeedsBaseline(run);
+}
+async function search(t, deps, query, earliest, latest) {
+  if (deps.canSpend && !deps.canSpend(3))
+    return void 0;
+  if (!t.jobId) {
+    try {
+      t.jobId = await deps.api.createJob(query, earliest, latest);
+    } catch (e) {
+      return { error: errMessage(e) };
+    }
+    return void 0;
+  }
+  let status;
+  try {
+    status = await deps.api.jobStatus(t.jobId);
+  } catch (e) {
+    delete t.jobId;
+    return { error: errMessage(e) };
+  }
+  if (!isTerminalJobStatus(status))
+    return void 0;
+  const id = t.jobId;
+  delete t.jobId;
+  if (status !== "completed")
+    return { error: await deps.api.jobFailureReason(id).catch(() => void 0) ?? `The search ${status}.` };
+  const { rows } = await deps.api.results(id, 20);
+  return { rows };
+}
+function pauseForUser(run, t, now) {
+  t.state = "paused";
+  t.checkedAt = now;
+  delete t.checkAt;
+  if (run.status === "running") {
+    run.status = "paused";
+    run.pausedAt = now;
+    run.pauseWhy = "trial";
+    run.pauses = [...run.pauses ?? [], { at: now }].slice(-20);
+  }
+  log(run, now, t.verdict === "landed" || t.verdict === "sent" ? "info" : "warn", `Paused after the tried window: ${t.why ?? ""} Continue sends the rest.`);
+}
+async function stepTrial(run, deps) {
+  const t = run.trial;
+  const c = run.config.collect;
+  if (!t || !c || t.state === "done" || t.state === "paused")
+    return;
+  const now = deps.now();
+  const nowSec = Math.floor(now / 1e3);
+  const land = c.land;
+  const query = trialQuery(c, t.latest);
+  if (t.state === "sending") {
+    if (query && trialNeedsBaseline(run)) {
+      const r = await search(t, deps, query, t.earliest, nowSec + 3600);
+      if (r && "rows" in r)
+        t.baseline = readCounts(r.rows[0]);
+      if (r && "error" in r) {
+        t.baseline = { found: 0, retimed: 0, readTime: 0, inMain: 0 };
+        log(run, now, "warn", `Could not count what ${land.dataset} already holds in the tried window (${r.error}); the check counts everything there.`);
+      }
+      return;
+    }
+    const chunk = run.chunks.find((x) => x.id === t.chunkId);
+    if (!chunk || !isChunkTerminal(chunk))
+      return;
+    t.sentAt = now;
+    t.sent = chunk.sentCount ?? chunk.eventCount ?? 0;
+    if (chunk.status !== "completed") {
+      t.verdict = "failed";
+      t.why = `The tried window's Collector run ${chunk.status}${chunk.error ? `: ${chunk.error}` : ""}.`;
+      return pauseForUser(run, t, now);
+    }
+    if (!query || !land) {
+      t.verdict = "sent";
+      t.why = `The Collector sent ${t.sent.toLocaleString("en-US")} events to ${c.output || "the group's Routes"}. Check them there.`;
+      return pauseForUser(run, t, now);
+    }
+    t.state = "checking";
+    t.checkFrom = now;
+    t.checkAt = now + (land.kind === "lake" ? TRIAL_LAKE_WAIT_MS : 1e4);
+    log(run, now, "info", `The tried window sent ${t.sent.toLocaleString("en-US")} events; ${land.kind === "lake" ? "checking Lake once it has written its files (about 5 minutes)" : "checking where they landed"}.`);
+    return;
+  }
+  if (!query || !land)
+    return;
+  if (!t.settled) {
+    if ((t.checkAt ?? 0) > now && !t.jobId)
+      return;
+    const r = await search(t, deps, query, t.earliest, nowSec + 3600);
+    if (!r)
+      return;
+    if ("error" in r) {
+      t.error = r.error;
+      t.verdict = "none";
+      t.why = `The check could not run: ${r.error}. Search the dataset yourself, then Continue or Stop.`;
+      return pauseForUser(run, t, now);
+    }
+    delete t.error;
+    const counts = minus(readCounts(r.rows[0]), t.baseline);
+    t.prevFound = t.counts?.found;
+    t.counts = counts;
+    const deadline = (t.checkFrom ?? now) + (land.kind === "lake" ? TRIAL_LAKE_WAIT_MS + TRIAL_LAKE_DEADLINE_MS : TRIAL_LAKEHOUSE_DEADLINE_MS);
+    const all = counts.found + counts.retimed + counts.readTime + counts.inMain >= (t.sent ?? 0);
+    const stable2 = t.prevFound === counts.found && counts.found > 0;
+    if (!(all || stable2) && now < deadline) {
+      t.checkAt = now + TRIAL_CHECK_MS;
+      return;
+    }
+    t.settled = true;
+  }
+  if (!t.sample && t.counts && t.counts.found > 0) {
+    const sq = trialSampleQuery(c, t.latest);
+    const r = sq ? await search(t, deps, sq, t.earliest, t.latest) : { rows: [] };
+    if (!r)
+      return;
+    t.sample = "rows" in r ? r.rows.slice(0, 5) : [];
+  }
+  const v = trialVerdict(t, land.kind, land.dataset, true);
+  t.verdict = v.verdict;
+  t.why = v.why;
+  pauseForUser(run, t, now);
+}
+function recheckTrial(run, now) {
+  const t = run.trial;
+  if (!t || t.state !== "paused" || !run.config.collect?.land)
+    return false;
+  t.state = "checking";
+  t.checkAt = now;
+  t.checkFrom = now;
+  delete t.counts;
+  delete t.settled;
+  delete t.prevFound;
+  delete t.sample;
+  delete t.jobId;
+  return true;
+}
+
 // shared/schema.ts
 var REF = String.raw`(?:\[\s*"(?:[^"\\]|\\.)*"\s*\]|[A-Za-z_][A-Za-z0-9_.]*)`;
 var DS_EQ = String.raw`dataset\s*==\s*("(?:[^"\\]|\\.)*")`;
@@ -5300,6 +5617,8 @@ var IFF_ITEM = new RegExp(String.raw`^(${REF})\s*=\s*iff\(\s*((?:${DS_EQ}\s*(?:o
 var COPY_ITEM = new RegExp(String.raw`^(${REF})\s*=\s*(${REF})$`);
 
 // shared/flow.ts
+var DEFAULT_STALL_MINUTES = 15;
+var DEFAULT_LAUNCH_GAP_SECONDS = 10;
 var PROGRESS_SAMPLE_MS = 6e4;
 var FLOW_MIN_WINDOW_MS = 5 * 6e4;
 var FLOW_MAX_WINDOW_MS = 30 * 6e4;
@@ -5648,13 +5967,13 @@ function sharingText(sh) {
   return void 0;
 }
 function sharingSettings(s) {
-  const num2 = (v, d, lo, hi) => typeof v === "number" && Number.isFinite(v) ? Math.min(hi, Math.max(lo, Math.round(v))) : d;
+  const num4 = (v, d, lo, hi) => typeof v === "number" && Number.isFinite(v) ? Math.min(hi, Math.max(lo, Math.round(v))) : d;
   const mode = s.sharingMode === "off" || s.sharingMode === "advise" || s.sharingMode === "ask" || s.sharingMode === "auto" ? s.sharingMode : DEFAULT_SHARING.mode;
   return {
     mode,
-    busyAt: num2(s.sharingBusyAt, DEFAULT_SHARING.busyAt, 1, 100),
-    quietMinutes: num2(s.sharingQuietMinutes, DEFAULT_SHARING.quietMinutes, 1, 120),
-    askSeconds: num2(s.sharingAskSeconds, DEFAULT_SHARING.askSeconds, 10, 600),
+    busyAt: num4(s.sharingBusyAt, DEFAULT_SHARING.busyAt, 1, 100),
+    quietMinutes: num4(s.sharingQuietMinutes, DEFAULT_SHARING.quietMinutes, 1, 120),
+    askSeconds: num4(s.sharingAskSeconds, DEFAULT_SHARING.askSeconds, 10, 600),
     fairShare: typeof s.sharingFairShare === "boolean" ? s.sharingFairShare : DEFAULT_SHARING.fairShare
   };
 }
@@ -6202,6 +6521,8 @@ async function launchChunks(run, deps) {
     if (batch.length >= slots)
       break;
     if (c.status !== "pending" || !run.startNow && (c.notBefore ?? 0) > now0 || c.resume)
+      continue;
+    if (!trialAllows(run, c.id))
       continue;
     if (deps.canSpend && !deps.canSpend(calls + (batch.length ? 1 : 4)))
       break;
@@ -8381,66 +8702,89 @@ async function setupCollect(run, deps) {
       }
       return false;
     }
+    if (cfg.land)
+      await prepareDatasets(run, deps, cfg);
+    const land = cfg.land;
+    const wantOut = land?.kind === "lake" && cfg.output && isAppLakeOutput(cfg.output) ? { ...buildLakeOutput(land.dataset, land.create?.format), id: cfg.output } : void 0;
+    let haveOut;
     if (cfg.output) {
-      const outputs = new Set((await deps.api.streamOutputs(g)).map((o) => String(o.id)));
-      if (!outputs.has(cfg.output))
+      const outputs = await deps.api.streamOutputs(g);
+      haveOut = outputs.find((o) => String(o.id) === cfg.output);
+      if (!haveOut && !wantOut)
         throw new Refused(`Worker Group ${g} has no Destination ${cfg.output}.`);
       if (cfg.pipeline && !await deps.api.streamPipelineExists(g, cfg.pipeline))
         throw new Refused(`Worker Group ${g} has no Pipeline ${cfg.pipeline}.`);
     }
+    const outSame = !wantOut || sameLakeOutput(haveOut, wantOut);
     const id = collectorId(cfg.source);
     s.jobId = id;
     const have = await deps.api.savedCollector(g, id);
-    if (cfg.source.kind === "saved") {
+    const isSaved = cfg.source.kind === "saved";
+    if (isSaved) {
       if (!have)
         throw new Refused(`Worker Group ${g} has no saved Collector ${id}.`);
       if (have.type !== "collection")
         throw new Refused(`${id} in Worker Group ${g} is not a Collector.`);
-      ready(run, now, `Using Collector ${id} (${have.collector?.type ?? "collector"}) in Worker Group ${g}${target(cfg)}. Nothing changed in Stream.`);
-      return true;
+      if (outSame && !s.outputSaved) {
+        ready(run, now, `Using Collector ${id} (${have.collector?.type ?? "collector"}) in Worker Group ${g}${target(cfg)}. Nothing changed in Stream.`);
+        return true;
+      }
     }
     if (cfg.source.kind === "s3") {
       const cloud = await deps.api.groupCloud(g).catch(() => void 0);
       if (cloud?.provider === "azure")
         throw new Refused(`Worker Group ${g} runs on Azure, and Azure-based Workers have no AWS identity, so the S3 Collector couldn't sign in with a role. Save an S3 Collector with access keys (or a secret) in Stream and choose A saved Collector, or use an AWS-based group.`);
     }
-    const want = buildCollector(cfg.source, `Saved by the Chunker app for Stream Replay (first used by run ${run.config.name}).`);
+    const want = cfg.source.kind === "saved" ? void 0 : buildCollector(cfg.source, `Saved by the Chunker app for Stream Replay (first used by run ${run.config.name}).`);
     const spec = cfg.source.kind === "s3" ? cfg.source.newRuleset : void 0;
     const wantRs = spec ? buildAppRuleset(spec) : void 0;
     const haveRs = wantRs ? await deps.api.streamBreaker(g, String(wantRs.id)) : void 0;
     const rsSame = !wantRs || sameRuleset(haveRs, wantRs);
-    const resumeCommit = (!!s.saved || !!s.rulesetSaved) && !!have && sameCollector(have, want) && rsSame;
-    const note2 = (savedJobs, savedRules) => deps.noteObjects?.([{ group: g, kind: "collector", id, saved: savedJobs }, ...collectorRulesets(cfg.source).map((r) => ({ group: g, kind: "ruleset", id: r, saved: savedRules && r === wantRs?.id }))], run);
-    if (have && sameCollector(have, want) && rsSame && !resumeCommit) {
+    const jobsSame = !want || !!have && sameCollector(have, want);
+    const resumeCommit = (!!s.saved || !!s.rulesetSaved || !!s.outputSaved) && jobsSame && rsSame && outSame;
+    const note2 = (savedJobs, savedRules) => deps.noteObjects?.([
+      ...isSaved ? [] : [{ group: g, kind: "collector", id, saved: savedJobs }],
+      ...collectorRulesets(cfg.source).map((r) => ({ group: g, kind: "ruleset", id: r, saved: savedRules && r === wantRs?.id })),
+      ...wantOut ? [{ group: g, kind: "lake", id: String(wantOut.id) }] : []
+    ], run);
+    if (jobsSame && rsSame && outSame && !resumeCommit) {
       if (s.hold)
         endHold(run, s, now);
       await note2(false, false);
-      ready(run, now, `Using Collector ${id}${wantRs ? ` and Event Breaker ruleset ${String(wantRs.id)}` : ""}, saved by an earlier run, in Worker Group ${g}${target(cfg)}. Nothing changed in Stream.`);
+      ready(run, now, `Using Collector ${id}${wantRs ? ` and Event Breaker ruleset ${String(wantRs.id)}` : ""}${wantOut ? ` and Lake Destination ${String(wantOut.id)}` : ""}, saved by an earlier run, in Worker Group ${g}${target(cfg)}. Nothing changed in Stream.`);
       return true;
     }
-    const writesJobs = !have || !sameCollector(have, want) || !!s.saved;
+    const writesJobs = !jobsSame || !!s.saved;
     const writesRules = !rsSame || !!s.rulesetSaved;
-    const mine = (p) => writesJobs && isJobsFile(p) || writesRules && isBreakersFile(p);
-    const wroteBefore = (p) => !!s.saved && isJobsFile(p) || !!s.rulesetSaved && isBreakersFile(p);
+    const writesOuts = !outSame || !!s.outputSaved;
+    const mine = (p) => writesJobs && isJobsFile(p) || writesRules && isBreakersFile(p) || writesOuts && isOutputsFile(p);
+    const wroteBefore = (p) => !!s.saved && isJobsFile(p) || !!s.rulesetSaved && isBreakersFile(p) || !!s.outputSaved && isOutputsFile(p);
+    const what = `its ${[writesJobs ? "Collector" : "", wantRs && writesRules ? "Event Breaker ruleset" : "", writesOuts ? "Lake Destination" : ""].filter(Boolean).join(" and ") || "Collector"}`;
     const before = await deps.api.versionStatus(g);
     const theirs = (before ? statusPaths(before) : []).filter((p) => p.startsWith(`groups/${g}/`));
     const shared = theirs.filter((p) => !wroteBefore(p) && (mine(p) || !!wantRs && isBreakersFile(p)));
     if (shared.length)
-      return hold(run, s, now, `Worker Group ${g} has someone else's uncommitted changes in ${shortFiles(shared, g)}, the file${shared.length === 1 ? "" : "s"} the app would commit ${wantRs && writesJobs ? "its Collector and Event Breaker ruleset" : wantRs ? "its Event Breaker ruleset" : "its Collector"} in. Cribl commits whole files, so committing now would take their change along. Commit or undo it in Stream and the run carries on by itself.`, "commit");
+      return hold(run, s, now, `Worker Group ${g} has someone else's uncommitted changes in ${shortFiles(shared, g)}, the file${shared.length === 1 ? "" : "s"} the app would commit ${what} in. Cribl commits whole files, so committing now would take their change along. Commit or undo it in Stream and the run carries on by itself.`, "commit");
     s.baseVersion = await deps.api.groupConfigVersion(g);
     const changed = s.baseVersion ? await deps.api.filesChangedSince(g, s.baseVersion).catch(() => void 0) : void 0;
     const others = undeployedChanges(g, changed, before);
     if (others.length)
-      return hold(run, s, now, `Worker Group ${g} has changes committed but not deployed (${shortFiles(others, g)}). A deploy makes every commit up to it live, so deploying the Collector would make those live too. Deploy or revert them in Stream and the run carries on by itself.`, "deploy");
+      return hold(run, s, now, `Worker Group ${g} has changes committed but not deployed (${shortFiles(others, g)}). A deploy makes every commit up to it live, so deploying ${what} would make those live too. Deploy or revert them in Stream and the run carries on by itself.`, "deploy");
     if (s.hold)
       endHold(run, s, now);
     if (!resumeCommit) {
       const rulesNow = !!wantRs && !rsSame;
-      const jobsNow = !have || !sameCollector(have, want);
+      const jobsNow = !jobsSame;
+      const outsNow = !outSame;
       if (rulesNow)
         s.rulesetSaved = true;
       if (jobsNow)
         s.saved = true;
+      if (outsNow) {
+        s.outputSaved = true;
+        if (!s.createdOutputs?.includes(String(wantOut.id)) && !haveOut)
+          (s.createdOutputs ??= []).push(String(wantOut.id));
+      }
       await deps.checkpoint?.(run);
       if (wantRs && rulesNow) {
         await deps.api.saveBreaker(g, wantRs, !!haveRs);
@@ -8448,18 +8792,23 @@ async function setupCollect(run, deps) {
       }
       if (jobsNow)
         await deps.api.saveCollector(g, want, !!have);
+      if (outsNow) {
+        await deps.api.putStreamOutput(g, wantOut);
+        log(run, deps.now(), "info", `${haveOut ? "Updated" : "Added"} Cribl Lake Destination ${String(wantOut.id)} in Worker Group ${g}, writing to Lake dataset ${land.dataset}${land.kind === "lake" && land.create?.format === "parquet" ? " as Parquet" : ""}. It stays for later runs; the Stream map lists it.`);
+      }
       await note2(jobsNow, rulesNow);
     }
     const after = await deps.api.versionStatus(g);
     const ours = (after ? statusPaths(after) : []).filter((p) => p.startsWith(`groups/${g}/`) && mine(p) && (wroteBefore(p) || !theirs.includes(p)));
     const leftAlone = (after ? statusPaths(after) : []).filter((p) => p.startsWith(`groups/${g}/`) && !ours.includes(p));
-    if (!resumeCommit && (!have || !sameCollector(have, want)))
+    if (!resumeCommit && !jobsSame && cfg.source.kind !== "saved")
       log(run, deps.now(), "info", `${have ? "Updated" : "Saved"} Collector ${id} in Worker Group ${g} (${cfg.source.kind === "lake" ? `Cribl Lake dataset ${cfg.source.dataset}` : `S3 bucket ${cfg.source.bucket}${cfg.source.path ? `, path ${cfg.source.path}` : ""}, ${cfg.source.assumeRoleArn ? "assuming the role you gave" : "with the Workers' IAM role"}`}${collectorRulesets(cfg.source).length ? `, Event Breakers ${collectorRulesets(cfg.source).join(", ")}` : ""}).`);
     if (!ours.length) {
       ready(run, deps.now(), `Collector ${id} has nothing to commit in Worker Group ${g}; starting now.`);
       return true;
     }
-    const commit = await deps.api.commitFiles(g, ours, `Chunker: ${writesJobs ? `Collector ${id}` : ""}${writesJobs && wantRs && writesRules ? " and " : ""}${wantRs && writesRules ? `Event Breaker ruleset ${String(wantRs.id)}` : ""} for Stream Replay run ${run.config.name}`);
+    const named2 = [writesJobs ? `Collector ${id}` : "", wantRs && writesRules ? `Event Breaker ruleset ${String(wantRs.id)}` : "", writesOuts && wantOut ? `Lake Destination ${String(wantOut.id)}` : ""].filter(Boolean).join(" and ");
+    const commit = await deps.api.commitFiles(g, ours, `Chunker: ${named2} for Stream Replay run ${run.config.name}`);
     if (!commit) {
       ready(run, deps.now(), `Collector ${id} was already committed in Worker Group ${g}; starting now.`);
       return true;
@@ -8493,7 +8842,43 @@ async function setupCollect(run, deps) {
   }
 }
 function target(cfg) {
+  if (cfg.land)
+    return `, landing in ${landText(cfg.land)} through Destination ${cfg.output}`;
   return cfg.output ? `, sending straight to Destination ${cfg.output}${cfg.pipeline && cfg.pipeline !== "passthru" ? ` through Pipeline ${cfg.pipeline}` : ""}` : ", sending through the group's Routes";
+}
+var isOutputsFile = (path) => /(^|\/)local\/cribl\/outputs\.yml$/.test(path);
+function sameLakeOutput(have, want) {
+  return !!have && have.type === want.type && have.destPath === want.destPath && (have.format ?? "json") === want.format && have.dynamicDataset !== true;
+}
+async function prepareDatasets(run, deps, cfg) {
+  const land = cfg.land;
+  const s = run.collect;
+  const key = `${land.kind}:${land.dataset}`;
+  if (land.kind === "lakehouse") {
+    if (land.create && !s.createdDatasets?.includes(key)) {
+      if (!land.engine)
+        throw new Refused("Choose the Lakehouse engine for the new dataset.");
+      const range = newDatasetRange(run.config.earliest, Math.floor(deps.now() / 1e3));
+      const made = await deps.api.createSearchDataset(land.dataset, land.engine, land.create.retentionDays, `Created by the Chunker app for Stream Replay run ${run.config.name}.`, range);
+      (s.createdDatasets ??= []).push(key);
+      await deps.checkpoint?.(run);
+      log(run, deps.now(), "info", made ? `Created Lakehouse dataset ${land.dataset} on engine ${land.engine} (${land.create.retentionDays} days retention, expecting events from ${range.earliest} on, so the replay keeps its own times).` : `Lakehouse dataset ${land.dataset} already exists; using it as it is.`);
+    }
+    if (land.widen && !s.widened?.includes(land.dataset)) {
+      await deps.api.setDatasetEarliest(land.dataset, land.widen);
+      (s.widened ??= []).push(land.dataset);
+      await deps.checkpoint?.(run);
+      log(run, deps.now(), "info", `Widened Lakehouse dataset ${land.dataset} to expect events from ${land.widen} on, so older events keep their own time.`);
+    }
+    return;
+  }
+  if (land.create && !s.createdDatasets?.includes(key)) {
+    const datatypes = land.datatype ? [land.datatype] : void 0;
+    const made = await createLakeDatasetLogged(run, deps, land.lakeId ?? "default", land.dataset, { retentionDays: land.create.retentionDays, searchVersion: land.create.searchVersion, format: land.create.format }, `Created by the Chunker app for Stream Replay run ${run.config.name}.`, datatypes);
+    (s.createdDatasets ??= []).push(key);
+    await deps.checkpoint?.(run);
+    log(run, deps.now(), "info", made ? `Created Lake dataset ${land.dataset} (${land.create.retentionDays} days retention, ${land.create.format ?? "json"}${land.datatype ? `, Search reads it as ${land.datatype}` : ""}).` : `Lake dataset ${land.dataset} already exists; using it as it is.`);
+  }
 }
 function ready(run, now, message, level = "info") {
   const s = run.collect;
@@ -8811,6 +9196,8 @@ async function stepRun(input, deps) {
         delete run.load;
       if (run.status === "running")
         await watchStream(run, deps);
+      if (run.engine === deps.engine && run.trial && run.collect?.state === "ready")
+        await stepTrial(run, deps);
       if (run.config.adaptive)
         adaptChunks(run, now);
       const capFirst = !run.searchCap;
@@ -9635,8 +10022,8 @@ function inventoryOf(snap, records, runs, active, c, now) {
     if (!isAppId(o.id))
       continue;
     const lake = isAppLakeOutput(String(o.id));
-    const ds3 = o.destPath ?? o.dest;
-    add(lake ? "lake" : "router", o, { reusable: !lake && isSharedRouteId(String(o.id)), ...lake && typeof ds3 === "string" ? { dataset: ds3, detail: `Lake dataset ${ds3}` } : {} });
+    const ds4 = o.destPath ?? o.dest;
+    add(lake ? "lake" : "router", o, { reusable: !lake && isSharedRouteId(String(o.id)), ...lake && typeof ds4 === "string" ? { dataset: ds4, detail: `Lake dataset ${ds4}` } : {} });
   }
   for (const i of items) {
     if (i.kind === "ruleset") {
@@ -11223,6 +11610,12 @@ var chunkLimitText = (s) => {
 };
 
 // shared/runs.ts
+function newRunId(now = Date.now()) {
+  return `${now.toString(36)}${Math.random().toString(36).slice(2, 7)}`;
+}
+function cacheDatasetId(runId) {
+  return `${CACHE_DATASET_PREFIX}${runId}`;
+}
 function validateConfig(config, settings) {
   return validateSetup(config, settings).map((i) => i.message);
 }
@@ -11340,13 +11733,19 @@ function createRun(config, engine, id, now, createdBy) {
   config = withDatasetSuffix(config, now);
   if (config.tags)
     config = { ...config, tags: resolveTags(config.tags, now, id) };
+  let chunks = config.source?.kind === "history" ? historyChunks(config.source) : planChunks(config.earliest, config.latest, config.chunkSeconds);
+  const tried = config.delivery === "collect" ? trialSeconds(config.collect) : void 0;
+  const t = tried !== void 0 ? withTrialChunk(chunks, config.order, tried) : void 0;
+  if (t)
+    chunks = t.chunks;
   return {
     id,
     v: 2,
     config,
     engine,
     status: "running",
-    chunks: config.source?.kind === "history" ? historyChunks(config.source) : planChunks(config.earliest, config.latest, config.chunkSeconds),
+    chunks,
+    ...t?.trial ? { trial: { state: "sending", ...t.trial } } : {},
     cache: config.delivery === "lake" ? { create: "pending", verify: "pending", send: "pending", cleanup: "pending" } : config.delivery === "export" ? {
       create: config.export?.create ? "pending" : "skipped",
       verify: config.export?.tag ? "pending" : "skipped",
@@ -11537,7 +11936,7 @@ function deliveryTarget(c) {
   if ((c.delivery === "direct" || c.delivery === "lake") && c.send)
     return `send:${c.send.url ? `url:${c.send.url}` : `group:${c.send.group}`}`;
   if (c.delivery === "collect" && c.collect)
-    return `collect:${c.collect.group}:${collectorId(c.collect.source)}:${c.collect.output ? `output:${c.collect.output}` : "routes"}`;
+    return `collect:${c.collect.group}:${collectorId(c.collect.source)}:${c.collect.output ? `output:${c.collect.output}` : "routes"}${c.collect.land ? `:land:${c.collect.land.dataset}` : ""}`;
   if (c.delivery === "export" && c.export)
     return `export:${c.export.kind}:${c.export.create?.baseId ?? c.export.datasetId}`;
   return void 0;
@@ -11594,7 +11993,8 @@ function summarize(run) {
     startAt: run.startAt,
     ...run.sharing && run.status === "running" && (run.sharing.state !== "normal" || run.sharing.ask || run.sharing.share !== void 0) ? { sharing: { state: run.sharing.state, text: sharingText(run.sharing), ...run.sharing.why ? { why: run.sharing.why } : {}, ...run.sharing.ask ? { ask: { why: run.sharing.ask.why, deadline: run.sharing.ask.deadline, at: run.sharing.ask.at } } : {} } } : {},
     stats: runStats2(run),
-    ...streamHoldOf(run)
+    ...streamHoldOf(run),
+    ...run.trial && run.trial.state !== "done" ? { trial: { state: run.trial.state, ...run.trial.verdict ? { verdict: run.trial.verdict } : {} } } : {}
   };
 }
 function streamHoldOf(run) {
@@ -11614,7 +12014,7 @@ function needsEngine(run) {
   if (run.pendingCancels?.length)
     return true;
   if (run.status === "paused")
-    return run.chunks.some((c) => c.status === "running" || c.status === "launching");
+    return run.chunks.some((c) => c.status === "running" || c.status === "launching") || run.trial?.state === "checking" || run.trial?.state === "sending";
   if (run.streamSetup?.some((s) => s.cleanup === "pending" || s.cleanup === "running") && FINISHED3.has(run.status))
     return true;
   if (run.streamSetup?.some((s) => s.cleanupUncommitted && s.cleanup === "completed" && s.cleanupWatchUntil !== void 0) && FINISHED3.has(run.status))
@@ -12198,11 +12598,19 @@ async function applyCommand(input, cmd, deps) {
       log(run, now, "info", `Paused by ${cmd.by ?? "user"}. No new chunks start${inFlight ? `; ${inFlight} running ${inFlight === 1 ? "chunk finishes" : "chunks finish"} first` : ""}.`);
       break;
     }
+    case "trialCheck": {
+      if (recheckTrial(run, now))
+        log(run, now, "info", `Checking the tried window again (${cmd.by ?? "user"}).`);
+      break;
+    }
     case "resume": {
       if (run.status !== "paused")
         break;
       run.status = "running";
       delete run.pausedAt;
+      if (run.pauseWhy === "trial" && run.trial)
+        run.trial.state = "done";
+      delete run.pauseWhy;
       run.startNow = true;
       const left = leafChunks(run.chunks).filter((c) => c.status === "pending").length;
       const at = pickUpPoint(run);
@@ -12721,6 +13129,10 @@ function waitingReason(run, now) {
   }
   if (run.collect?.state === "pending" && run.collect.hold)
     return `On hold: ${run.collect.hold}`;
+  if (run.trial && run.trial.state !== "done" && run.trial.state !== "sending")
+    return trialText(run.trial);
+  if (run.trial?.state === "sending" && run.trial.baseline === void 0 && run.config.collect?.land && !run.config.collect.land.create)
+    return `Counting what ${run.config.collect.land.dataset} already holds in the tried window, before sending it.`;
   if (run.collect?.state === "pending" && run.collect.deployedAt)
     return `Waiting for Worker Group ${run.config.collect?.group} to settle after the app's deploy${run.collect.settleWhy ? `: ${run.collect.settleWhy}` : ""}. The first chunk starts once every Worker is healthy on the new version (at most 3 minutes).`;
   const cleanup = (run.streamSetup ?? []).find((s) => s.cleanupUncommitted && s.cleanup === "completed");
@@ -12991,6 +13403,1148 @@ async function fireCopy(store, s, at, prev, opts, out) {
     await opts.notify(behindMessage(next, next.copy.behindWindows ?? step.behind, at)).catch(() => void 0);
 }
 
+// shared/benchmark.ts
+var DEST_LABEL = { lake: "Cribl Lake", lakehouse: "Lakehouse" };
+var SHAPE_LABEL = { whole: "whole events", split: "one event per record" };
+function copyLabel(c, withShape) {
+  return withShape ? `${DEST_LABEL[c.dest]} (${SHAPE_LABEL[c.shape]})` : DEST_LABEL[c.dest];
+}
+function benchTargets(b) {
+  const arr = !!b.spec.source.array;
+  const both = arr && new Set(b.copies.map((c) => c.shape)).size > 1;
+  return [
+    { key: "source", label: `Source: ${b.spec.source.datasetId}`, datasetId: b.spec.source.datasetId, stored: arr ? "whole" : "flat", role: "source" },
+    ...b.copies.filter((c) => !c.skipped).map((c) => ({
+      key: c.key,
+      label: copyLabel(c, both),
+      datasetId: c.datasetId,
+      stored: !arr ? "flat" : c.shape,
+      role: c.dest
+    }))
+  ];
+}
+var IDENT = /^[A-Za-z_][A-Za-z0-9_]*$/;
+var ref = (name) => IDENT.test(name) ? name : `['${name.replace(/'/g, "\\'")}']`;
+var ds3 = (c) => `dataset=${kqlString(c.dataset)}`;
+var needleOf = (c) => c.fields.needle;
+function kqlValue(v) {
+  const t = v.value.trim();
+  if (v.type === "boolean" && /^(true|false)$/i.test(t))
+    return t.toLowerCase();
+  if (v.type === "number" && /^-?\d+(\.\d+)?(e-?\d+)?$/i.test(t))
+    return t;
+  return kqlString(v.value);
+}
+function fieldsUsed(id, f) {
+  switch (id) {
+    case "groupBy":
+      return [f.groupBy];
+    case "needle":
+      return [f.needle.field];
+    case "timechart":
+      return [f.timeBy ?? f.groupBy];
+    case "filterCount":
+      return [f.filter.field];
+    case "distinct":
+      return [f.needle.field];
+    case "top10":
+      return [f.needle.field];
+    case "project":
+      return f.project ?? [];
+    default:
+      return [];
+  }
+}
+function unrollStage(array, fields) {
+  const lift = fields.filter((x, i, a) => a.indexOf(x) === i).map((f) => `${ref(f)}=_bench_r.${ref(f)}`);
+  return `extend _bench_o=parse_json(_raw) | extend _bench_r=_bench_o.${ref(array.field)} | mv-expand _bench_r${lift.length ? ` | extend ${lift.join(", ")}` : ""} | project-away _bench_o, _bench_r`;
+}
+function recordsOf(c, id) {
+  if (c.stored !== "whole" || !c.array)
+    return ds3(c);
+  return `${ds3(c)} | ${unrollStage(c.array, fieldsUsed(id, c.fields))}`;
+}
+function timechartSpan(seconds) {
+  const nice = [60, 300, 600, 900, 1800, 3600, 7200, 14400, 21600, 43200, 86400];
+  const s = nice.find((x) => seconds / x <= 60) ?? 86400;
+  return s % 3600 === 0 ? `${s / 3600}h` : `${s / 60}m`;
+}
+var BENCH_TESTS = [
+  {
+    id: "show",
+    title: "Show N events",
+    compare: "none",
+    what: "Returns the first events it finds, with no other terms. The quickest answer a dataset can give.",
+    why: "Nothing to filter or add up: the search stops once it has N events, so this mostly shows how fast a dataset starts answering (finding and opening the first files, or the engine replying).",
+    query: (c) => `${ds3(c)} | limit ${c.n}`
+  },
+  {
+    id: "count",
+    title: "Count the events",
+    compare: "stored",
+    what: "Counts every stored event in the window.",
+    why: "Every event in the window is counted, so this shows how fast the whole window is read. Lakehouse keeps counts ready on its engine; Lake and S3 read the files in the window.",
+    query: (c) => `${ds3(c)} | summarize Count=count()`
+  },
+  {
+    id: "records",
+    title: "Count the records",
+    compare: "all",
+    arrayOnly: true,
+    records: true,
+    what: "Counts the records inside the events. Whole events have to unroll their array at search time first.",
+    why: "A split copy already holds one record per event, so it just counts. Whole events are parsed and unrolled on every search: that is the price of not splitting at ingest.",
+    query: (c) => `${recordsOf(c, "records")} | summarize Records=count()`
+  },
+  {
+    id: "groupBy",
+    title: "Count by a field",
+    compare: "all",
+    records: true,
+    needs: ["groupBy"],
+    what: "Counts events for each value of a field, most first.",
+    why: "Reads one field of every event. Column-oriented storage (Parquet in Lake, Lakehouse) reads only that column; JSON files are read and parsed whole.",
+    query: (c) => `${recordsOf(c, "groupBy")} | summarize Count=count() by ${ref(c.fields.groupBy)} | sort by Count desc`
+  },
+  {
+    id: "needle",
+    title: "Find one value of a high-cardinality field",
+    compare: "all",
+    records: true,
+    needs: ["needle"],
+    what: "Looks for one exact value of a field that is different in nearly every event (a needle in a haystack).",
+    why: "Lakehouse can skip what can't match; Lake and S3 read every file in the window to find a few events.",
+    query: (c) => `${recordsOf(c, "needle")} | where ${ref(needleOf(c).field)} == ${kqlValue(needleOf(c))} | summarize Count=count()`
+  },
+  {
+    id: "timechart",
+    title: "Events over time",
+    compare: "all",
+    records: true,
+    needs: ["groupBy"],
+    what: "Counts events per time bucket, split by a field: the data behind a timechart.",
+    why: "A full read of the window grouped by time and one field: what most dashboards ask over and over.",
+    query: (c) => `${recordsOf(c, "timechart")} | timestats span=${timechartSpan(c.seconds)} Count=count() by ${ref(c.fields.timeBy ?? c.fields.groupBy)}`
+  },
+  {
+    id: "term",
+    title: "Search a term anywhere",
+    compare: "stored",
+    needs: ["needle"],
+    what: "Free-text search for the same value in the whole event, without naming the field.",
+    why: "Compare with Find one value: naming the field lets a dataset narrow faster than a text search through every event.",
+    query: (c) => `${ds3(c)} ${kqlString(needleOf(c).value)} | summarize Count=count()`
+  },
+  {
+    id: "filterCount",
+    title: "Filter, then count",
+    compare: "all",
+    records: true,
+    needs: ["filter"],
+    what: "Keeps events with a common value of a field, then counts them.",
+    why: "A typical first question in an investigation. A filter on a common value still reads much of the window.",
+    query: (c) => `${recordsOf(c, "filterCount")} | where ${ref(c.fields.filter.field)} == ${kqlValue(c.fields.filter)} | summarize Count=count()`
+  },
+  {
+    id: "distinct",
+    title: "Distinct values",
+    compare: "all",
+    records: true,
+    needs: ["needle"],
+    what: "Counts the different values of a high-cardinality field.",
+    why: "Heavier than a count: every value has to be kept and compared. Shows how a dataset copes with many distinct values.",
+    query: (c) => `${recordsOf(c, "distinct")} | summarize Distinct=dcount(${ref(needleOf(c).field)})`
+  },
+  {
+    id: "top10",
+    title: "Top 10 of a high-cardinality field",
+    compare: "all",
+    records: true,
+    needs: ["needle"],
+    what: "The 10 most common values of a field that has many.",
+    why: "Groups by a field with many values, then keeps the 10 largest: more work to group than Count by a field.",
+    query: (c) => `${recordsOf(c, "top10")} | summarize Count=count() by ${ref(needleOf(c).field)} | top 10 by Count`
+  },
+  {
+    id: "newest",
+    title: "Newest N, sorted",
+    compare: "none",
+    what: "The N most recent events, newest first.",
+    why: "Sorting needs every event in the window before the first can be returned, unlike Show N events.",
+    query: (c) => `${ds3(c)} | sort by _time desc | limit ${c.n}`
+  },
+  {
+    id: "project",
+    title: "Few columns",
+    compare: "none",
+    records: true,
+    needs: ["project"],
+    what: "Returns N events with only a few fields.",
+    why: "Column-oriented storage reads only the columns asked for; row-oriented files are read whole.",
+    query: (c) => `${recordsOf(c, "project")} | project _time, ${(c.fields.project ?? []).map(ref).join(", ")} | limit ${c.n}`
+  },
+  {
+    id: "narrow",
+    title: "A narrow slice of time",
+    compare: "stored",
+    what: "Counts the events in only the last tenth of the window.",
+    why: "Shows pruning by time: a dataset that knows which files or parts hold which times reads only those.",
+    query: (c) => `${ds3(c)} | summarize Count=count()`
+  },
+  {
+    id: "custom",
+    title: "Your own search",
+    compare: "none",
+    optional: true,
+    what: "Your own stages after the dataset, run the same way on every dataset.",
+    why: "Whatever your search does: the same rules apply (same window, one at a time).",
+    query: (c) => `${ds3(c)} ${(c.custom ?? "").trim().replace(/^\|?\s*/, "| ")}`
+  }
+];
+var testOf = (id) => BENCH_TESTS.find((t) => t.id === id);
+function testWindow(id, earliest, latest) {
+  if (id !== "narrow")
+    return { earliest, latest };
+  return { earliest: Math.floor(latest - Math.max(60, (latest - earliest) / 10)), latest };
+}
+function benchQuery(b, test, targetKey) {
+  const t = benchTargets(b).find((x) => x.key === targetKey);
+  if (!t)
+    throw new Error(`No dataset ${targetKey} in this benchmark.`);
+  const s = b.spec;
+  return testOf(test).query({ dataset: t.datasetId, stored: t.stored, array: s.source.array, fields: s.fields, n: s.n, seconds: s.latest - s.earliest, custom: s.custom });
+}
+function copyQuery(source, shape) {
+  const base = `dataset=${kqlString(source.datasetId)}`;
+  const a = source.array;
+  if (shape === "whole" || !a)
+    return base;
+  const keys = a.keys.length ? a.keys : [];
+  const lift = keys.map((k) => `${ref(k)}=_bench_r.${ref(k)}`);
+  return [
+    base,
+    "extend _bench_o=parse_json(_raw)",
+    `extend _bench_r=_bench_o.${ref(a.field)}`,
+    "mv-expand _bench_r",
+    `extend _raw=tostring(_bench_r)${lift.length ? `, ${lift.join(", ")}` : ""}`,
+    `project _time, _raw${keys.length ? `, ${keys.map(ref).join(", ")}` : ""}`
+  ].join(" | ");
+}
+function copyChunk(seconds) {
+  const sizes = [[300, "5m"], [900, "15m"], [1800, "30m"], [3600, "1h"], [7200, "2h"], [21600, "6h"]];
+  return (sizes.find(([s]) => seconds / s <= 24) ?? sizes[sizes.length - 1])[1];
+}
+function checkQuery2(t, array) {
+  const base = `dataset=${kqlString(t.datasetId)}`;
+  if (t.stored === "whole" && array) {
+    return `${base} | extend _bench_n=array_length(parse_json(_raw).${ref(array.field)}) | summarize events=count(), records=sum(_bench_n), first=min(_time), last=max(_time)`;
+  }
+  return `${base} | summarize events=count(), first=min(_time), last=max(_time)`;
+}
+var num2 = (v) => {
+  const n4 = typeof v === "string" && v.trim() !== "" ? Number(v) : typeof v === "number" ? v : NaN;
+  return Number.isFinite(n4) ? n4 : void 0;
+};
+function readCheck(key, rows) {
+  const r = rows[0] ?? {};
+  const events = num2(r.events) ?? 0;
+  const out = { key, events };
+  const records = num2(r.records);
+  if (records !== void 0)
+    out.records = records;
+  const first = num2(r.first);
+  const last = num2(r.last);
+  if (first !== void 0)
+    out.first = first;
+  if (last !== void 0)
+    out.last = last;
+  return out;
+}
+function gradeChecks(b, checks) {
+  const src = checks.find((c) => c.key === "source");
+  const problems = [];
+  if (!src || src.error)
+    return { checks, ok: false, problems: [`The source could not be counted${src?.error ? `: ${src.error}` : "."}`] };
+  const arr = !!b.spec.source.array;
+  const out = checks.map((c) => {
+    if (c.key === "source")
+      return c;
+    const copy = b.copies.find((x) => x.key === c.key);
+    if (!copy)
+      return c;
+    const expected = copy.shape === "split" && arr ? src.records ?? src.events ?? 0 : src.events ?? 0;
+    const ok = !c.error && c.events === expected && (c.first === void 0 || c.first >= b.spec.earliest - 1) && (c.last === void 0 || c.last < b.spec.latest + 1);
+    if (!ok) {
+      const label = copyLabel(copy, arr);
+      problems.push(c.error ? `${label}: ${c.error}` : c.events !== expected ? `${label} holds ${(c.events ?? 0).toLocaleString("en-US")} events; the source has ${expected.toLocaleString("en-US")}${copy.shape === "split" && arr ? " records" : ""}.` : `${label}: some events' time is outside the window (Lakehouse moves events outside a dataset's expected time range to now).`);
+    }
+    return { ...c, expected, ok };
+  });
+  return { checks: out, ok: problems.length === 0, problems };
+}
+function schedule(b, fromRound = 0) {
+  const targets = benchTargets(b);
+  const s = b.spec;
+  const out = [];
+  for (let r = fromRound; r < fromRound + s.repeats; r++) {
+    for (const test of s.tests) {
+      const w = testWindow(test, s.earliest, s.latest);
+      const k = r % targets.length;
+      for (const t of [...targets.slice(k), ...targets.slice(0, k)])
+        out.push({ test, target: t.key, round: r, earliest: w.earliest, latest: w.latest, status: "pending" });
+    }
+  }
+  return out;
+}
+function answerOf(test, rows) {
+  const f = testOf(test);
+  if (f.compare === "none")
+    return `${rows.length} rows`;
+  if (test === "groupBy" || test === "top10") {
+    const key = (r2) => Object.entries(r2).find(([k]) => k !== "Count" && !k.startsWith("_"))?.[1];
+    return rows.slice(0, 5).map((r2) => `${String(key(r2))}=${num2(r2.Count) ?? "?"}`).join(", ");
+  }
+  if (test === "timechart")
+    return `${rows.length} points`;
+  const r = rows[0];
+  if (!r)
+    return "0";
+  const v = num2(r.Count ?? r.Records ?? r.Distinct);
+  return v === void 0 ? void 0 : String(v);
+}
+function median2(xs) {
+  if (!xs.length)
+    return void 0;
+  const s = [...xs].sort((a, b) => a - b);
+  const m = Math.floor(s.length / 2);
+  return s.length % 2 ? s[m] : (s[m - 1] + s[m]) / 2;
+}
+function geoMean(xs) {
+  const ok = xs.filter((x) => x > 0 && Number.isFinite(x));
+  if (!ok.length)
+    return void 0;
+  return Math.exp(ok.reduce((a, x) => a + Math.log(x), 0) / ok.length);
+}
+function testRows(b) {
+  const targets = benchTargets(b);
+  return b.spec.tests.map((test) => {
+    const cells = targets.map((t) => {
+      const xs = b.execs.filter((e) => e.test === test && e.target === t.key);
+      const done = xs.filter((e) => e.status === "done" && e.runMs !== void 0);
+      const runs = done.map((e) => e.runMs);
+      const first = done.find((e) => e.round === Math.min(...done.map((d) => d.round)));
+      const warm = done.filter((e) => e !== first).map((e) => e.runMs);
+      const failed = xs.filter((e) => e.status === "failed" || e.status === "timeout");
+      return {
+        target: t.key,
+        runMs: median2(runs),
+        totalMs: median2(done.map((e) => e.totalMs ?? e.runMs)),
+        waitMs: median2(done.map((e) => e.waitMs ?? 0)),
+        ...first ? { coldMs: first.runMs } : {},
+        ...warm.length ? { warmMs: median2(warm) } : {},
+        bytes: median2(done.filter((e) => e.bytes !== void 0).map((e) => e.bytes)),
+        events: median2(done.filter((e) => e.events !== void 0).map((e) => e.events)),
+        done: done.length,
+        failed: failed.length,
+        ...failed[0]?.error ? { error: failed[0].error } : failed[0] ? { error: failed[0].status === "timeout" ? "Timed out" : "Failed" } : {}
+      };
+    });
+    const base = cells.find((c) => c.target === "source")?.runMs;
+    for (const c of cells)
+      if (base !== void 0 && c.runMs)
+        c.speedup = base / c.runMs;
+    const ranked = cells.filter((c) => c.runMs !== void 0).sort((a, z) => a.runMs - z.runMs);
+    return { test, cells, ...ranked[0] ? { fastest: ranked[0].target } : {} };
+  });
+}
+function targetResults(b, rows = testRows(b)) {
+  return benchTargets(b).map((target2) => {
+    const cells = rows.map((r) => r.cells.find((c) => c.target === target2.key)).filter(Boolean);
+    const ok = cells.filter((c) => c.runMs !== void 0);
+    return {
+      target: target2,
+      speedup: target2.key === "source" ? 1 : geoMean(ok.map((c) => c.speedup ?? NaN)),
+      totalMs: ok.length ? ok.reduce((a, c) => a + c.runMs, 0) : void 0,
+      wins: rows.filter((r) => r.fastest === target2.key).length,
+      tests: ok.length,
+      failed: cells.filter((c) => c.failed > 0 && c.runMs === void 0).length
+    };
+  });
+}
+function fmtTimes(x) {
+  if (x === void 0)
+    return "\u2014";
+  if (x >= 10)
+    return `${Math.round(x)}\xD7`;
+  return `${x.toFixed(1)}\xD7`;
+}
+function speedWords(x) {
+  if (x === void 0)
+    return "not compared";
+  if (x >= 1.1)
+    return `${fmtTimes(x)} faster`;
+  if (x <= 0.9)
+    return `${fmtTimes(1 / x)} slower`;
+  return "about the same speed";
+}
+function headline(b) {
+  const res = targetResults(b).filter((r) => r.target.key !== "source" && r.speedup !== void 0 && r.tests > 0);
+  if (!res.length)
+    return void 0;
+  const n4 = Math.max(...res.map((r) => r.tests));
+  const parts = res.sort((a, z) => (z.speedup ?? 0) - (a.speedup ?? 0)).map((r) => `${r.target.label} ${speedWords(r.speedup)}`);
+  return `On the same ${n4} ${n4 === 1 ? "search" : "searches"} over the same window: ${parts.join("; ")} than the source (typical search, geometric mean).`;
+}
+function benchSummary(b) {
+  return {
+    id: b.id,
+    name: b.name,
+    createdAt: b.createdAt,
+    updatedAt: b.updatedAt,
+    phase: b.phase,
+    ...b.hold ? { hold: b.hold } : {},
+    source: b.spec.source.datasetId,
+    earliest: b.spec.earliest,
+    latest: b.spec.latest,
+    ...b.spec.timeZone ? { timeZone: b.spec.timeZone } : {},
+    copies: b.copies.map((c) => ({ shape: c.shape, dest: c.dest, datasetId: c.datasetId })),
+    done: b.execs.filter((e) => e.status !== "pending" && e.status !== "running").length,
+    total: b.execs.length,
+    ...headline(b) ? { headline: headline(b) } : {}
+  };
+}
+
+// shared/benchStore.ts
+var BENCH_DOC = "bench/doc/";
+var BENCH_SUM = "bench/sum/";
+var BENCH_ACTIVE = "bench/active/";
+var BENCH_CMD = "bench/cmd/";
+var partPrefix2 = (id) => `bench/part/${id}/`;
+var partKey2 = (id, gen, n4) => `${partPrefix2(id)}${gen}/${n4}`;
+var ACTIVE2 = /* @__PURE__ */ new Set(["copy", "wait", "verify", "search"]);
+var benchActive = (b) => ACTIVE2.has(b.phase);
+var BenchStore = class {
+  constructor(kv) {
+    this.kv = kv;
+  }
+  async get(id) {
+    const head = await this.kv.get(`${BENCH_DOC}${id}`);
+    if (!isPacked(head))
+      return head;
+    const rest = [];
+    if (head.parts > 1 && head.gen) {
+      for (let n4 = 1; n4 < head.parts; n4++) {
+        const part = await this.kv.get(partKey2(id, head.gen, n4));
+        if (typeof part !== "string")
+          throw new Error(`Benchmark "${id}" is stored in parts and part ${n4} is missing.`);
+        rest.push(part);
+      }
+    }
+    return unpackDoc(head, rest);
+  }
+  /** Writes the document, its row and its active marker (marker first when it becomes active, deleted last). */
+  async save(b) {
+    const gen = `${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`;
+    const { head, parts } = packDoc(b, gen);
+    const old = parts.length || isPacked(head) ? await this.kv.keys(partPrefix2(b.id)).catch(() => []) : [];
+    if (benchActive(b))
+      await this.kv.put(`${BENCH_ACTIVE}${b.id}`, b.updatedAt);
+    for (const [i, part] of parts.entries())
+      await this.kv.put(partKey2(b.id, gen, i + 1), part);
+    await this.kv.put(`${BENCH_DOC}${b.id}`, head);
+    await this.kv.put(`${BENCH_SUM}${b.id}`, benchSummary(b));
+    for (const k of old)
+      if (!k.startsWith(`${partPrefix2(b.id)}${gen}/`))
+        await this.kv.delete(k).catch(() => void 0);
+    if (!benchActive(b))
+      await this.kv.delete(`${BENCH_ACTIVE}${b.id}`).catch(() => void 0);
+  }
+  async list() {
+    const keys = await this.kv.keys(BENCH_SUM);
+    const rows = await Promise.all(keys.map((k) => this.kv.get(k).catch(() => void 0)));
+    return rows.filter((r) => !!r).sort((a, b) => b.createdAt - a.createdAt);
+  }
+  async activeIds() {
+    return (await this.kv.keys(BENCH_ACTIVE)).map((k) => k.slice(BENCH_ACTIVE.length));
+  }
+  /** Deletes the benchmark's record only: its copies (datasets) and copy runs stay. */
+  async delete(id) {
+    await this.kv.delete(`${BENCH_ACTIVE}${id}`).catch(() => void 0);
+    await this.kv.delete(`${BENCH_SUM}${id}`);
+    await this.kv.delete(`${BENCH_DOC}${id}`);
+    for (const k of await this.kv.keys(partPrefix2(id)).catch(() => []))
+      await this.kv.delete(k).catch(() => void 0);
+    for (const k of await this.kv.keys(`${BENCH_CMD}${id}/`).catch(() => []))
+      await this.kv.delete(k).catch(() => void 0);
+  }
+  async queueCommand(id, cmd) {
+    await this.kv.put(`${BENCH_CMD}${id}/${cmd.at}${Math.random().toString(36).slice(2, 5)}`, cmd);
+  }
+  /** Commands waiting for the benchmark, oldest first, with their keys (deleted once applied and saved). */
+  async peekCommands(id) {
+    const keys = (await this.kv.keys(`${BENCH_CMD}${id}/`)).sort();
+    const commands = [];
+    const kept = [];
+    for (const k of keys) {
+      const c = await this.kv.get(k).catch(() => void 0);
+      kept.push(k);
+      if (c)
+        commands.push(c);
+    }
+    return { commands, keys: kept };
+  }
+  async ackCommands(keys) {
+    for (const k of keys)
+      await this.kv.delete(k).catch(() => void 0);
+  }
+};
+
+// shared/agent/spec.ts
+var SPEC_DELIVERIES = ["search", "direct", "lake", "export-lake", "export-search", "collect"];
+function routingFromSpec(r) {
+  const lake = (r.routeToLake ?? []).filter((l) => l && typeof l.dataset === "string" && l.dataset.trim());
+  if (r.routeTo?.length || lake.length) {
+    const lakeOutputs = lake.map((l) => ({
+      datasetId: l.dataset.trim(),
+      ...l.createDataset ? { create: { retentionDays: l.retentionDays ?? 30, ...l.lakeVersion ? { searchVersion: l.lakeVersion } : {} } } : {}
+    }));
+    const out = { mode: "route", outputs: [...(r.routeTo ?? []).map(String), ...lakeOutputs.map((l) => lakeOutputId(l.datasetId))], cleanup: r.routeCleanup ?? "remove", enableSource: r.enableSource || void 0 };
+    if (lakeOutputs.length)
+      out.lakeOutputs = lakeOutputs;
+    out.reuse = r.routeReuse !== false;
+    if (out.reuse)
+      out.reuseCleanup = r.routeCleanup ?? "remove";
+    if (r.routePipeline?.trim() && r.routePipeline.trim() !== "passthru")
+      out.pipeline = r.routePipeline.trim();
+    return out;
+  }
+  if (r.manualRouting)
+    return { mode: "manual", outputs: [], cleanup: "remove" };
+  return void 0;
+}
+function destinationsFromSpec(list2, lakeId) {
+  return list2.map((d, i) => {
+    const id = `d${i + 1}`;
+    if (d.kind === "stream") {
+      const routing = routingFromSpec(d);
+      return { id, kind: "stream", send: d.url ? { group: CUSTOM_URL_GROUP, url: d.url.trim(), tee: false, routing } : { group: d.group ?? "default", tee: false, routing } };
+    }
+    return {
+      id,
+      kind: d.kind,
+      export: {
+        kind: d.kind,
+        datasetId: (d.dataset ?? "").trim(),
+        lakeId: d.kind === "lake" ? lakeId : void 0,
+        tag: d.tag ?? true,
+        create: !d.createDataset ? void 0 : d.kind === "lake" ? { retentionDays: d.retentionDays ?? 30, searchVersion: d.lakeVersion ?? "v2" } : { retentionDays: d.retentionDays ?? 30, engineId: (d.engine ?? "").trim(), newEngine: d.newEngineSize ? { tierSize: d.newEngineSize } : void 0 }
+      }
+    };
+  });
+}
+var REL = /^-(\d+(?:\.\d+)?)\s*(s|m|h|d|w)$/i;
+var REL_SECONDS = { s: 1, m: 60, h: 3600, d: 86400, w: 604800 };
+function parseTime(v, nowSec) {
+  if (v === void 0 || v === "")
+    return void 0;
+  if (typeof v === "number")
+    return Number.isFinite(v) ? Math.floor(v > 1e12 ? v / 1e3 : v) : void 0;
+  const t = v.trim();
+  if (/^now$/i.test(t))
+    return Math.floor(nowSec);
+  const rel = REL.exec(t);
+  if (rel)
+    return Math.floor(nowSec - Number(rel[1]) * REL_SECONDS[rel[2].toLowerCase()]);
+  if (/^\d+(\.\d+)?$/.test(t))
+    return parseTime(Number(t), nowSec);
+  const ms2 = Date.parse(t);
+  return Number.isFinite(ms2) ? Math.floor(ms2 / 1e3) : void 0;
+}
+function parseChunk(chunk) {
+  const m = /^(\d+)\s*(m|min|mins|minutes?|h|hours?|d|days?|w|weeks?)$/i.exec((chunk ?? "").trim());
+  if (!m)
+    return void 0;
+  const n4 = Number(m[1]);
+  if (!(n4 > 0))
+    return void 0;
+  const u = m[2][0].toLowerCase();
+  if (u === "w")
+    return { amount: n4 * 7, unit: "days", seconds: n4 * 7 * 86400 };
+  const unit = u === "m" ? "minutes" : u === "h" ? "hours" : "days";
+  return { amount: n4, unit, seconds: n4 * { minutes: 60, hours: 3600, days: 86400 }[unit] };
+}
+function configFromSpec(spec, settings, opts) {
+  const errors = [];
+  const earliest = parseTime(spec.earliest, opts.nowSec);
+  const latest = parseTime(spec.latest ?? "now", opts.nowSec);
+  if (earliest === void 0)
+    errors.push(`Can't read the start time "${spec.earliest}". Use an ISO time such as 2026-11-01T00:00:00Z, or -30d.`);
+  if (latest === void 0)
+    errors.push(`Can't read the end time "${spec.latest}".`);
+  if (spec.lateRecountMinutes !== void 0 && !(spec.lateRecountMinutes >= 0 && spec.lateRecountMinutes <= LATE_RECOUNT_MAX_MINUTES)) {
+    errors.push(`lateRecountMinutes must be between 0 and ${LATE_RECOUNT_MAX_MINUTES} (7 days).`);
+  }
+  if (spec.lakeArrivalWaitSeconds !== void 0 && !(spec.lakeArrivalWaitSeconds >= LAKE_ARRIVAL_MIN_SECONDS && spec.lakeArrivalWaitSeconds <= LAKE_ARRIVAL_MAX_SECONDS)) {
+    errors.push(`lakeArrivalWaitSeconds must be between ${LAKE_ARRIVAL_MIN_SECONDS} and ${LAKE_ARRIVAL_MAX_SECONDS}: Stream writes a staged file to Lake only when it closes, ${LAKE_ARRIVAL_MIN_SECONDS} seconds after it opened by default.`);
+  }
+  const delivery = spec.delivery ?? "search";
+  if (!SPEC_DELIVERIES.includes(delivery))
+    errors.push(`Delivery must be one of ${SPEC_DELIVERIES.join(", ")}.`);
+  const size = spec.chunk ? parseChunk(spec.chunk) : opts.size;
+  if (spec.chunk && !size)
+    errors.push(`Can't read the chunk size "${spec.chunk}". Use 15m, 1h, 1d or 1w.`);
+  if (!size)
+    errors.push("Give a chunk size such as 1h, or plan the run first to get a recommendation.");
+  if (spec.newEngineSize && !ENGINE_SIZES.includes(spec.newEngineSize))
+    errors.push(`Engine size must be one of ${ENGINE_SIZES.join(", ")}.`);
+  if (errors.length)
+    return { errors };
+  const sends = delivery === "direct" || delivery === "lake";
+  const collecting = delivery === "collect";
+  const group = spec.sendUrl ? CUSTOM_URL_GROUP : spec.sendGroup ?? settings.sendGroup;
+  const exportKind = delivery === "export-lake" ? "lake" : delivery === "export-search" ? "search" : void 0;
+  const tee = spec.tee ?? true;
+  const lakeVersion = spec.lakeVersion ?? "v2";
+  const retention = spec.retentionDays ?? 30;
+  const suffix = spec.datasetSuffix ?? true;
+  const alertEvs = spec.alertEvents?.length ? ["failure", "progress", "cache_ready", "success"].filter((e) => spec.alertEvents.includes(e) && (e !== "cache_ready" || delivery === "lake")) : spec.alert === "always" ? ["failure", "success"] : spec.alert === "failure" ? ["failure"] : [];
+  const cadence = alertEvs.includes("progress") ? progressCadence(spec) : void 0;
+  const alert = alertEvs.length ? {
+    events: alertEvs,
+    ...cadence ? { progressEveryJobs: cadence.jobs, progressEveryMinutes: cadence.minutes } : {},
+    ...spec.alertLimitCount !== void 0 || spec.alertLimitMinutes !== void 0 || spec.alertLimitFinishCounts ? (() => {
+      const l = alertLimit({ limit: { count: spec.alertLimitCount ?? ALERT_LIMIT_DEFAULT.count, minutes: spec.alertLimitMinutes ?? ALERT_LIMIT_DEFAULT.minutes } });
+      return { limit: { count: l.count, minutes: l.minutes, ...spec.alertLimitFinishCounts ? { finishCounts: true } : {} } };
+    })() : {},
+    ...spec.alertTargets?.length ? { notify: spec.alertTargets.filter((t) => t?.id).map((t) => ({ id: String(t.id), ...t.type ? { type: String(t.type) } : {}, ...t.to ? { to: String(t.to) } : {} })) } : {},
+    ...spec.alertUrl ? { send: { group: CUSTOM_URL_GROUP, url: spec.alertUrl.trim() } } : spec.alertGroup ? { send: { group: spec.alertGroup } } : {}
+  } : void 0;
+  const config = {
+    name: spec.name?.trim() || `Run ${new Date(opts.nowSec * 1e3).toISOString().slice(0, 16).replace("T", " ")} UTC`,
+    query: collecting ? "" : spec.splunk ? splunkRunQuery(spec.splunk) : spec.query ?? "",
+    ...collecting ? { collect: spec.collect } : {},
+    ...spec.splunk ? { splunk: spec.splunk } : {},
+    ...spec.vendor ? { vendor: spec.vendor } : {},
+    earliest,
+    latest,
+    ...spec.dataFirst !== void 0 && spec.dataFirst > earliest ? { dataFirst: spec.dataFirst } : {},
+    chunkSeconds: size.seconds,
+    chunkLabel: chunkLabel(size.amount, size.unit),
+    order: spec.order ?? "newest",
+    concurrency: spec.concurrency ?? settings.defaultConcurrency,
+    delivery: collecting ? "collect" : sends ? delivery : exportKind ? "export" : "search",
+    send: sends && !(delivery === "lake" && spec.destinations?.length) ? { group, url: group === CUSTOM_URL_GROUP ? spec.sendUrl?.trim() : void 0, tee, routing: delivery === "direct" ? routingFromSpec(spec) : void 0 } : void 0,
+    export: exportKind ? {
+      kind: exportKind,
+      datasetId: (spec.dataset ?? "").trim(),
+      lakeId: exportKind === "lake" ? settings.lakeId : void 0,
+      create: spec.createDataset ? exportKind === "lake" ? { retentionDays: retention, searchVersion: lakeVersion, suffix: suffix || void 0, format: spec.lakeFormat ?? "json" } : { retentionDays: retention, engineId: (spec.engine ?? "").trim(), newEngine: spec.newEngineSize ? { tierSize: spec.newEngineSize } : void 0, suffix: suffix || void 0 } : void 0,
+      tag: true,
+      tee,
+      ...spec.keyField?.trim() ? { keyField: spec.keyField.trim() } : {}
+    } : void 0,
+    lake: delivery === "lake" ? {
+      lakeId: settings.lakeId,
+      datasetId: cacheDatasetId(opts.runId),
+      retentionDays: settings.cacheRetentionDays,
+      exportClause: settings.exportClause,
+      tee,
+      searchVersion: lakeVersion,
+      deleteAfterSend: spec.deleteCacheAfterSend ?? true,
+      autoSend: spec.autoSend ?? false,
+      ...spec.destinations?.length ? { destinations: destinationsFromSpec(spec.destinations, settings.lakeId) } : {}
+    } : void 0,
+    rowLimit: spec.rowLimit ?? spec.maxResults ?? settings.defaultRowLimit,
+    autoSplit: delivery === "search",
+    minChunkSeconds: 60,
+    retries: spec.retries ?? settings.retries,
+    jobTimeoutMinutes: spec.timeoutMinutes ?? settings.jobTimeoutMinutes,
+    timeZone: spec.timeZone ?? settings.defaultTimeZone,
+    extraFields: collecting ? [] : (spec.extraFields ?? []).filter((f) => f?.name?.trim()),
+    tags: !collecting && spec.tags?.length ? { field: DEFAULT_TAG_FIELD, templates: spec.tags, values: [] } : void 0,
+    eventTime: !collecting && spec.eventTimeField?.trim() ? { field: spec.eventTimeField.trim(), unit: spec.eventTimeUnit ?? "auto", ...spec.eventTimeZoneMinutes ? { zoneMinutes: Math.round(spec.eventTimeZoneMinutes) } : {}, ...spec.eventTimeKeepSource ? { keepSource: true } : {} } : void 0,
+    maxResults: spec.maxResults,
+    ...spec.sourceLimit && spec.sourceLimit > 0 && spec.splunk?.mode !== "paged" ? { sourceLimit: Math.round(spec.sourceLimit) } : {},
+    targetEvents: spec.chunk ? void 0 : spec.targetEvents,
+    adaptive: spec.adaptive ?? true,
+    stallMinutes: collecting ? void 0 : (spec.stallMinutes ?? DEFAULT_STALL_MINUTES) || void 0,
+    tuneConcurrency: (spec.tuneConcurrency ?? true) || void 0,
+    streamPressure: spec.streamPressure === false ? false : void 0,
+    launchGapSeconds: (spec.launchGapSeconds ?? DEFAULT_LAUNCH_GAP_SECONDS) || void 0,
+    ...spec.waitForEach ?? (!!exportKind && settings.exportWaitForEach !== false) ? { waitForEach: true, pauseSeconds: Math.max(0, Math.min(3600, Math.round(spec.pauseSeconds ?? settings.exportPauseSeconds ?? DEFAULT_SETTINGS.exportPauseSeconds))) } : exportKind ? { waitForEach: false } : {},
+    alert,
+    stageMessages: spec.stageMessages ?? true,
+    verifyCounts: !collecting && spec.verifyCounts || void 0,
+    lateRecountMinutes: spec.lateRecountMinutes || void 0
+  };
+  if (stagedLakeOutputs(config).length) {
+    if (spec.checkLakeArrival === false)
+      config.lakeArrivalCheck = false;
+    else if (spec.lakeArrivalWaitSeconds !== void 0 && spec.lakeArrivalWaitSeconds !== LAKE_ARRIVAL_MIN_SECONDS)
+      config.lakeArrivalWaitSeconds = Math.round(spec.lakeArrivalWaitSeconds);
+  }
+  return { config, errors: [] };
+}
+
+// shared/commands.ts
+async function saveNewRun(d, config, engine, id = newRunId(), extras = {}) {
+  const now = d.now?.() ?? Date.now();
+  const { start, partsMode: _m, staggerMinutes: _s, ...keep } = extras;
+  const run = applyStart({ ...createRun(config, engine, id, now, d.user), ...keep }, start, now);
+  if (extras.approval)
+    run.log.push({ at: now, level: "info", message: `Approved${extras.approval.by ? ` by ${extras.approval.by}` : ""}: ${extras.approval.reasons.join(" ")}` });
+  await d.store.saveRun(run);
+  d.wake?.(engine);
+  return run;
+}
+
+// shared/objects.ts
+function objectsQuery(datasetIds) {
+  return `.show objects(${datasetIds.map(kqlString).join(", ")}) | summarize objects=countif(success != false), bytes=sum(size), largest=max(size), failed=countif(success == false), first=min(lastModified), last=max(lastModified) by dataset, datasetType`;
+}
+var num3 = (v) => {
+  const n4 = typeof v === "string" ? Number(v) : typeof v === "number" ? v : NaN;
+  return Number.isFinite(n4) ? n4 : 0;
+};
+function parseObjects(rows, asked) {
+  const datasets = [];
+  const unsupported = /* @__PURE__ */ new Set();
+  for (const r of rows) {
+    const id = String(r.dataset ?? "");
+    if (!id)
+      continue;
+    if (num3(r.objects) === 0 && num3(r.failed) > 0) {
+      unsupported.add(id);
+      continue;
+    }
+    const sec = (v) => {
+      const t = num3(v);
+      return t > 1e11 ? t / 1e3 : t;
+    };
+    datasets.push({
+      id,
+      type: r.datasetType ? String(r.datasetType) : void 0,
+      objects: num3(r.objects),
+      bytes: num3(r.bytes),
+      largest: num3(r.largest),
+      ...num3(r.objects) && num3(r.first) ? { first: sec(r.first), last: sec(r.last) } : {}
+    });
+  }
+  for (const id of asked)
+    if (!datasets.some((d) => d.id === id) && !unsupported.has(id))
+      datasets.push({ id, objects: 0, bytes: 0, largest: 0 });
+  return {
+    datasets,
+    unsupported: [...unsupported],
+    objects: datasets.reduce((a, d) => a + d.objects, 0),
+    bytes: datasets.reduce((a, d) => a + d.bytes, 0),
+    largest: Math.max(0, ...datasets.map((d) => d.largest))
+  };
+}
+
+// shared/engine/benchmark.ts
+var VERIFY_SETTLE_MS = 10 * 6e4;
+var VERIFY_RETRY_MS = 6e4;
+var CHECK_TIMEOUT_MS = 15 * 6e4;
+var LOG_MAX = 200;
+var OBJECTS_KEY = "__objects";
+function log2(b, at, level, message) {
+  b.log.push({ at, level, message });
+  if (b.log.length > LOG_MAX)
+    b.log.splice(0, b.log.length - LOG_MAX);
+}
+var spend = (d, n4) => d.canSpend?.(n4) ?? true;
+async function copyConfig(b, c, store) {
+  const s = b.spec;
+  const settings = await store.settings();
+  const spec = {
+    name: `Benchmark ${b.name}: ${copyLabel(c, !!s.source.array)}`,
+    query: copyQuery(s.source, c.shape),
+    earliest: s.earliest,
+    latest: s.latest,
+    delivery: c.dest === "lake" ? "export-lake" : "export-search",
+    dataset: c.datasetId,
+    createDataset: true,
+    retentionDays: s.retentionDays,
+    datasetSuffix: false,
+    chunk: copyChunk(s.latest - s.earliest),
+    concurrency: s.copyConcurrency ?? 2,
+    tee: false,
+    waitForEach: false,
+    ...s.timeZone ? { timeZone: s.timeZone } : {},
+    ...c.dest === "lake" ? { lakeFormat: s.lake?.format ?? "json", lakeVersion: s.lake?.searchVersion ?? "v2" } : { engine: s.lakehouse?.engineId }
+  };
+  const r = configFromSpec(spec, settings, { runId: c.runId, nowSec: Math.floor(Date.now() / 1e3) });
+  if (!r.config)
+    throw new Error(r.errors.join(" "));
+  const config = { ...r.config, benchId: b.id };
+  if (config.export && c.dest === "lake" && s.lake?.lakeId)
+    config.export = { ...config.export, lakeId: s.lake.lakeId };
+  return config;
+}
+function applyCommand2(b, cmd, now) {
+  if (cmd.kind === "stop") {
+    if (!benchActive(b))
+      return;
+    b.phase = "stopped";
+    b.finishedAt = now;
+    log2(b, now, "warn", `Stopped${cmd.by ? ` by ${cmd.by}` : ""}. Copies and the searches already timed are kept.`);
+  } else if (cmd.kind === "searchAnyway") {
+    if (!b.hold)
+      return;
+    b.searchAnyway = true;
+    log2(b, now, "warn", `Search anyway${cmd.by ? ` (${cmd.by})` : ""}: ${b.hold}`);
+    b.hold = void 0;
+  } else if (cmd.kind === "rerun") {
+    rerun(b, now, cmd.repeats, cmd.by);
+  }
+}
+function rerun(b, now, repeats, by) {
+  if (b.phase !== "done" && b.phase !== "stopped")
+    return;
+  const from = b.execs.reduce((m, e) => Math.max(m, e.round + 1), 0);
+  const spec = { ...b.spec, repeats: Math.max(1, Math.min(10, repeats ?? b.spec.repeats)) };
+  b.execs.push(...schedule({ ...b, spec }, from));
+  b.phase = "search";
+  b.finishedAt = void 0;
+  b.nextAt = void 0;
+  log2(b, now, "info", `Running the searches again${by ? ` (${by})` : ""}: ${spec.repeats} more ${spec.repeats === 1 ? "round" : "rounds"}.`);
+}
+async function stepBenchmark(input, d) {
+  const b = structuredClone(input);
+  const now = d.now();
+  let changed = false;
+  if (b.nextAt && now < b.nextAt)
+    return { b, changed };
+  if (b.nextAt) {
+    b.nextAt = void 0;
+    changed = true;
+  }
+  try {
+    switch (b.phase) {
+      case "copy":
+        changed = await startCopies(b, d, now) || changed;
+        break;
+      case "wait":
+        changed = await waitCopies(b, d, now) || changed;
+        break;
+      case "verify":
+        changed = await verify(b, d, now) || changed;
+        break;
+      case "search":
+        changed = await search2(b, d, now) || changed;
+        break;
+      default:
+        break;
+    }
+  } catch (e) {
+    log2(b, now, "error", `Pass failed, trying again in a minute: ${errMsg(e)}`);
+    b.nextAt = now + 6e4;
+    changed = true;
+  }
+  if (changed)
+    b.updatedAt = now;
+  return { b, changed };
+}
+async function startCopies(b, d, now) {
+  for (const c of b.copies) {
+    if (!spend(d, 6))
+      return true;
+    const existing = await d.store.getRun(c.runId);
+    if (!existing) {
+      const config = await copyConfig(b, c, d.store);
+      await saveNewRun({ api: d.api, store: d.store, now: d.now, user: b.createdBy }, config, "backend", c.runId);
+      log2(b, now, "info", `Started the copy into ${c.datasetId} (run ${c.runId}).`);
+    }
+    c.status = "running";
+  }
+  b.phase = "wait";
+  return true;
+}
+var FINISHED5 = /* @__PURE__ */ new Set(["completed", "completed_with_errors", "failed", "canceled"]);
+async function waitCopies(b, d, now) {
+  let changed = false;
+  const failed = [];
+  for (const c of b.copies) {
+    if (c.status === "completed" || c.skipped)
+      continue;
+    if (!spend(d, 2))
+      return changed;
+    const run = await d.store.getRun(c.runId);
+    if (!run) {
+      failed.push(`the copy run ${c.runId} is gone`);
+      continue;
+    }
+    if (!FINISHED5.has(run.status)) {
+      if (c.status !== "running") {
+        c.status = "running";
+        changed = true;
+      }
+      continue;
+    }
+    if (run.status === "completed") {
+      const sum = summarize(run);
+      c.status = "completed";
+      c.events = sum.events;
+      if (run.startedAt && run.finishedAt)
+        c.copyMs = run.finishedAt - run.startedAt;
+      log2(b, now, "info", `Copy into ${c.datasetId} finished: ${sum.events?.toLocaleString("en-US") ?? "an unknown number of"} events.`);
+      changed = true;
+    } else {
+      if (c.status !== "failed") {
+        c.status = "failed";
+        changed = true;
+      }
+      failed.push(`${copyLabel(c, !!b.spec.source.array)} ${run.status === "canceled" ? "was stopped" : "did not finish in full"} (run ${c.runId})`);
+    }
+  }
+  if (failed.length && !b.searchAnyway) {
+    const hold2 = `Waiting: ${failed.join("; ")}. Open the copy run and re-run what failed, or choose Search anyway to leave it out.`;
+    if (b.hold !== hold2) {
+      b.hold = hold2;
+      log2(b, now, "warn", hold2);
+      changed = true;
+    }
+    return changed;
+  }
+  if (failed.length && b.searchAnyway) {
+    for (const c of b.copies)
+      if (c.status !== "completed" && !c.skipped) {
+        c.skipped = true;
+        log2(b, now, "warn", `Left out ${c.datasetId}: its copy didn't finish.`);
+      }
+  }
+  if (b.copies.every((c) => c.status === "completed" || c.skipped)) {
+    b.hold = void 0;
+    b.phase = "verify";
+    b.verifyStartedAt = now;
+    b.checks = [];
+    log2(b, now, "info", "Every copy finished. Checking that each holds what the source holds.");
+    changed = true;
+  }
+  return changed;
+}
+async function verify(b, d, now) {
+  const targets = benchTargets(b);
+  const s = b.spec;
+  if (!b.checks.length) {
+    if (!spend(d, targets.length + 2))
+      return false;
+    const checks = [];
+    for (const t of targets) {
+      const jobId = await d.api.createJob(checkQuery2(t, s.source.array), s.earliest, s.latest);
+      checks.push({ key: t.key, jobId });
+    }
+    const listable = [s.source.datasetId, ...b.copies.filter((c) => c.dest === "lake" && !c.skipped).map((c) => c.datasetId)];
+    const objects = await d.api.createJob(objectsQuery(listable), s.earliest, s.latest).catch(() => void 0);
+    if (objects)
+      checks.push({ key: OBJECTS_KEY, jobId: objects });
+    b.checks = checks;
+    return true;
+  }
+  const pending = b.checks.filter((c) => c.jobId && c.events === void 0 && !c.error);
+  if (pending.length) {
+    if (!spend(d, 1 + pending.length))
+      return false;
+    const states = await d.api.jobStates(pending.map((c) => c.jobId));
+    let changed = false;
+    for (const c of pending) {
+      const st = states.get(c.jobId)?.status ?? await d.api.jobStatus(c.jobId).catch(() => "unknown");
+      if (!isTerminalJobStatus(st)) {
+        if (now - (b.verifyStartedAt ?? now) > CHECK_TIMEOUT_MS + VERIFY_SETTLE_MS) {
+          c.error = "The count search did not finish.";
+          changed = true;
+        }
+        continue;
+      }
+      changed = true;
+      if (st !== "completed") {
+        c.error = await d.api.jobFailureReason(c.jobId).catch(() => void 0) ?? `The count search ${st}.`;
+        continue;
+      }
+      const { rows } = await d.api.results(c.jobId, c.key === OBJECTS_KEY ? 100 : 5);
+      if (c.key === OBJECTS_KEY) {
+        const o = parseObjects(rows, []);
+        b.env.sourceBytes = o.datasets.find((x) => x.id === s.source.datasetId)?.bytes;
+        for (const cp of b.copies) {
+          const x = o.datasets.find((y) => y.id === cp.datasetId);
+          if (x?.bytes)
+            cp.bytes = x.bytes;
+        }
+        c.events = 0;
+      } else
+        Object.assign(c, readCheck(c.key, rows), { jobId: c.jobId });
+    }
+    return changed;
+  }
+  const graded = gradeChecks(b, b.checks.filter((c) => c.key !== OBJECTS_KEY));
+  b.checks = [...graded.checks, ...b.checks.filter((c) => c.key === OBJECTS_KEY)];
+  if (!graded.ok && !b.searchAnyway) {
+    if (now - (b.verifyStartedAt ?? now) < VERIFY_SETTLE_MS) {
+      log2(b, now, "info", `Counts don't match yet (${graded.problems.join(" ")}). Counting again in a minute: a copy can take a few minutes to settle.`);
+      b.checks = [];
+      b.nextAt = now + VERIFY_RETRY_MS;
+      return true;
+    }
+    const hold2 = `The copies don't hold what the source holds: ${graded.problems.join(" ")} Check the copy runs, or choose Search anyway.`;
+    if (b.hold !== hold2) {
+      b.hold = hold2;
+      log2(b, now, "warn", hold2);
+      return true;
+    }
+    return false;
+  }
+  if (!graded.ok)
+    log2(b, now, "warn", `Searching anyway: ${graded.problems.join(" ")}`);
+  else
+    log2(b, now, "info", "Every copy holds what the source holds. Starting the searches.");
+  await readEnv(b, d);
+  b.hold = void 0;
+  b.phase = "search";
+  if (!b.execs.length)
+    b.execs = schedule(b);
+  return true;
+}
+async function readEnv(b, d) {
+  const s = b.spec;
+  if (s.dests.includes("lakehouse") && s.lakehouse?.engineId && spend(d, 1)) {
+    const e = await d.api.getEngine(s.lakehouse.engineId).catch(() => void 0);
+    b.env.engine = { id: s.lakehouse.engineId, ...e?.tierSize ? { size: e.tierSize } : {} };
+  }
+  if (s.dests.includes("lake"))
+    b.env.lake = { format: s.lake?.format ?? "json", searchVersion: s.lake?.searchVersion ?? "v2" };
+}
+async function search2(b, d, now) {
+  const cur = b.execs.find((e) => e.status === "running");
+  const timeoutMs = b.spec.timeoutMinutes * 6e4;
+  if (cur?.jobId) {
+    if (!spend(d, 4))
+      return false;
+    const st = (await d.api.jobStates([cur.jobId])).get(cur.jobId);
+    const status = st?.status ?? await d.api.jobStatus(cur.jobId).catch(() => "unknown");
+    if (!isTerminalJobStatus(status)) {
+      if (now - (cur.submittedAt ?? now) <= timeoutMs)
+        return false;
+      await d.api.cancelJob(cur.jobId).catch(() => false);
+      cur.status = "timeout";
+      cur.error = `Did not finish in ${b.spec.timeoutMinutes} minutes (canceled).`;
+      log2(b, now, "warn", `${cur.test} on ${cur.target}: timed out.`);
+      return true;
+    }
+    const job = await d.api.getJob(cur.jobId).catch(() => void 0);
+    if (job?.created)
+      cur.createdAt = job.created;
+    if (job?.started)
+      cur.startedAt = job.started;
+    if (job?.completed)
+      cur.completedAt = job.completed;
+    if (cur.startedAt && cur.completedAt)
+      cur.runMs = Math.max(0, cur.completedAt - cur.startedAt);
+    else if (st?.ranMs !== void 0)
+      cur.runMs = st.ranMs;
+    if (cur.createdAt && cur.completedAt)
+      cur.totalMs = Math.max(0, cur.completedAt - cur.createdAt);
+    if (cur.createdAt && cur.startedAt)
+      cur.waitMs = Math.max(0, cur.startedAt - cur.createdAt);
+    if (status !== "completed") {
+      cur.status = "failed";
+      cur.error = await d.api.jobFailureReason(cur.jobId).catch(() => void 0) ?? `The search ${status}.`;
+      cur.runMs = void 0;
+      log2(b, now, "warn", `${cur.test} on ${cur.target}: ${cur.error}`);
+      return true;
+    }
+    const stats = await d.api.readStats(cur.jobId).catch(() => ({}));
+    if (stats.bytes !== void 0)
+      cur.bytes = stats.bytes;
+    if (stats.events !== void 0)
+      cur.events = stats.events;
+    const res = await d.api.results(cur.jobId, 20).catch(() => ({ rows: [], total: void 0 }));
+    cur.results = res.total ?? res.rows.length;
+    cur.answer = answerOf(cur.test, res.rows);
+    cur.status = "done";
+    if (cur.runMs === void 0)
+      cur.runMs = cur.totalMs ?? Math.max(0, now - (cur.submittedAt ?? now));
+    return true;
+  }
+  const next = b.execs.find((e) => e.status === "pending");
+  if (!next) {
+    b.phase = "done";
+    b.finishedAt = now;
+    log2(b, now, "info", `Done: ${b.execs.filter((e) => e.status === "done").length} searches timed, ${b.execs.filter((e) => e.status !== "done").length} failed.`);
+    return true;
+  }
+  if (!spend(d, 3))
+    return false;
+  let query;
+  try {
+    query = benchQuery(b, next.test, next.target);
+  } catch (e) {
+    next.status = "failed";
+    next.error = errMsg(e);
+    return true;
+  }
+  const others = await d.otherSearches?.().catch(() => void 0);
+  try {
+    next.jobId = await d.api.createJob(query, next.earliest, next.latest);
+    next.status = "running";
+    next.submittedAt = now;
+    if (others)
+      next.others = others.outside;
+  } catch (e) {
+    next.status = "failed";
+    next.error = `Cribl refused the search: ${errMsg(e)}`;
+    log2(b, now, "warn", `${next.test} on ${next.target}: ${next.error}`);
+  }
+  return true;
+}
+async function driveBenchmarks(d, opts = {}) {
+  const ids = opts.ids ?? await d.bench.activeIds();
+  const errors = [];
+  const active = [];
+  let driven = 0;
+  for (const id of ids) {
+    if (!spend(d, 6)) {
+      active.push(id);
+      continue;
+    }
+    try {
+      const cur = opts.cache?.get(id) ?? await d.bench.get(id);
+      if (!cur) {
+        await d.bench.kv.delete(`bench/active/${id}`).catch(() => void 0);
+        continue;
+      }
+      const { commands, keys } = await d.bench.peekCommands(id);
+      let b = cur;
+      let changed = false;
+      if (commands.length) {
+        b = structuredClone(cur);
+        for (const c of commands)
+          applyCommand2(b, c, d.now());
+        b.updatedAt = d.now();
+        changed = true;
+      }
+      if (benchActive(b)) {
+        const r = await stepBenchmark(b, d);
+        b = r.b;
+        changed ||= r.changed;
+      }
+      if (changed)
+        await d.bench.save(b);
+      if (keys.length)
+        await d.bench.ackCommands(keys);
+      opts.cache?.set(id, b);
+      if (benchActive(b))
+        active.push(id);
+      driven++;
+    } catch (e) {
+      opts.cache?.delete(id);
+      active.push(id);
+      errors.push(`${id}: ${errMsg(e)}`);
+    }
+  }
+  return { driven, active, errors };
+}
+
 // backend/env.ts
 var API_BASE = "/api/v1";
 var CALL_BUDGET_PER_TICK = 25;
@@ -13041,6 +14595,7 @@ async function onRequest(request, context) {
   const counted = stats.wrap((u, i) => fetch(u, i));
   const api = new CriblApi(counted, API_BASE, budget);
   const store = new RunStore(new KvStore(counted, API_BASE, budget));
+  const bench = new BenchStore(store.kv);
   const holder = context.invocationId ?? `tick-${started}-${Math.random().toString(36).slice(2, 8)}`;
   const fired = await fireDueSchedules(store, { now: started, holder, leaseMs: LEASE_TTL_MS, canSpend: () => budget.remaining >= 16, notify: (m) => api.postSystemMessage(m) }).catch((e) => ({
     started: [],
@@ -13062,7 +14617,8 @@ async function onRequest(request, context) {
     await cleanup();
     return json({ ok: false, error: `Could not list the runs: ${active.message}`, scheduled: fired.started, calls: budget.used }, 202);
   }
-  if (!active.length) {
+  let benchIds = await bench.activeIds().catch(() => []);
+  if (!active.length && !benchIds.length) {
     await cleanup();
     return json({ ok: true, idle: true, scheduled: fired.started, calls: budget.used });
   }
@@ -13081,15 +14637,22 @@ async function onRequest(request, context) {
     const read = () => api.listJobs({ limit: SHARING_JOBS }).then((r) => r.items);
     const peers = sharingPeers ??= new SharingPeers(read, [context.appId]);
     peers.setRead(read);
+    const benchCache = /* @__PURE__ */ new Map();
     for (; ; ) {
-      const ids = await store.activeRunIds("backend").catch((e) => {
+      const ids = passes === 0 ? active : await store.activeRunIds("backend").catch((e) => {
         errors.push(`listing active runs: ${errMsg(e)}`);
         return [];
       });
-      if (!ids.length)
+      if (!ids.length && !benchIds.length)
         break;
       passes++;
-      const offset = (Math.floor(started / 6e4) + passes) % ids.length;
+      if (benchIds.length) {
+        const r = await driveBenchmarks({ api, store, bench, now: () => Date.now(), canSpend: (n4) => budget.remaining - n4 >= 4 + HEALTH_WRITE_CALLS, otherSearches: () => budget.remaining >= 8 + HEALTH_WRITE_CALLS ? peers.otherSearches() : Promise.resolve(void 0) }, { ids: benchIds, cache: benchCache });
+        benchIds = r.active;
+        driven += r.driven;
+        errors.push(...r.errors);
+      }
+      const offset = ids.length ? (Math.floor(started / 6e4) + passes) % ids.length : 0;
       for (const id of [...ids.slice(offset), ...ids.slice(0, offset)]) {
         if (budget.remaining < 6 + HEALTH_WRITE_CALLS)
           break;
