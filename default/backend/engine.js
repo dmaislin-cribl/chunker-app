@@ -1494,9 +1494,9 @@ var ENGINE_SIZES = ["3xsmall", "2xsmall", "xsmall", "small", "medium", "large", 
 // shared/types/settings.ts
 var DEFAULT_SETTINGS = {
   engine: "auto",
-  // 1.3.74: gentle defaults (1 at a time, at most 3, 3 retries). Runs are also always held to what
+  // 1.3.74: gentle defaults (at most 3, 3 retries); 1.3.123: 2 at a time (was 1). Runs are also always held to what
   // Cribl Search allows (shared/searchCapacity.ts, shared/engine/searchCap.ts).
-  defaultConcurrency: 1,
+  defaultConcurrency: 2,
   maxConcurrency: 3,
   retries: 3,
   pollIntervalSeconds: 3,
@@ -2449,7 +2449,8 @@ function validateLand(land, output) {
   return out;
 }
 function landText(land) {
-  return land.kind === "lake" ? `Cribl Lake dataset ${land.dataset}${land.create ? " (new)" : ""}${land.datatype ? `, read as ${land.datatype}` : ""}` : `Lakehouse dataset ${land.dataset}${land.engine ? ` on engine ${land.engine}` : ""}${land.create ? " (new)" : ""}${land.datatype ? `, datatype ${land.datatype}` : ""}`;
+  const name = land.create?.suffix && !land.create.baseId ? `${land.dataset}_YYYYmmddHH` : land.dataset;
+  return land.kind === "lake" ? `Cribl Lake dataset ${name}${land.create ? " (new)" : ""}${land.datatype ? `, read as ${land.datatype}` : ""}` : `Lakehouse dataset ${name}${land.engine ? ` on engine ${land.engine}` : ""}${land.create ? " (new)" : ""}${land.datatype ? `, datatype ${land.datatype}` : ""}`;
 }
 
 // shared/collect.ts
@@ -11785,10 +11786,19 @@ function datasetSuffix(atMs) {
 }
 function withDatasetSuffix(config, atMs) {
   const ex = config.export;
-  if (!ex?.create?.suffix)
-    return config;
-  const base = ex.create.baseId ?? ex.datasetId;
-  return { ...config, export: { ...ex, datasetId: `${base}${datasetSuffix(atMs)}`, create: { ...ex.create, baseId: base } } };
+  if (ex?.create?.suffix) {
+    const base = ex.create.baseId ?? ex.datasetId;
+    return { ...config, export: { ...ex, datasetId: `${base}${datasetSuffix(atMs)}`, create: { ...ex.create, baseId: base } } };
+  }
+  const c = config.collect;
+  const land = c?.land;
+  if (config.delivery === "collect" && c && land?.create?.suffix) {
+    const base = land.create.baseId ?? land.dataset;
+    const dataset = `${base}${datasetSuffix(atMs)}`;
+    const output = land.kind === "lake" && c.output && c.output === lakeOutputId(land.dataset) ? lakeOutputId(dataset) : c.output;
+    return { ...config, collect: { ...c, output, land: { ...land, dataset, create: { ...land.create, baseId: base } } } };
+  }
+  return config;
 }
 function createRun(config, engine, id, now, createdBy) {
   config = withDatasetSuffix(config, now);

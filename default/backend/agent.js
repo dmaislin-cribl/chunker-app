@@ -1520,9 +1520,9 @@ var ENGINE_SIZE_INFO = {
 // shared/types/settings.ts
 var DEFAULT_SETTINGS = {
   engine: "auto",
-  // 1.3.74: gentle defaults (1 at a time, at most 3, 3 retries). Runs are also always held to what
+  // 1.3.74: gentle defaults (at most 3, 3 retries); 1.3.123: 2 at a time (was 1). Runs are also always held to what
   // Cribl Search allows (shared/searchCapacity.ts, shared/engine/searchCap.ts).
-  defaultConcurrency: 1,
+  defaultConcurrency: 2,
   maxConcurrency: 3,
   retries: 3,
   pollIntervalSeconds: 3,
@@ -2703,10 +2703,6 @@ function landAdvice(land, f) {
     if (tr?.narrow && !land.widen)
       out.push({ level: "warning", fix: "widen", title: "Older events would get today's time", text: `${land.dataset} expects events from ${tr.earliest} on. Lakehouse gives older ones the time they arrive (keeping the real one in _original_time), so searches by time would miss them. Widen it to ${tr.widenTo} before the run.` });
   }
-  const ageDays = Math.ceil((f.now - f.earliest) / 86400);
-  const keep = land.create?.retentionDays ?? f.retentionDays;
-  if (keep !== void 0 && keep < ageDays)
-    out.push({ level: "warning", title: "Retention is shorter than the data is old", text: `The oldest events are ${ageDays} days old and ${land.dataset || "the dataset"} keeps ${keep} days${land.kind === "lakehouse" ? ", counted from each event's time" : ""}. They may be removed soon after they land. Keep at least ${ageDays + 30} days.` });
   if (land.kind === "lake" && land.create) {
     out.push({ level: "info", title: land.create.format === "parquet" ? "Parquet" : "JSON", text: land.create.format === "parquet" ? "Parquet stores fields in columns: faster and smaller when you search a few fields over a long time, but each event is rebuilt from its fields." : "JSON keeps each event as it is; the usual choice for a replay. Parquet is better when you will search a few fields over a long time." });
   }
@@ -2715,7 +2711,8 @@ function landAdvice(land, f) {
   return out;
 }
 function landText(land) {
-  return land.kind === "lake" ? `Cribl Lake dataset ${land.dataset}${land.create ? " (new)" : ""}${land.datatype ? `, read as ${land.datatype}` : ""}` : `Lakehouse dataset ${land.dataset}${land.engine ? ` on engine ${land.engine}` : ""}${land.create ? " (new)" : ""}${land.datatype ? `, datatype ${land.datatype}` : ""}`;
+  const name = land.create?.suffix && !land.create.baseId ? `${land.dataset}_YYYYmmddHH` : land.dataset;
+  return land.kind === "lake" ? `Cribl Lake dataset ${name}${land.create ? " (new)" : ""}${land.datatype ? `, read as ${land.datatype}` : ""}` : `Lakehouse dataset ${name}${land.engine ? ` on engine ${land.engine}` : ""}${land.create ? " (new)" : ""}${land.datatype ? `, datatype ${land.datatype}` : ""}`;
 }
 function collectDestination(c) {
   if (c?.land?.dataset)
@@ -7764,10 +7761,19 @@ function datasetSuffix(atMs) {
 }
 function withDatasetSuffix(config, atMs) {
   const ex = config.export;
-  if (!ex?.create?.suffix)
-    return config;
-  const base = ex.create.baseId ?? ex.datasetId;
-  return { ...config, export: { ...ex, datasetId: `${base}${datasetSuffix(atMs)}`, create: { ...ex.create, baseId: base } } };
+  if (ex?.create?.suffix) {
+    const base = ex.create.baseId ?? ex.datasetId;
+    return { ...config, export: { ...ex, datasetId: `${base}${datasetSuffix(atMs)}`, create: { ...ex.create, baseId: base } } };
+  }
+  const c = config.collect;
+  const land = c?.land;
+  if (config.delivery === "collect" && c && land?.create?.suffix) {
+    const base = land.create.baseId ?? land.dataset;
+    const dataset = `${base}${datasetSuffix(atMs)}`;
+    const output = land.kind === "lake" && c.output && c.output === lakeOutputId(land.dataset) ? lakeOutputId(dataset) : c.output;
+    return { ...config, collect: { ...c, output, land: { ...land, dataset, create: { ...land.create, baseId: base } } } };
+  }
+  return config;
 }
 function createRun(config, engine, id, now, createdBy) {
   config = withDatasetSuffix(config, now);
@@ -11489,7 +11495,7 @@ var SPEC_SCHEMA = {
     delivery: { type: "string", enum: SPEC_DELIVERIES, description: "search (results stay in Search), direct (send each chunk to Stream), lake (stage in Lake, verify, deliver to destinations), export-lake, export-search (write to a dataset you keep), collect (Stream Replay: give collect, no query)." },
     collect: {
       type: "object",
-      description: "Stream Replay. source: {kind saved, id, breakerRulesets?, newRuleset?}, {kind lake, dataset} or {kind s3, bucket, path?, region?, assumeRoleArn?, externalId?, breakerRulesets?, newRuleset?: {arrayField, timeField?}} (no keys). CloudTrail: newRuleset {arrayField Records, timeField eventTime}. output: Destination id; none = Routes. land {kind lakehouse|lake, dataset, engine?, create?: {retentionDays, format?}, datatype?, widen?}: into one dataset (the app picks output). trial {seconds?}: send that window first, check where it landed, pause (resume continues).",
+      description: "Stream Replay. source: {kind saved, id, breakerRulesets?, newRuleset?}, {kind lake, dataset} or {kind s3, bucket, path?, region?, assumeRoleArn?, externalId?, breakerRulesets?, newRuleset?: {arrayField, timeField?}} (no keys). CloudTrail: newRuleset {arrayField Records, timeField eventTime}. output: Destination id; none = Routes. land {kind lakehouse|lake, dataset, engine?, create?: {retentionDays, format?, suffix? (name+_YYYYmmddHH)}, datatype?, widen?}: into one dataset (the app picks output). trial {seconds?}: send that window first, check where it landed, pause (resume continues).",
       properties: {
         group: { type: "string" },
         source: { type: "object", required: ["kind"] },
