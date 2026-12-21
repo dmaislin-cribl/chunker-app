@@ -2160,6 +2160,138 @@ async function trackStreamPressure(run, now, api, inFlight, canSpend) {
   return notes;
 }
 
+// shared/breakers.ts
+var RECORD_MAX_EVENT_BYTES = 134217728;
+var str = (v) => typeof v === "string" && v ? v : void 0;
+function parseRulesets(items) {
+  if (!Array.isArray(items))
+    return [];
+  const out = [];
+  for (const it of items) {
+    const id = str(it?.id);
+    if (!id)
+      continue;
+    const rules = (Array.isArray(it.rules) ? it.rules : []).map((r) => ({
+      name: str(r?.name) ?? "(unnamed rule)",
+      ...str(r?.type) ? { type: str(r.type) } : {},
+      ...str(r?.condition) ? { condition: str(r.condition) } : {},
+      ...str(r?.jsonArrayField) ? { jsonArrayField: str(r.jsonArrayField) } : {},
+      ...typeof r?.maxEventBytes === "number" && r.maxEventBytes > 0 ? { maxEventBytes: r.maxEventBytes } : {},
+      ...r?.disabled === true ? { disabled: true } : {}
+    }));
+    out.push({ id, ...str(it.description) ? { description: str(it.description) } : {}, rules, ...Array.isArray(it.rules) ? { raw: it.rules } : {}, ...str(it.lib) ? { lib: str(it.lib) } : {} });
+  }
+  return out.sort((a, b) => a.id.localeCompare(b.id));
+}
+var named = (re) => (r) => re.test(r.name);
+var KINDS = {
+  cloudtrail: {
+    label: "AWS CloudTrail",
+    match: /cloudtrail/,
+    rule: (r) => r.type === "json_array" && /^records$/i.test(r.jsonArrayField ?? "") || /cloudtrail/i.test(r.name),
+    shipped: ["AWS Ruleset"],
+    build: "a rule of type JSON Array with Array field Records (timestamp field eventTime)"
+  },
+  vpcflow: { label: "AWS VPC Flow Logs", match: /vpc[-_ ]?flow|flowlogs|vpcflowlogs/, rule: named(/vpc/i), shipped: ["AWS Ruleset"], build: "a rule for VPC Flow Logs (one record per line, with the header line skipped)", defaultOk: true },
+  alb: { label: "AWS ALB access logs", match: /elasticloadbalancing.*app\.|(^|[^a-z])alb([^a-z]|$)/, rule: named(/alb/i), shipped: ["AWS Ruleset"], build: "a rule for ALB access logs", defaultOk: true },
+  elb: { label: "AWS ELB access logs", match: /elasticloadbalancing|(^|[^a-z])elb([^a-z]|$)/, rule: named(/elb/i), shipped: ["AWS Ruleset"], build: "a rule for ELB access logs", defaultOk: true },
+  cloudfront: { label: "AWS CloudFront logs", match: /cloudfront/, rule: named(/cloudfront/i), shipped: ["AWS Ruleset"], build: "a rule for CloudFront logs (header lines start with #)", defaultOk: true },
+  csv: { label: "CSV files", match: /\.csv(\.gz)?$|\.csv\//, rule: (r) => r.type === "csv" || /csv/i.test(r.name), shipped: ["CSV Ruleset"], build: "a rule of type CSV", defaultOk: false },
+  ndjson: { label: "NDJSON", match: /\.ndjson|\.jsonl/, rule: (r) => r.type === "json" || /ndjson/i.test(r.name), shipped: ["Cribl"], build: "", defaultOk: true }
+};
+var WINDOW_SECONDS = { "24h": 86400, "7d": 7 * 86400, "30d": 30 * 86400 };
+var slug = (t) => t.toLowerCase().replace(/[^a-z0-9]+/g, "_").replace(/^_+|_+$/g, "").slice(0, 30) || "x";
+function appRulesetId(spec) {
+  if (spec.copyOf)
+    return `chunker_${slug(spec.copyOf.from)}_large${spec.copyOf.opened?.length ? `_${rulesHash([...spec.copyOf.opened].sort())}` : ""}`;
+  if (spec.lines)
+    return "chunker_lines_large";
+  return `chunker_json_array_${slug(spec.arrayField)}${spec.timeField ? `_${slug(spec.timeField)}` : ""}`;
+}
+function buildAppRuleset(spec) {
+  if (spec.copyOf) {
+    const c = spec.copyOf;
+    return {
+      id: appRulesetId(spec),
+      lib: "custom",
+      description: `Made by the Chunker app for Stream Replay: a copy of ${c.from} with every rule's Max event bytes at ${RECORD_MAX_EVENT_BYTES.toLocaleString("en-US")}${c.opened?.length ? ` and ${c.opened.join(", ")} applying to every file` : ""}.`,
+      tags: "chunker",
+      // Cribl's own rules may leave `type` out (regex is the default), but Stream requires it on a custom ruleset (live, 2026-12-21).
+      rules: c.rules.map((r) => ({ ...r, type: typeof r.type === "string" && r.type ? r.type : "regex", maxEventBytes: RECORD_MAX_EVENT_BYTES, ...c.opened?.includes(String(r.name)) ? { condition: "true" } : {} }))
+    };
+  }
+  if (spec.lines) {
+    return {
+      id: appRulesetId(spec),
+      lib: "custom",
+      description: `Made by the Chunker app for Stream Replay: one event per line, up to ${RECORD_MAX_EVENT_BYTES.toLocaleString("en-US")} bytes each.`,
+      tags: "chunker",
+      rules: [{
+        name: "Large lines",
+        condition: "true",
+        type: "regex",
+        timestampAnchorRegex: "/^/",
+        timestamp: { type: "auto", length: 150 },
+        timestampTimezone: "utc",
+        maxEventBytes: RECORD_MAX_EVENT_BYTES,
+        eventBreakerRegex: "/[\\n\\r]+(?!\\s)/",
+        disabled: false
+      }]
+    };
+  }
+  return {
+    id: appRulesetId(spec),
+    lib: "custom",
+    description: `Made by the Chunker app for Stream Replay: one event per item of ${spec.arrayField}.`,
+    tags: "chunker",
+    rules: [{
+      name: `JSON Array ${spec.arrayField}`,
+      condition: "true",
+      type: "json_array",
+      timestampAnchorRegex: "/^/",
+      timestamp: { type: "auto", length: 150 },
+      timestampTimezone: "utc",
+      maxEventBytes: RECORD_MAX_EVENT_BYTES,
+      jsonExtractAll: false,
+      eventBreakerRegex: "/[\\n\\r]+(?!\\s)/",
+      jsonArrayField: spec.arrayField,
+      ...spec.timeField ? { jsonTimeField: spec.timeField } : {},
+      disabled: false
+    }]
+  };
+}
+function sameRuleset(have, want) {
+  if (!have)
+    return false;
+  const key = (r) => JSON.stringify((Array.isArray(r.rules) ? r.rules : []).map((x) => [x.type, x.condition, x.jsonArrayField, x.jsonTimeField ?? null, x.maxEventBytes, x.disabled === true]));
+  return key(have) === key(want);
+}
+var isBreakersFile = (path) => /(^|\/)local\/cribl\/breakers\.yml$/.test(path);
+function ownRuleset(source) {
+  return source.kind === "lake" ? void 0 : source.newRuleset;
+}
+function collectorRulesets(source) {
+  if (source.kind === "lake")
+    return [];
+  const own = source.newRuleset ? [appRulesetId(source.newRuleset)] : [];
+  return [...own, ...(source.breakerRulesets ?? []).filter((r) => !own.includes(r))];
+}
+function rulesHash(ids) {
+  let h = 2166136261;
+  const t = ids.join("|");
+  for (let i = 0; i < t.length; i++) {
+    h ^= t.charCodeAt(i);
+    h = Math.imul(h, 16777619) >>> 0;
+  }
+  return h.toString(36).slice(0, 6);
+}
+function rulesetWhat(spec) {
+  const max2 = RECORD_MAX_EVENT_BYTES.toLocaleString("en-US");
+  if (spec.copyOf)
+    return `a copy of ${spec.copyOf.from} (${spec.copyOf.rules.length} rule${spec.copyOf.rules.length === 1 ? "" : "s"}) with every rule's Max event bytes at ${max2}${spec.copyOf.opened?.length ? `, and ${spec.copyOf.opened.join(", ")} applying to every file` : ""}`;
+  return spec.lines ? `one event per line, up to ${max2} bytes each` : `one event per item of ${spec.arrayField}${spec.timeField ? `, with each event's time from ${spec.timeField}` : ""}, up to ${max2} bytes each`;
+}
+
 // shared/collectSetup.ts
 var TOKEN = /\$\{/;
 function splitBucketTemplate(template, path, region) {
@@ -2275,95 +2407,6 @@ function collectErrorAdvice(message, ctx = {}) {
   return void 0;
 }
 
-// shared/breakers.ts
-var RECORD_MAX_EVENT_BYTES = 134217728;
-var str = (v) => typeof v === "string" && v ? v : void 0;
-function parseRulesets(items) {
-  if (!Array.isArray(items))
-    return [];
-  const out = [];
-  for (const it of items) {
-    const id = str(it?.id);
-    if (!id)
-      continue;
-    const rules = (Array.isArray(it.rules) ? it.rules : []).map((r) => ({
-      name: str(r?.name) ?? "(unnamed rule)",
-      ...str(r?.type) ? { type: str(r.type) } : {},
-      ...str(r?.condition) ? { condition: str(r.condition) } : {},
-      ...str(r?.jsonArrayField) ? { jsonArrayField: str(r.jsonArrayField) } : {},
-      ...typeof r?.maxEventBytes === "number" && r.maxEventBytes > 0 ? { maxEventBytes: r.maxEventBytes } : {},
-      ...r?.disabled === true ? { disabled: true } : {}
-    }));
-    out.push({ id, ...str(it.description) ? { description: str(it.description) } : {}, rules });
-  }
-  return out.sort((a, b) => a.id.localeCompare(b.id));
-}
-var named = (re) => (r) => re.test(r.name);
-var KINDS = {
-  cloudtrail: {
-    label: "AWS CloudTrail",
-    match: /cloudtrail/,
-    rule: (r) => r.type === "json_array" && /^records$/i.test(r.jsonArrayField ?? "") || /cloudtrail/i.test(r.name),
-    shipped: ["AWS Ruleset"],
-    build: "a rule of type JSON Array with Array field Records (timestamp field eventTime)"
-  },
-  vpcflow: { label: "AWS VPC Flow Logs", match: /vpc[-_ ]?flow|flowlogs|vpcflowlogs/, rule: named(/vpc/i), shipped: ["AWS Ruleset"], build: "a rule for VPC Flow Logs (one record per line, with the header line skipped)", defaultOk: true },
-  alb: { label: "AWS ALB access logs", match: /elasticloadbalancing.*app\.|(^|[^a-z])alb([^a-z]|$)/, rule: named(/alb/i), shipped: ["AWS Ruleset"], build: "a rule for ALB access logs", defaultOk: true },
-  elb: { label: "AWS ELB access logs", match: /elasticloadbalancing|(^|[^a-z])elb([^a-z]|$)/, rule: named(/elb/i), shipped: ["AWS Ruleset"], build: "a rule for ELB access logs", defaultOk: true },
-  cloudfront: { label: "AWS CloudFront logs", match: /cloudfront/, rule: named(/cloudfront/i), shipped: ["AWS Ruleset"], build: "a rule for CloudFront logs (header lines start with #)", defaultOk: true },
-  csv: { label: "CSV files", match: /\.csv(\.gz)?$|\.csv\//, rule: (r) => r.type === "csv" || /csv/i.test(r.name), shipped: ["CSV Ruleset"], build: "a rule of type CSV", defaultOk: false },
-  ndjson: { label: "NDJSON", match: /\.ndjson|\.jsonl/, rule: (r) => r.type === "json" || /ndjson/i.test(r.name), shipped: ["Cribl"], build: "", defaultOk: true }
-};
-var WINDOW_SECONDS = { "24h": 86400, "7d": 7 * 86400, "30d": 30 * 86400 };
-var slug = (t) => t.toLowerCase().replace(/[^a-z0-9]+/g, "_").replace(/^_+|_+$/g, "").slice(0, 30) || "x";
-function appRulesetId(spec) {
-  return `chunker_json_array_${slug(spec.arrayField)}${spec.timeField ? `_${slug(spec.timeField)}` : ""}`;
-}
-function buildAppRuleset(spec) {
-  return {
-    id: appRulesetId(spec),
-    lib: "custom",
-    description: `Made by the Chunker app for Stream Replay: one event per item of ${spec.arrayField}.`,
-    tags: "chunker",
-    rules: [{
-      name: `JSON Array ${spec.arrayField}`,
-      condition: "true",
-      type: "json_array",
-      timestampAnchorRegex: "/^/",
-      timestamp: { type: "auto", length: 150 },
-      timestampTimezone: "utc",
-      maxEventBytes: RECORD_MAX_EVENT_BYTES,
-      jsonExtractAll: false,
-      eventBreakerRegex: "/[\\n\\r]+(?!\\s)/",
-      jsonArrayField: spec.arrayField,
-      ...spec.timeField ? { jsonTimeField: spec.timeField } : {},
-      disabled: false
-    }]
-  };
-}
-function sameRuleset(have, want) {
-  if (!have)
-    return false;
-  const key = (r) => JSON.stringify((Array.isArray(r.rules) ? r.rules : []).map((x) => [x.type, x.condition, x.jsonArrayField, x.jsonTimeField ?? null, x.maxEventBytes, x.disabled === true]));
-  return key(have) === key(want);
-}
-var isBreakersFile = (path) => /(^|\/)local\/cribl\/breakers\.yml$/.test(path);
-function collectorRulesets(source) {
-  if (source.kind !== "s3")
-    return [];
-  const own = source.newRuleset ? [appRulesetId(source.newRuleset)] : [];
-  return [...own, ...(source.breakerRulesets ?? []).filter((r) => !own.includes(r))];
-}
-function rulesHash(ids) {
-  let h = 2166136261;
-  const t = ids.join("|");
-  for (let i = 0; i < t.length; i++) {
-    h ^= t.charCodeAt(i);
-    h = Math.imul(h, 16777619) >>> 0;
-  }
-  return h.toString(36).slice(0, 6);
-}
-
 // shared/landing.ts
 var jsString = (t) => `'${t.replace(/\\/g, "\\\\").replace(/'/g, "\\'")}'`;
 function landFields(land) {
@@ -2470,6 +2513,9 @@ function runBody(job, cfg, earliest, latest, mode = "run") {
   const input = withLandFields({ ...job.input }, cfg.land);
   if (needsLakeRuleset(job))
     input.breakerRulesets = [LAKE_RULESET];
+  const forRun = cfg.source?.kind === "saved" ? collectorRulesets(cfg.source) : [];
+  if (forRun.length)
+    input.breakerRulesets = forRun;
   if (cfg.output) {
     input.sendToRoutes = false;
     input.output = cfg.output;
@@ -8720,13 +8766,18 @@ async function setupCollect(run, deps) {
     s.jobId = id;
     const have = await deps.api.savedCollector(g, id);
     const isSaved = cfg.source.kind === "saved";
+    const spec = ownRuleset(cfg.source);
+    const wantRs = spec ? buildAppRuleset(spec) : void 0;
+    const haveRs = wantRs ? await deps.api.streamBreaker(g, String(wantRs.id)) : void 0;
+    const rsSame = !wantRs || sameRuleset(haveRs, wantRs);
+    const runRules = isSaved ? collectorRulesets(cfg.source) : [];
     if (isSaved) {
       if (!have)
         throw new Refused(`Worker Group ${g} has no saved Collector ${id}.`);
       if (have.type !== "collection")
         throw new Refused(`${id} in Worker Group ${g} is not a Collector.`);
-      if (outSame && !s.outputSaved) {
-        ready(run, now, `Using Collector ${id} (${have.collector?.type ?? "collector"}) in Worker Group ${g}${target(cfg)}. Nothing changed in Stream.`);
+      if (outSame && !s.outputSaved && rsSame && !s.rulesetSaved) {
+        ready(run, now, `Using Collector ${id} (${have.collector?.type ?? "collector"}) in Worker Group ${g}${runRules.length ? `, breaking events with ${runRules.join(", ")} for this run (the saved Collector keeps its own Event Breakers)` : ""}${target(cfg)}. Nothing changed in Stream.`);
         return true;
       }
     }
@@ -8736,10 +8787,6 @@ async function setupCollect(run, deps) {
         throw new Refused(`Worker Group ${g} runs on Azure, and Azure-based Workers have no AWS identity, so the S3 Collector couldn't sign in with a role. Save an S3 Collector with access keys (or a secret) in Stream and choose A saved Collector, or use an AWS-based group.`);
     }
     const want = cfg.source.kind === "saved" ? void 0 : buildCollector(cfg.source, `Saved by the Chunker app for Stream Replay (first used by run ${run.config.name}).`);
-    const spec = cfg.source.kind === "s3" ? cfg.source.newRuleset : void 0;
-    const wantRs = spec ? buildAppRuleset(spec) : void 0;
-    const haveRs = wantRs ? await deps.api.streamBreaker(g, String(wantRs.id)) : void 0;
-    const rsSame = !wantRs || sameRuleset(haveRs, wantRs);
     const jobsSame = !want || !!have && sameCollector(have, want);
     const resumeCommit = (!!s.saved || !!s.rulesetSaved || !!s.outputSaved) && jobsSame && rsSame && outSame;
     const note2 = (savedJobs, savedRules) => deps.noteObjects?.([
@@ -8788,7 +8835,7 @@ async function setupCollect(run, deps) {
       await deps.checkpoint?.(run);
       if (wantRs && rulesNow) {
         await deps.api.saveBreaker(g, wantRs, !!haveRs);
-        log(run, deps.now(), "info", `${haveRs ? "Updated" : "Made"} Event Breaker ruleset ${String(wantRs.id)} in Worker Group ${g} (one event per item of ${spec.arrayField}${spec.timeField ? `, time from ${spec.timeField}` : ""}).`);
+        log(run, deps.now(), "info", `${haveRs ? "Updated" : "Made"} Event Breaker ruleset ${String(wantRs.id)} in Worker Group ${g} (${rulesetWhat(spec)}).`);
       }
       if (jobsNow)
         await deps.api.saveCollector(g, want, !!have);
@@ -10215,10 +10262,24 @@ function newRecords(items, records, now) {
   }
   return out;
 }
-async function activeUses(store, summaries) {
+function runLinks(runs) {
+  const out = [];
+  for (const r of runs) {
+    const c = r?.config.collect;
+    if (!r || !c || c.source.kind !== "saved")
+      continue;
+    const rulesets = collectorRulesets(c.source);
+    if (c.source.breakerRulesets || c.source.newRuleset)
+      out.push({ group: c.group, collector: c.source.id, rulesets, run: { id: r.id, name: r.config.name } });
+  }
+  return out;
+}
+async function activeUses(store, summaries, links) {
   const map = /* @__PURE__ */ new Map();
   const active = summaries.filter((s) => ACTIVE.has(s.status));
   const runs = await Promise.all(active.map((s) => store.getRun(s.id).catch(() => void 0)));
+  if (links)
+    links.push(...runLinks(runs));
   for (const r of runs) {
     if (!r)
       continue;
