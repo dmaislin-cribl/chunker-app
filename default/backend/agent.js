@@ -4488,7 +4488,8 @@ var CriblData = class extends CriblStream {
         searchVersion: typeof d.searchVersion === "string" ? d.searchVersion : void 0,
         ...typeof d.minEventTime === "number" ? { minEventTime: d.minEventTime } : {},
         ...typeof d.maxEventTime === "number" ? { maxEventTime: d.maxEventTime } : {},
-        ...typeof d.totalEventCount === "number" ? { totalEventCount: d.totalEventCount } : {}
+        ...typeof d.totalEventCount === "number" ? { totalEventCount: d.totalEventCount } : {},
+        ...typeof d.retentionPeriod === "number" ? { retentionDays: d.retentionPeriod } : {}
       };
     });
     const ids = new Set(datasets.map((d) => d.id));
@@ -12042,9 +12043,9 @@ function allTimeBlocked(datasets) {
     return void 0;
   return `All time is for Cribl Lake, Lakehouse and bucket datasets (S3, Azure Blob, GCS), where the app can find the first event without reading everything; ${no.map((d) => d.id).join(", ")} ${no.length === 1 ? "isn't one" : "aren't"}.`;
 }
+var LAKE_HOUR_RE = "-([0-9]{4})/[a-z]+-([0-9]{2})/[a-z]+-([0-9]{2})/[a-z]+-([0-9]{2})/";
 function lakeExtentQuery(datasetIds) {
-  const re = "-([0-9]{4})/[a-z]+-([0-9]{2})/[a-z]+-([0-9]{2})/[a-z]+-([0-9]{2})/";
-  const part = (n3) => `toint(extract(${kqlString(re)}, ${n3}, name))`;
+  const part = (n3) => `toint(extract(${kqlString(LAKE_HOUR_RE)}, ${n3}, name))`;
   return `.show objects(${datasetIds.map(kqlString).join(", ")}) | where success != false | extend k=${part(1)}*1000000 + ${part(2)}*10000 + ${part(3)}*100 + ${part(4)} | summarize objects=count(), first=min(k), last=max(k)`;
 }
 function hourKeySeconds(k) {
@@ -14366,10 +14367,11 @@ var BENCH_TESTS = [
     compare: "all",
     arrayOnly: true,
     records: true,
-    what: "Counts the records inside the events. Whole events have to unroll their array at search time first.",
+    what: "Counts the records inside the events (with mv-expand, whole events unroll their array first).",
     why: "A split copy already holds one record per event, so it just counts. Whole events are parsed and unrolled on every search: that is the price of not splitting at ingest.",
     query: (c) => `${recordsOf(c, "records")} | summarize Records=count()`,
-    arrayQuery: (c) => `${ds3(c)} | ${arrayLengthStage(c.array)} | summarize Records=sum(_bench_n)`
+    arrayQuery: (c) => `${ds3(c)} | ${arrayLengthStage(c.array)} | summarize Records=sum(_bench_n)`,
+    arrayWhat: "Records as arrays: adds up each event's array length, without unrolling."
   },
   {
     id: "groupBy",
@@ -14592,17 +14594,68 @@ function availableTests(array, fields, custom) {
 function defaultTests(array, fields) {
   return availableTests(array, fields).filter((t2) => !t2.optional).map((t2) => t2.id);
 }
-function testWindow(id, earliest, latest) {
+function testWindow(id, earliest, latest, spec) {
+  const own = spec?.windows?.[id];
+  const start = own && own > 0 && latest - own > earliest ? latest - own : earliest;
   if (id !== "narrow")
-    return { earliest, latest };
-  return { earliest: Math.floor(latest - Math.max(60, (latest - earliest) / 10)), latest };
+    return { earliest: start, latest };
+  return { earliest: Math.floor(latest - Math.max(60, (latest - start) / 10)), latest };
+}
+var WINDOW_CHOICES = [
+  { seconds: 0, label: "The whole window" },
+  { seconds: 300, label: "Last 5 minutes" },
+  { seconds: 900, label: "Last 15 minutes" },
+  { seconds: 1800, label: "Last 30 minutes" },
+  { seconds: 3600, label: "Last hour" },
+  { seconds: 4 * 3600, label: "Last 4 hours" },
+  { seconds: 86400, label: "Last day" }
+];
+var RECORD_WINDOW_MAX = 3600;
+var RECORD_BUDGET = 2e6;
+function isRecordSearch(id, spec) {
+  const def = testOf(id, spec);
+  if (def.records || def.arrayOnly)
+    return true;
+  const a = spec.source.array;
+  const q = def.library?.query ?? "";
+  return !!a && (/\bmv-expand\b/.test(q) || new RegExp(`\\b${a.field.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\b`).test(q));
+}
+function recordWindowSeconds(spanSeconds, recordsInSpan) {
+  if (spanSeconds <= 0)
+    return void 0;
+  const fits = (x) => recordsInSpan === void 0 || recordsInSpan * (x / spanSeconds) <= RECORD_BUDGET;
+  if (spanSeconds <= RECORD_WINDOW_MAX && fits(spanSeconds))
+    return void 0;
+  const pick = [...WINDOW_CHOICES].reverse().find((c) => c.seconds > 0 && c.seconds <= RECORD_WINDOW_MAX && c.seconds < spanSeconds && fits(c.seconds));
+  return pick?.seconds ?? WINDOW_CHOICES[1].seconds;
+}
+function autoWindows(spec, recordsInSpan, chosen = {}) {
+  const out = {};
+  const auto = spec.source.array ? recordWindowSeconds(spec.latest - spec.earliest, recordsInSpan) : void 0;
+  for (const t2 of spec.tests) {
+    if (chosen[t2] !== void 0) {
+      if (chosen[t2] > 0)
+        out[t2] = chosen[t2];
+      continue;
+    }
+    if (auto && isRecordSearch(t2, spec))
+      out[t2] = auto;
+  }
+  return out;
+}
+function windowText2(seconds) {
+  if (!seconds)
+    return "The whole window";
+  const c = WINDOW_CHOICES.find((x) => x.seconds === seconds);
+  return `${c ? c.label : `Last ${durationText(seconds * 1e3, "words")}`} of the window`;
 }
 function benchQuery(b, test, targetKey) {
   const t2 = benchTargets(b).find((x) => x.key === targetKey);
   if (!t2)
     throw new Error(`No dataset ${targetKey} in this benchmark.`);
   const s = b.spec;
-  const w = targetWindow(s, t2);
+  const tw = targetWindow(s, t2);
+  const w = testWindow(test, tw.earliest, tw.latest, s);
   const def = testOf(test, b.spec);
   const c = { dataset: t2.datasetId, stored: t2.stored, array: s.source.array, fields: s.fields, n: s.n, seconds: w.latest - w.earliest, custom: s.custom, ...t2.arrays ? { arrays: true } : {} };
   if (t2.arrays && def.records && def.arrayQuery)
@@ -14641,7 +14694,7 @@ function missingExecs(b) {
         if (have.has(`${test}\0${t2.key}`) || !canAsk(b, test, t2.key))
           continue;
         const tw = targetWindow(s, t2);
-        const w = testWindow(test, tw.earliest, tw.latest);
+        const w = testWindow(test, tw.earliest, tw.latest, s);
         out.push({ test, target: t2.key, round: r, earliest: w.earliest, latest: w.latest, status: "pending" });
       }
     }
@@ -14689,7 +14742,7 @@ function schedule(b, fromRound = 0) {
         if (!runsOn(test, t2, s))
           continue;
         const tw = targetWindow(s, t2);
-        const w = testWindow(test, tw.earliest, tw.latest);
+        const w = testWindow(test, tw.earliest, tw.latest, s);
         out.push({ test, target: t2.key, round: r, earliest: w.earliest, latest: w.latest, status: "pending" });
       }
     }
@@ -14850,6 +14903,19 @@ var PHASE_TEXT = {
   done: "Done",
   stopped: "Stopped"
 };
+function recordMethod(s) {
+  const a = s.source.array;
+  const modes = s.arrayModes ?? ["expand"];
+  if (!modes.includes("expand"))
+    return `Record questions (marked) are asked of every dataset. Datasets holding whole events read ${a.field} as it is (array_length to count, a term match to find a value), never mv-expand; questions that need one row per record are asked only of datasets that hold records.`;
+  return modes.includes("arrays") ? `Record questions (marked) are asked of every dataset; datasets holding whole events are searched both ways: ${a.field} as it is, and unrolled with mv-expand.` : `Record questions (marked) are asked of every dataset: datasets holding whole events unroll ${a.field} at search time first (mv-expand).`;
+}
+function windowsMethod(s) {
+  const own = s.tests.filter((t2) => (s.windows?.[t2] ?? 0) > 0 && s.windows[t2] < s.latest - s.earliest);
+  if (!own.length)
+    return [];
+  return [`Searches with their own window read only the end of it, the same on every dataset: ${own.map((t2) => `${testOf(t2, s).title} (${windowText2(s.windows[t2]).toLowerCase()})`).join("; ")}.`];
+}
 function validateSpec(s, nowSec = Date.now() / 1e3) {
   const out = [];
   if (!s.source.datasetId)
@@ -14878,6 +14944,8 @@ function validateSpec(s, nowSec = Date.now() / 1e3) {
     out.push("Choose the Lake.");
   if (!s.tests.length)
     out.push("Choose at least one search.");
+  if (Object.values(s.windows ?? {}).some((w) => w !== void 0 && !(Number.isFinite(w) && w >= 0)))
+    out.push("A search's window must be a positive number of seconds.");
   if (!(s.repeats >= 1 && s.repeats <= 10))
     out.push("Repeats must be from 1 to 10.");
   if (!(s.n >= 1 && s.n <= 1e4))
@@ -14900,7 +14968,13 @@ function specWarnings(s, nowSec = Date.now() / 1e3) {
     out.push("More than nine datasets to chart (Records as arrays counts as one more for each dataset holding arrays): past nine, the charts show some in grey. The tables name every one.");
   if (s.latest - s.earliest > 2 * 86400)
     out.push("A window over 2 days makes long copies and slow source searches. A day or less is plenty to compare.");
-  if (s.source.array && s.shapes.includes("whole") && s.latest - s.earliest > 6 * 3600)
+  const expandSpan = Math.max(0, ...s.tests.filter((t2) => isRecordSearch(t2, s)).map((t2) => {
+    const w = testWindow(t2, s.earliest, s.latest, s);
+    return w.latest - w.earliest;
+  }));
+  if (s.source.array && (s.arrayModes ?? ["expand"]).includes("expand") && expandSpan > 3600)
+    out.push("mv-expand over more than an hour of records can run out of memory in Cribl Search (it did on CloudTrail live). Give the record searches a shorter window, or read the arrays as they are.");
+  if (s.source.array && s.shapes.includes("whole") && s.dests.length && (s.arrayModes ?? ["expand"]).includes("expand") && s.latest - s.earliest > 6 * 3600)
     out.push("Unrolling whole events at search time can run out of memory over long windows (it did on CloudTrail live). A failed search is recorded as failed, never as a time.");
   return out;
 }
@@ -15035,7 +15109,8 @@ function reportModel(b, fmtTime = (s) => new Date(s * 1e3).toISOString().slice(0
     "One search at a time. Each round runs every test on every dataset, and the order of datasets rotates each round.",
     "Search time is Cribl's own: from the job starting to completing. Waiting for compute (provisioning, queue) is shown apart and not counted.",
     `Spin-up: a search that had to wait for compute (Cribl provisioning it, or more than 10 s before it started) was stopped once compute was up and started again, up to twice, so spin-up is never in a time.${b.execs.some((e) => e.restarts) ? ` ${b.execs.filter((e) => e.restarts).length} searches were started again.` : ""}`,
-    arr ? `Record questions (marked) are asked of every dataset: datasets holding whole events unroll ${arr.field} at search time first.` : "The source has no array of records: every dataset holds the same events.",
+    arr ? recordMethod(s) : "The source has no array of records: every dataset holds the same events.",
+    ...windowsMethod(s),
     "Speedup = the source's median search time \xF7 the dataset's, per test; the overall figure is the geometric mean over the tests both finished.",
     "A failed or timed-out search is recorded as failed, never as a time."
   ];
@@ -15310,6 +15385,10 @@ function addTests(b, now, tests, searches, by) {
   b.spec.tests = [...b.spec.tests, ...ids];
   if (lib.length)
     b.spec.searches = [...(b.spec.searches ?? []).filter((x) => !lib.some((l) => l.id === x.id)), ...lib.map((l) => structuredClone(l))];
+  if (b.spec.windows) {
+    const records = b.checks.find((c) => c.key === "source")?.records;
+    b.spec.windows = { ...autoWindows({ ...b.spec, tests: ids }, records), ...b.spec.windows };
+  }
   log2(b, now, "info", `Searches added${by ? ` by ${by}` : ""}: ${ids.map((t2) => testOf(t2, b.spec).title).join(", ")}.`);
   b.updatedAt = now;
   return canAddSearches(b) ? runMissing(b, now, by) : 0;
@@ -15440,7 +15519,7 @@ var ARGS2 = {
   latest: { type: "string" },
   dests: { type: "array", items: { type: "string", enum: ["lake", "lakehouse"] }, description: "Copy the baseline there too. Default: none with others, else both" },
   others: { type: "array", items: { type: "string" }, description: "More datasets searched as they are" },
-  arrayModes: { type: "array", items: { type: "string", enum: ["arrays", "expand"] }, description: "Records arrays: as they are, mv-expand, or both (default)" },
+  arrayModes: { type: "array", items: { type: "string", enum: ["arrays", "expand"] }, description: "Records arrays: as is (default), mv-expand, or both" },
   shapes: { type: "array", items: { type: "string", enum: ["whole", "split"] } },
   engine: { type: "string" },
   tests: { type: "array", items: { type: "string" }, description: "Test ids from a plan" },
@@ -15515,8 +15594,10 @@ var BENCH_TOOLS = [
       });
       if (others.length)
         spec.others = others;
-      if (look.array)
-        spec.arrayModes = Array.isArray(a.arrayModes) && a.arrayModes.length ? a.arrayModes : ["arrays", "expand"];
+      if (look.array) {
+        spec.arrayModes = Array.isArray(a.arrayModes) && a.arrayModes.length ? a.arrayModes : ["arrays"];
+        spec.windows = autoWindows(spec, look.count?.records);
+      }
       const problems = validateSpec(spec, nowSec);
       const planId = problems.length ? void 0 : `bench_${(ctx.benchPlans?.size ?? 0) + 1}`;
       if (planId)
@@ -15531,6 +15612,7 @@ var BENCH_TOOLS = [
           recordsArray: look.array ? { field: look.array.field, perEvent: look.array.perEvent, timeField: look.array.timeField } : null,
           ...others.length ? { others: others.map((o) => ({ dataset: o.datasetId, kind: o.kind, recordsArray: !!o.hasArray })) } : {},
           ...spec.arrayModes ? { arrayModes: spec.arrayModes } : {},
+          ...spec.windows && Object.keys(spec.windows).length ? { searchWindows: Object.fromEntries(Object.entries(spec.windows).map(([t2, w]) => [t2, windowText2(w)])) } : {},
           ...dests.length ? { shapes: spec.shapes, dests, engine: spec.lakehouse?.engineId } : { copies: "none" },
           fields: spec.fields,
           tests: spec.tests.map((t2) => `${t2}: ${testOf(t2, spec).title}`),

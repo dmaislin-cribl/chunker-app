@@ -4194,7 +4194,8 @@ var CriblData = class extends CriblStream {
         searchVersion: typeof d.searchVersion === "string" ? d.searchVersion : void 0,
         ...typeof d.minEventTime === "number" ? { minEventTime: d.minEventTime } : {},
         ...typeof d.maxEventTime === "number" ? { maxEventTime: d.maxEventTime } : {},
-        ...typeof d.totalEventCount === "number" ? { totalEventCount: d.totalEventCount } : {}
+        ...typeof d.totalEventCount === "number" ? { totalEventCount: d.totalEventCount } : {},
+        ...typeof d.retentionPeriod === "number" ? { retentionDays: d.retentionPeriod } : {}
       };
     });
     const ids = new Set(datasets.map((d) => d.id));
@@ -14387,10 +14388,11 @@ var BENCH_TESTS = [
     compare: "all",
     arrayOnly: true,
     records: true,
-    what: "Counts the records inside the events. Whole events have to unroll their array at search time first.",
+    what: "Counts the records inside the events (with mv-expand, whole events unroll their array first).",
     why: "A split copy already holds one record per event, so it just counts. Whole events are parsed and unrolled on every search: that is the price of not splitting at ingest.",
     query: (c) => `${recordsOf(c, "records")} | summarize Records=count()`,
-    arrayQuery: (c) => `${ds3(c)} | ${arrayLengthStage(c.array)} | summarize Records=sum(_bench_n)`
+    arrayQuery: (c) => `${ds3(c)} | ${arrayLengthStage(c.array)} | summarize Records=sum(_bench_n)`,
+    arrayWhat: "Records as arrays: adds up each event's array length, without unrolling."
   },
   {
     id: "groupBy",
@@ -14586,17 +14588,62 @@ function testOf(id, spec) {
     }
   };
 }
-function testWindow(id, earliest, latest) {
+function testWindow(id, earliest, latest, spec) {
+  const own = spec?.windows?.[id];
+  const start = own && own > 0 && latest - own > earliest ? latest - own : earliest;
   if (id !== "narrow")
-    return { earliest, latest };
-  return { earliest: Math.floor(latest - Math.max(60, (latest - earliest) / 10)), latest };
+    return { earliest: start, latest };
+  return { earliest: Math.floor(latest - Math.max(60, (latest - start) / 10)), latest };
+}
+var WINDOW_CHOICES = [
+  { seconds: 0, label: "The whole window" },
+  { seconds: 300, label: "Last 5 minutes" },
+  { seconds: 900, label: "Last 15 minutes" },
+  { seconds: 1800, label: "Last 30 minutes" },
+  { seconds: 3600, label: "Last hour" },
+  { seconds: 4 * 3600, label: "Last 4 hours" },
+  { seconds: 86400, label: "Last day" }
+];
+var RECORD_WINDOW_MAX = 3600;
+var RECORD_BUDGET = 2e6;
+function isRecordSearch(id, spec) {
+  const def = testOf(id, spec);
+  if (def.records || def.arrayOnly)
+    return true;
+  const a = spec.source.array;
+  const q2 = def.library?.query ?? "";
+  return !!a && (/\bmv-expand\b/.test(q2) || new RegExp(`\\b${a.field.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\b`).test(q2));
+}
+function recordWindowSeconds(spanSeconds, recordsInSpan) {
+  if (spanSeconds <= 0)
+    return void 0;
+  const fits = (x) => recordsInSpan === void 0 || recordsInSpan * (x / spanSeconds) <= RECORD_BUDGET;
+  if (spanSeconds <= RECORD_WINDOW_MAX && fits(spanSeconds))
+    return void 0;
+  const pick = [...WINDOW_CHOICES].reverse().find((c) => c.seconds > 0 && c.seconds <= RECORD_WINDOW_MAX && c.seconds < spanSeconds && fits(c.seconds));
+  return pick?.seconds ?? WINDOW_CHOICES[1].seconds;
+}
+function autoWindows(spec, recordsInSpan, chosen = {}) {
+  const out = {};
+  const auto = spec.source.array ? recordWindowSeconds(spec.latest - spec.earliest, recordsInSpan) : void 0;
+  for (const t of spec.tests) {
+    if (chosen[t] !== void 0) {
+      if (chosen[t] > 0)
+        out[t] = chosen[t];
+      continue;
+    }
+    if (auto && isRecordSearch(t, spec))
+      out[t] = auto;
+  }
+  return out;
 }
 function benchQuery(b, test, targetKey) {
   const t = benchTargets(b).find((x) => x.key === targetKey);
   if (!t)
     throw new Error(`No dataset ${targetKey} in this benchmark.`);
   const s = b.spec;
-  const w = targetWindow(s, t);
+  const tw = targetWindow(s, t);
+  const w = testWindow(test, tw.earliest, tw.latest, s);
   const def = testOf(test, b.spec);
   const c = { dataset: t.datasetId, stored: t.stored, array: s.source.array, fields: s.fields, n: s.n, seconds: w.latest - w.earliest, custom: s.custom, ...t.arrays ? { arrays: true } : {} };
   if (t.arrays && def.records && def.arrayQuery)
@@ -14635,7 +14682,7 @@ function missingExecs(b) {
         if (have.has(`${test}\0${t.key}`) || !canAsk(b, test, t.key))
           continue;
         const tw = targetWindow(s, t);
-        const w = testWindow(test, tw.earliest, tw.latest);
+        const w = testWindow(test, tw.earliest, tw.latest, s);
         out.push({ test, target: t.key, round: r, earliest: w.earliest, latest: w.latest, status: "pending" });
       }
     }
@@ -14732,7 +14779,7 @@ function schedule(b, fromRound = 0) {
         if (!runsOn(test, t, s))
           continue;
         const tw = targetWindow(s, t);
-        const w = testWindow(test, tw.earliest, tw.latest);
+        const w = testWindow(test, tw.earliest, tw.latest, s);
         out.push({ test, target: t.key, round: r, earliest: w.earliest, latest: w.latest, status: "pending" });
       }
     }
@@ -15378,6 +15425,10 @@ function addTests(b, now, tests, searches, by) {
   b.spec.tests = [...b.spec.tests, ...ids];
   if (lib.length)
     b.spec.searches = [...(b.spec.searches ?? []).filter((x) => !lib.some((l) => l.id === x.id)), ...lib.map((l) => structuredClone(l))];
+  if (b.spec.windows) {
+    const records = b.checks.find((c) => c.key === "source")?.records;
+    b.spec.windows = { ...autoWindows({ ...b.spec, tests: ids }, records), ...b.spec.windows };
+  }
   log2(b, now, "info", `Searches added${by ? ` by ${by}` : ""}: ${ids.map((t) => testOf(t, b.spec).title).join(", ")}.`);
   b.updatedAt = now;
   return canAddSearches(b) ? runMissing(b, now, by) : 0;
