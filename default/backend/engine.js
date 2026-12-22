@@ -14258,6 +14258,7 @@ async function fireCopy(store, s, at, prev, opts, out) {
 var MAX_TIMEOUT_MINUTES = 240;
 var COUNT_UNFINISHED = "The count search did not finish.";
 var arraysKey = (key) => `${key}_arr`;
+var MAX_BENCH_NOTE = 5e3;
 var MAX_BENCH_JOBS = 1e3;
 function recordJob(b, j) {
   const list2 = [...b.jobs ?? [], j];
@@ -14279,6 +14280,8 @@ function benchTargets(b) {
 }
 function builtTargets(b) {
   const base = baseTargets(b);
+  if (b.spec.sameSearch)
+    return base;
   const modes = b.spec.source.array ? b.spec.arrayModes ?? ["expand"] : ["expand"];
   if (!modes.includes("arrays"))
     return base;
@@ -14613,7 +14616,7 @@ var RECORD_WINDOW_MAX = 3600;
 var RECORD_BUDGET = 2e6;
 function isRecordSearch(id, spec) {
   const def = testOf(id, spec);
-  if (def.records || def.arrayOnly)
+  if (def.arrayOnly || def.records && !spec.sameSearch)
     return true;
   const a = spec.source.array;
   const q2 = def.library?.query ?? "";
@@ -14650,7 +14653,8 @@ function benchQuery(b, test, targetKey) {
   const tw = targetWindow(s, t);
   const w = testWindow(test, tw.earliest, tw.latest, s);
   const def = testOf(test, b.spec);
-  const c = { dataset: t.datasetId, stored: t.stored, array: s.source.array, fields: s.fields, n: s.n, seconds: w.latest - w.earliest, custom: s.custom, ...t.arrays ? { arrays: true } : {} };
+  const stored = s.sameSearch && !def.arrayOnly ? "flat" : t.stored;
+  const c = { dataset: t.datasetId, stored, array: s.source.array, fields: s.fields, n: s.n, seconds: w.latest - w.earliest, custom: s.custom, ...t.arrays ? { arrays: true } : {} };
   if (t.arrays && def.records && def.arrayQuery)
     return def.arrayQuery(c);
   return def.query(c);
@@ -14684,7 +14688,7 @@ function missingExecs(b) {
   for (const r of rounds) {
     for (const test of s.tests) {
       for (const t of targets) {
-        if (have.has(`${test}\0${t.key}`) || !canAsk(b, test, t.key))
+        if (have.has(`${test}\0${t.key}`) || !runsOn(test, t, s) || !canAsk(b, test, t.key))
           continue;
         const tw = targetWindow(s, t);
         const w = testWindow(test, tw.earliest, tw.latest, s);
@@ -14842,7 +14846,7 @@ function testRows(b) {
     const cells = targets.map((t) => {
       const xs = b.execs.filter((e) => e.test === test && e.target === t.key);
       if (!xs.length)
-        return { target: t.key, done: 0, failed: 0, na: true, ...canAsk(b, test, t.key) ? { missing: true } : {} };
+        return { target: t.key, done: 0, failed: 0, na: true, ...runsOn(test, t, b.spec) && canAsk(b, test, t.key) ? { missing: true } : {} };
       const same = sameSearchAs(test, t, b.spec);
       const spun = xs.filter((e) => e.spinupMs !== void 0);
       const done = xs.filter((e) => e.status === "done" && e.runMs !== void 0);
@@ -15333,7 +15337,21 @@ function applyCommand2(b, cmd, now) {
     resumeBench(b, now, cmd.by);
   } else if (cmd.kind === "addTests") {
     addTests(b, now, cmd.tests, cmd.searches ?? [], cmd.by);
+  } else if (cmd.kind === "note") {
+    setNote(b, now, cmd.text, cmd.by);
   }
+}
+function setNote(b, now, text2, by) {
+  const t = text2.trim().slice(0, MAX_BENCH_NOTE);
+  if ((b.note?.text ?? "") === t)
+    return false;
+  if (!t)
+    delete b.note;
+  else
+    b.note = { text: t, at: now, ...by ? { by } : {} };
+  log2(b, now, "info", `${t ? "Executive summary written" : "Executive summary removed"}${by ? ` by ${by}` : ""}.`);
+  b.updatedAt = now;
+  return true;
 }
 var checkTimeoutMs = (b) => Math.max(CHECK_TIMEOUT_MS, b.spec.timeoutMinutes * 6e4);
 function setTimeoutMinutes(b, now, minutes, by) {

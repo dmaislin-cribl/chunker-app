@@ -14155,6 +14155,8 @@ function benchTargets(b) {
 }
 function builtTargets(b) {
   const base = baseTargets(b);
+  if (b.spec.sameSearch)
+    return base;
   const modes = b.spec.source.array ? b.spec.arrayModes ?? ["expand"] : ["expand"];
   if (!modes.includes("arrays"))
     return base;
@@ -14592,7 +14594,7 @@ function availableTests(array, fields, custom) {
   return BENCH_TESTS.filter((t2) => (!t2.arrayOnly || !!array) && (t2.needs ?? []).every((k) => fields[k] !== void 0 && (!Array.isArray(fields[k]) || fields[k].length > 0)) && (t2.id !== "custom" || !!custom?.trim()));
 }
 function defaultTests(array, fields) {
-  return availableTests(array, fields).filter((t2) => !t2.optional).map((t2) => t2.id);
+  return availableTests(array, fields).filter((t2) => !t2.optional && !t2.arrayOnly).map((t2) => t2.id);
 }
 function testWindow(id, earliest, latest, spec) {
   const own = spec?.windows?.[id];
@@ -14614,7 +14616,7 @@ var RECORD_WINDOW_MAX = 3600;
 var RECORD_BUDGET = 2e6;
 function isRecordSearch(id, spec) {
   const def = testOf(id, spec);
-  if (def.records || def.arrayOnly)
+  if (def.arrayOnly || def.records && !spec.sameSearch)
     return true;
   const a = spec.source.array;
   const q = def.library?.query ?? "";
@@ -14657,7 +14659,8 @@ function benchQuery(b, test, targetKey) {
   const tw = targetWindow(s, t2);
   const w = testWindow(test, tw.earliest, tw.latest, s);
   const def = testOf(test, b.spec);
-  const c = { dataset: t2.datasetId, stored: t2.stored, array: s.source.array, fields: s.fields, n: s.n, seconds: w.latest - w.earliest, custom: s.custom, ...t2.arrays ? { arrays: true } : {} };
+  const stored = s.sameSearch && !def.arrayOnly ? "flat" : t2.stored;
+  const c = { dataset: t2.datasetId, stored, array: s.source.array, fields: s.fields, n: s.n, seconds: w.latest - w.earliest, custom: s.custom, ...t2.arrays ? { arrays: true } : {} };
   if (t2.arrays && def.records && def.arrayQuery)
     return def.arrayQuery(c);
   return def.query(c);
@@ -14691,7 +14694,7 @@ function missingExecs(b) {
   for (const r of rounds) {
     for (const test of s.tests) {
       for (const t2 of targets) {
-        if (have.has(`${test}\0${t2.key}`) || !canAsk(b, test, t2.key))
+        if (have.has(`${test}\0${t2.key}`) || !runsOn(test, t2, s) || !canAsk(b, test, t2.key))
           continue;
         const tw = targetWindow(s, t2);
         const w = testWindow(test, tw.earliest, tw.latest, s);
@@ -14762,13 +14765,14 @@ function answersAgree(b) {
     const t2 = testOf(test, b.spec);
     if (t2.compare === "none")
       return [];
+    const compare = b.spec.sameSearch && t2.compare === "all" && !t2.arrayOnly ? "stored" : t2.compare;
     const latest = /* @__PURE__ */ new Map();
     for (const e of b.execs)
       if (e.test === test && e.status === "done")
         latest.set(e.target, e.answer);
     const answers = targets.map((x) => ({ target: x.key, answer: latest.get(x.key) }));
     const same = targets.filter((x) => x.role !== "other" && !x.arrays);
-    const groups = t2.compare === "all" ? [same] : [...new Set(same.map((x) => x.stored))].map((s) => same.filter((x) => x.stored === s));
+    const groups = compare === "all" ? [same] : [...new Set(same.map((x) => x.stored))].map((s) => same.filter((x) => x.stored === s));
     let agree = true;
     for (const g of groups) {
       const vals = g.map((x) => latest.get(x.key)).filter((v) => v !== void 0);
@@ -14783,7 +14787,8 @@ function answersAgree(b) {
         agree = false;
     }
     const notes = [
-      ...t2.compare === "stored" && new Set(same.map((x) => x.stored)).size > 1 ? ["Compared among datasets that store the data the same way: whole events and split records count differently by design."] : [],
+      ...compare === "stored" && new Set(same.map((x) => x.stored)).size > 1 ? ["Compared among datasets that store the data the same way: whole events and split records count differently by design."] : [],
+      ...b.spec.sameSearch && b.spec.source.array && t2.compare === "all" && targets.some((x) => x.stored === "whole") && targets.some((x) => x.stored !== "whole") ? [`The same search reads a whole event (one ${b.spec.source.array.field} array) where an unrolled dataset reads one record, so their answers differ by design.`] : [],
       ...targets.some((x) => x.role === "other") ? ["The other datasets hold other data, so their answers are shown, not compared."] : [],
       ...targets.some((x) => x.arrays) ? ["Records as arrays answers some questions differently (see each test), so it is shown, not compared."] : []
     ];
@@ -14810,7 +14815,7 @@ function testRows(b) {
     const cells = targets.map((t2) => {
       const xs = b.execs.filter((e) => e.test === test && e.target === t2.key);
       if (!xs.length)
-        return { target: t2.key, done: 0, failed: 0, na: true, ...canAsk(b, test, t2.key) ? { missing: true } : {} };
+        return { target: t2.key, done: 0, failed: 0, na: true, ...runsOn(test, t2, b.spec) && canAsk(b, test, t2.key) ? { missing: true } : {} };
       const same = sameSearchAs(test, t2, b.spec);
       const spun = xs.filter((e) => e.spinupMs !== void 0);
       const done = xs.filter((e) => e.status === "done" && e.runMs !== void 0);
@@ -14912,6 +14917,8 @@ var PHASE_TEXT = {
 };
 function recordMethod(s) {
   const a = s.source.array;
+  if (s.sameSearch)
+    return `The same search on every dataset: each query is written once and only the dataset changes. Datasets that hold whole events read each event with its ${a.field} array (about ${a.perEvent} records in each sampled event) as it is stored; datasets that hold one record per event read records. Counts and answers differ between the two by design, so answers are compared only among datasets that store the data the same way.`;
   const modes = s.arrayModes ?? ["expand"];
   if (!modes.includes("expand"))
     return `Record questions (marked) are asked of every dataset. Datasets holding whole events read ${a.field} as it is (array_length to count, a term match to find a value), never mv-expand; questions that need one row per record are asked only of datasets that hold records.`;
@@ -14941,7 +14948,7 @@ function validateSpec(s, nowSec = Date.now() / 1e3) {
     out.push("Each dataset can be in the benchmark once.");
   if (others.some((o) => o.earliest !== void 0 && !(o.latest > o.earliest)))
     out.push("A dataset's own window must end after it starts.");
-  if (s.source.array && s.arrayModes && !s.arrayModes.length)
+  if (s.source.array && !s.sameSearch && s.arrayModes && !s.arrayModes.length)
     out.push("Choose how datasets holding arrays are searched: as arrays, with mv-expand, or both.");
   if (s.dests.length && s.source.array && !s.shapes.length)
     out.push("Choose whole events, one event per record, or both.");
@@ -14969,7 +14976,7 @@ function specWarnings(s, nowSec = Date.now() / 1e3) {
   const out = [];
   if (s.dests.includes("lakehouse") && s.earliest < nowSec - 29 * 86400)
     out.push("Lakehouse keeps an event's own time only inside its dataset's expected time range (by default the last 30 days). Older events get the time they arrived, and the copy check will say so. Pick a window in the last 29 days.");
-  const whole = s.source.array && (s.arrayModes ?? ["expand"]).length > 1 ? 1 + (s.others ?? []).filter((o) => o.hasArray).length + (s.dests.length && s.shapes.includes("whole") ? s.dests.length : 0) : 0;
+  const whole = s.source.array && !s.sameSearch && (s.arrayModes ?? ["expand"]).length > 1 ? 1 + (s.others ?? []).filter((o) => o.hasArray).length + (s.dests.length && s.shapes.includes("whole") ? s.dests.length : 0) : 0;
   const copies = s.dests.length * (s.source.array ? Math.max(1, s.shapes.length) : 1);
   if (1 + (s.others?.length ?? 0) + copies + whole > 9)
     out.push("More than nine datasets to chart (Records as arrays counts as one more for each dataset holding arrays): past nine, the charts show some in grey. The tables name every one.");
@@ -14979,30 +14986,110 @@ function specWarnings(s, nowSec = Date.now() / 1e3) {
     const w = testWindow(t2, s.earliest, s.latest, s);
     return w.latest - w.earliest;
   }));
-  if (s.source.array && (s.arrayModes ?? ["expand"]).includes("expand") && expandSpan > 3600)
+  if (s.source.array && (s.sameSearch || (s.arrayModes ?? ["expand"]).includes("expand")) && expandSpan > 3600)
     out.push("mv-expand over more than an hour of records can run out of memory in Cribl Search (it did on CloudTrail live). Give the record searches a shorter window, or read the arrays as they are.");
-  if (s.source.array && s.shapes.includes("whole") && s.dests.length && (s.arrayModes ?? ["expand"]).includes("expand") && s.latest - s.earliest > 6 * 3600)
+  if (s.source.array && !s.sameSearch && s.shapes.includes("whole") && s.dests.length && (s.arrayModes ?? ["expand"]).includes("expand") && s.latest - s.earliest > 6 * 3600)
     out.push("Unrolling whole events at search time can run out of memory over long windows (it did on CloudTrail live). A failed search is recorded as failed, never as a time.");
   return out;
 }
 var SAMPLE_CAVEAT = "Sample report: the numbers are illustrative, modelled on a typical run of these searches, not measured in your workspace. Start a benchmark to measure your own data.";
-function targetKind(t2) {
+function datasetFacts(b) {
+  const s = b.spec;
+  const a = s.source.array;
+  return benchTargets(b).filter((t2) => !t2.arrays || !t2.variantOf).map((t2) => {
+    const check = b.checks.find((c) => c.key === (t2.variantOf ?? t2.key));
+    const copy = b.copies.find((c) => c.key === t2.key);
+    const other = s.others?.find((o) => o.key === t2.key);
+    const kind = t2.role === "source" ? s.source.kind : t2.role === "other" ? other?.kind : DEST_LABEL[t2.role];
+    const shape = t2.stored === "whole" && a ? `whole events, each with a ${a.field} array (about ${a.perEvent} records)` : t2.stored === "split" ? "one event per record (unrolled by the benchmark's copy)" : a && t2.role === "other" ? `one record per event (already unrolled before it landed, no ${a.field} array)` : "events as stored";
+    const storedBytes = t2.role === "source" ? b.env.sourceBytes : copy?.bytes;
+    const events = check?.events;
+    let bytesPerEvent;
+    let bytesFrom;
+    if (storedBytes && events) {
+      bytesPerEvent = storedBytes / events;
+      bytesFrom = "stored";
+    } else {
+      const ratios = b.execs.filter((e) => e.target === t2.key && e.status === "done" && (e.events ?? 0) > 0 && (e.bytes ?? 0) > 0).map((e) => e.bytes / e.events);
+      if (ratios.length) {
+        bytesPerEvent = Math.max(...ratios);
+        bytesFrom = "read";
+      }
+    }
+    return {
+      key: t2.key,
+      label: t2.label,
+      datasetId: t2.datasetId,
+      role: t2.role,
+      stored: t2.stored,
+      shape,
+      ...kind ? { kind } : {},
+      ...events !== void 0 ? { events } : {},
+      ...storedBytes ? { storedBytes } : {},
+      ...bytesPerEvent ? { bytesPerEvent, bytesFrom } : {},
+      ...a ? { recordsPerEvent: t2.stored === "whole" ? a.perEvent : 1 } : {}
+    };
+  });
+}
+var aboutBytes = (f) => `${f.bytesFrom === "read" ? "about " : ""}${fmtBytes(Math.round(f.bytesPerEvent))}`;
+function sizeComparison(facts, array) {
+  if (!array)
+    return [];
+  const whole = facts.filter((f) => f.stored === "whole");
+  const flat = facts.filter((f) => f.stored !== "whole");
+  const w = whole.find((f) => f.bytesPerEvent) ?? whole[0];
+  if (!w || !flat.length)
+    return [];
+  const out = [`One event in ${w.label} holds a ${array.field} array of about ${array.perEvent} records (from the sample)${w.bytesPerEvent ? ` and is ${aboutBytes(w)} on average` : ""}.`];
+  for (const f of flat) {
+    const how = f.stored === "split" ? "as the benchmark's copy unrolled it" : "as it was unrolled before it landed";
+    const size2 = f.bytesPerEvent ? ` is ${aboutBytes(f)}` : "";
+    const ratio = w.bytesPerEvent && f.bytesPerEvent ? `: one whole event is ${fmtTimes(w.bytesPerEvent / f.bytesPerEvent)} the size of one of these` : "";
+    const count = w.events && f.events !== void 0 ? ` Over the window it holds ${numText(f.events)} events where ${w.label} holds ${numText(w.events)}${f.events > w.events ? ` (${fmtTimes(f.events / w.events)} as many), so its counts are higher by design` : ""}.` : "";
+    if (size2 || count)
+      out.push(`An event in ${f.label}, one record per event ${how},${size2 || " holds one record"}${ratio}.${count}`);
+  }
+  if (out.length > 1 && facts.some((f) => f.bytesFrom === "read"))
+    out.push("Sizes marked about come from what the searches read (bytes \xF7 events), where the stored size isn't known.");
+  return out.length > 1 ? out : [];
+}
+function datasetsSummary(facts, s, same) {
+  const facts1 = (f) => [f.events !== void 0 ? `${numText(f.events)} events in the window` : void 0, f.storedBytes ? `${fmtBytes(f.storedBytes)} stored` : void 0].filter(Boolean).join(", ");
+  const name = (f) => `${f.label}${f.kind && !f.label.includes(f.kind) ? ` (${f.kind})` : ""}`;
+  const [base, ...rest] = facts;
+  if (!base)
+    return "";
+  const out = [`${facts.length} ${facts.length === 1 ? "dataset was" : "datasets were"} compared${same ? " over the same window" : ""}, with ${s.sameSearch ? "exactly the same searches on each" : "the same questions on each"}.`];
+  out.push(`The baseline, ${base.datasetId}${base.kind ? ` (${base.kind})` : ""}, holds ${base.shape}${facts1(base) ? `: ${facts1(base)}` : ""}.`);
+  const groups = /* @__PURE__ */ new Map();
+  for (const f of rest)
+    groups.set(f.shape, [...groups.get(f.shape) ?? [], f]);
+  for (const [shape, g] of groups) {
+    const one = new Set(g.map((f) => f.events)).size === 1 && g[0].events !== void 0;
+    const list2 = g.length === 1 ? name(g[0]) : `${g.slice(0, -1).map(name).join(", ")} and ${name(g.at(-1))}`;
+    out.push(`${list2} ${g.length === 1 ? "holds" : "hold"} ${shape}${one ? `: ${numText(g[0].events)} events in the window${g.length > 1 ? " each" : ""}` : ""}${!one && g.some((f) => f.events !== void 0) ? ` (${g.map((f) => `${f.label} ${numText(f.events)}`).join(", ")} events)` : ""}.`);
+  }
+  return out.join(" ");
+}
+function targetKind(t2, spec) {
   const base = t2.role === "source" ? "Baseline" : t2.role === "other" ? t2.from ? `Run ${t2.from.side}` : "Dataset" : `Copy (${DEST_LABEL[t2.role]})`;
+  if (spec?.sameSearch)
+    return t2.stored === "whole" ? `${base}, whole events (${spec.source.array?.field ?? "arrays"} arrays)` : t2.stored === "split" ? `${base}, one event per record` : base;
   return t2.arrays ? `${base}, Records as arrays` : t2.stored === "whole" ? `${base}, mv-expand` : t2.stored === "split" ? `${base}, one event per record` : base;
 }
 function scorecard(b, rows = testRows(b), res = targetResults(b, rows)) {
   const targets = benchTargets(b);
-  const columns = targets.map((t2) => ({ key: t2.key, label: t2.label, datasetId: t2.datasetId, kind: targetKind(t2) }));
+  const columns = targets.map((t2) => ({ key: t2.key, label: t2.label, datasetId: t2.datasetId, kind: targetKind(t2, b.spec) }));
   const outRows = rows.map((r) => {
     const def = testOf(r.test, b.spec);
     return {
       test: r.test,
       title: def.title,
-      ...def.records && b.spec.source.array ? { records: true } : {},
+      ...b.spec.source.array && isRecordSearch(r.test, b.spec) ? { records: true } : {},
       cells: targets.map((t2) => {
         const c = r.cells.find((x) => x.target === t2.key);
         if (!c || c.na)
-          return c?.missing ? { target: t2.key, text: "not run yet", na: true, missing: true } : { target: t2.key, text: "not asked", na: true };
+          return c?.missing ? { target: t2.key, text: "not run yet", na: true, missing: true } : { target: t2.key, text: "left out", na: true };
         const note = c.sameAs ? `same search as ${label(targets, c.sameAs)}` : void 0;
         if (c.runMs === void 0)
           return c.failed ? { target: t2.key, text: c.error && c.error.length < 40 ? c.error : "failed", failed: true } : { target: t2.key, text: "\u2014" };
@@ -15063,6 +15150,9 @@ function reportModel(b, fmtTime = (s) => new Date(s * 1e3).toISOString().slice(0
   const hours = (s.latest - s.earliest) / 3600;
   const window = `${fmtTime(s.earliest)} to ${fmtTime(s.latest)}${s.timeZone === "local" ? " (local time)" : " UTC"}, ${hours < 1 ? `${Math.round(hours * 60)} minutes` : `${+hours.toFixed(1)} ${+hours.toFixed(1) === 1 ? "hour" : "hours"}`}`;
   const src = b.checks.find((c) => c.key === "source");
+  const srcRecords = src?.events ? src.records ? src.records : recordTotal({ events: src.events }, arr) : void 0;
+  const srcRecordsAbout = !src?.records || !!src.recordsAbout;
+  const facts = datasetFacts(b);
   const heroes = [];
   const others = s.others ?? [];
   const baseWord = others.length ? "the baseline" : "the source";
@@ -15122,7 +15212,7 @@ function reportModel(b, fmtTime = (s) => new Date(s * 1e3).toISOString().slice(0
     "A failed or timed-out search is recorded as failed, never as a time."
   ];
   const env = [
-    `Source: ${s.source.datasetId}${s.source.kind ? ` (${s.source.kind})` : ""}${src?.events !== void 0 ? `, ${numText(src.events)} events${src.records !== void 0 ? ` holding ${numText(src.records)} records` : ""} in the window` : ""}${b.env.sourceBytes ? `, ${fmtBytes(b.env.sourceBytes)} stored` : ""}.`,
+    `Source: ${s.source.datasetId}${s.source.kind ? ` (${s.source.kind})` : ""}${src?.events !== void 0 ? `, ${numText(src.events)} events${srcRecords ? ` holding ${srcRecordsAbout ? "about " : ""}${numText(srcRecords)} records` : ""} in the window` : ""}${b.env.sourceBytes ? `, ${fmtBytes(b.env.sourceBytes)} stored` : ""}.`,
     ...others.map((o) => {
       const c = b.checks.find((x) => x.key === o.key);
       const own = o.earliest !== void 0 && o.latest !== void 0 && (o.earliest !== s.earliest || o.latest !== s.latest);
@@ -15133,9 +15223,14 @@ function reportModel(b, fmtTime = (s) => new Date(s * 1e3).toISOString().slice(0
     `Tests: ${s.tests.length}; rounds: ${s.repeats}; N = ${s.n}; timeout ${s.timeoutMinutes} minutes per search.`,
     ...arr ? [`Records: ${arr.field}, about ${arr.perEvent} per event${arr.timeField ? `; each record's own time is in ${arr.timeField}` : ""}.`] : []
   ];
+  const datasetsText = datasetsSummary(facts, s, sameWindow(b));
   return {
     title: b.name,
     window,
+    ...b.note?.text.trim() ? { note: b.note } : {},
+    datasets: facts,
+    datasetsText,
+    sizes: sizeComparison(facts, arr),
     ...headline(b) ? { headline: headline(b) } : {},
     heroes,
     executive,
@@ -15528,7 +15623,7 @@ var ARGS2 = {
   latest: { type: "string" },
   dests: { type: "array", items: { type: "string", enum: ["lake", "lakehouse"] }, description: "Copy the baseline there too. Default: none with others, else both" },
   others: { type: "array", items: { type: "string" }, description: "More datasets searched as they are" },
-  arrayModes: { type: "array", items: { type: "string", enum: ["arrays", "expand"] }, description: "Records arrays: as is (default), mv-expand, or both" },
+  arrayModes: { type: "array", items: { type: "string", enum: ["arrays", "expand"] }, description: "Old rules only (default: same search everywhere)" },
   shapes: { type: "array", items: { type: "string", enum: ["whole", "split"] } },
   engine: { type: "string" },
   tests: { type: "array", items: { type: "string" }, description: "Test ids from a plan" },
@@ -15604,7 +15699,10 @@ var BENCH_TOOLS = [
       if (others.length)
         spec.others = others;
       if (look.array) {
-        spec.arrayModes = Array.isArray(a.arrayModes) && a.arrayModes.length ? a.arrayModes : ["arrays"];
+        if (Array.isArray(a.arrayModes) && a.arrayModes.length)
+          spec.arrayModes = a.arrayModes;
+        else
+          spec.sameSearch = true;
         spec.windows = autoWindows(spec, look.count?.records);
       }
       const problems = validateSpec(spec, nowSec);
@@ -15621,6 +15719,7 @@ var BENCH_TOOLS = [
           recordsArray: look.array ? { field: look.array.field, perEvent: look.array.perEvent, timeField: look.array.timeField } : null,
           ...others.length ? { others: others.map((o) => ({ dataset: o.datasetId, kind: o.kind, recordsArray: !!o.hasArray })) } : {},
           ...spec.arrayModes ? { arrayModes: spec.arrayModes } : {},
+          ...spec.sameSearch ? { sameSearch: true } : {},
           ...spec.windows && Object.keys(spec.windows).length ? { searchWindows: Object.fromEntries(Object.entries(spec.windows).map(([t2, w]) => [t2, windowText2(w)])) } : {},
           ...dests.length ? { shapes: spec.shapes, dests, engine: spec.lakehouse?.engineId } : { copies: "none" },
           fields: spec.fields,
