@@ -1,0 +1,1 @@
+function e(e,t,n,r=1e4){let i=URL.createObjectURL(new Blob(Array.isArray(t)?t:[t],{type:n})),a=document.createElement(`a`);a.href=i,a.download=e,a.click(),setTimeout(()=>URL.revokeObjectURL(i),r)}export{e as t};

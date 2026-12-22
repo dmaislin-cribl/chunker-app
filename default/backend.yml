@@ -13,8 +13,8 @@ endpoints:
     memory: 256
   - name: agent
     script: backend/agent.js
-    description: "Tools for AI assistants (Billy in the app, or Claude/Cursor with
-      the Chunker skill): list, plan, start and control runs and schedules.
+    description: "Tools for AI assistants (Ask Chunker in the app, or Claude/Cursor
+      with the Chunker skill): list, plan, start and control runs and schedules.
       Changes need confirm: true; nothing deletes."
     timeout: 120
     memory: 256
