@@ -14258,6 +14258,11 @@ async function fireCopy(store, s, at, prev, opts, out) {
 var MAX_TIMEOUT_MINUTES = 240;
 var COUNT_UNFINISHED = "The count search did not finish.";
 var arraysKey = (key) => `${key}_arr`;
+var MAX_BENCH_JOBS = 1e3;
+function recordJob(b, j) {
+  const list2 = [...b.jobs ?? [], j];
+  b.jobs = list2.length > MAX_BENCH_JOBS ? list2.slice(-MAX_BENCH_JOBS) : list2;
+}
 var DEST_LABEL = { lake: "Cribl Lake", lakehouse: "Lakehouse" };
 var SHAPE_LABEL = { whole: "whole events", split: "one event per record" };
 function copyLabel(c, withShape) {
@@ -14709,12 +14714,22 @@ function copyChunk(seconds) {
   const sizes = [[300, "5m"], [900, "15m"], [1800, "30m"], [3600, "1h"], [7200, "2h"], [21600, "6h"]];
   return (sizes.find(([s]) => seconds / s <= 24) ?? sizes[sizes.length - 1])[1];
 }
-function checkQuery2(t, array) {
+function checkQuery2(t, array, opts = {}) {
   const base = `dataset=${kqlString(t.datasetId)}`;
-  if (t.stored === "whole" && array) {
+  if (opts.records && t.stored === "whole" && array) {
     return `${base} | ${arrayLengthStage(array)} | summarize events=count(), records=sum(_bench_n), first=min(_time), last=max(_time)`;
   }
   return `${base} | summarize events=count(), first=min(_time), last=max(_time)`;
+}
+function countsRecords(b, key) {
+  return key === "source" && !!b.spec.source.array && b.copies.some((c) => c.shape === "split" && !c.skipped);
+}
+function recordTotal(c, array) {
+  if (!c)
+    return void 0;
+  if (c.records !== void 0)
+    return c.records;
+  return array && c.events !== void 0 ? Math.round(c.events * array.perEvent) : void 0;
 }
 var num2 = (v) => {
   const n4 = typeof v === "string" && v.trim() !== "" ? Number(v) : typeof v === "number" ? v : NaN;
@@ -15294,6 +15309,7 @@ function applyCommand2(b, cmd, now) {
   if (cmd.kind === "stop") {
     if (!benchActive(b))
       return;
+    b.stoppedFrom = b.phase;
     b.phase = "stopped";
     b.finishedAt = now;
     log2(b, now, "warn", `Stopped${cmd.by ? ` by ${cmd.by}` : ""}. Copies and the searches already timed are kept.`);
@@ -15313,6 +15329,8 @@ function applyCommand2(b, cmd, now) {
     setTimeoutMinutes(b, now, cmd.minutes, cmd.by);
   } else if (cmd.kind === "rename") {
     renameBench(b, now, cmd, cmd.by);
+  } else if (cmd.kind === "resume") {
+    resumeBench(b, now, cmd.by);
   } else if (cmd.kind === "addTests") {
     addTests(b, now, cmd.tests, cmd.searches ?? [], cmd.by);
   }
@@ -15334,6 +15352,31 @@ function setTimeoutMinutes(b, now, minutes, by) {
     b.nextAt = void 0;
   }
   log2(b, now, "info", `Timeout per search and count: ${was} \u2192 ${m} minutes${by ? ` (${by})` : ""}.${recount ? " Counting again." : ""}`);
+  return true;
+}
+function resumeBench(b, now, by) {
+  if (b.phase !== "stopped")
+    return false;
+  const from = b.stoppedFrom ?? (b.execs.length ? "search" : b.checks.length ? "verify" : b.copies.length ? "wait" : "verify");
+  if (from === "search" || from === "done") {
+    const n4 = runMissing(b, now, by);
+    if (n4)
+      return true;
+    b.phase = "done";
+    b.stoppedFrom = void 0;
+    log2(b, now, "info", "Nothing left to run: every search has a time.");
+    return true;
+  }
+  b.phase = from;
+  b.finishedAt = void 0;
+  b.nextAt = void 0;
+  b.hold = void 0;
+  b.stoppedFrom = void 0;
+  if (from === "verify") {
+    b.checks = [];
+    b.verifyStartedAt = now;
+  }
+  log2(b, now, "info", `Resumed${by ? ` by ${by}` : ""}: ${from === "verify" ? "counting each dataset again" : "the copies go on"}.`);
   return true;
 }
 var canAddSearches = (b) => b.phase === "search" || (b.phase === "done" || b.phase === "stopped") && b.execs.length > 0;
@@ -15426,7 +15469,7 @@ function addTests(b, now, tests, searches, by) {
   if (lib.length)
     b.spec.searches = [...(b.spec.searches ?? []).filter((x) => !lib.some((l) => l.id === x.id)), ...lib.map((l) => structuredClone(l))];
   if (b.spec.windows) {
-    const records = b.checks.find((c) => c.key === "source")?.records;
+    const records = recordTotal(b.checks.find((c) => c.key === "source"), b.spec.source.array);
     b.spec.windows = { ...autoWindows({ ...b.spec, tests: ids }, records), ...b.spec.windows };
   }
   log2(b, now, "info", `Searches added${by ? ` by ${by}` : ""}: ${ids.map((t) => testOf(t, b.spec).title).join(", ")}.`);
@@ -15561,6 +15604,11 @@ async function waitCopies(b, d, now) {
   }
   return changed;
 }
+async function startJob(b, d, now, j) {
+  const jobId = await d.api.createJob(j.query, j.earliest, j.latest);
+  recordJob(b, { jobId, at: now, ...j });
+  return jobId;
+}
 async function verify(b, d, now) {
   const targets = benchTargets(b);
   const s = b.spec;
@@ -15570,7 +15618,7 @@ async function verify(b, d, now) {
       return false;
     for (const t of uncounted) {
       const w = targetWindow(s, t);
-      b.checks.push({ key: t.key, jobId: await d.api.createJob(checkQuery2(t, s.source.array), w.earliest, w.latest) });
+      b.checks.push({ key: t.key, jobId: await startJob(b, d, now, { kind: "count", target: t.key, query: checkQuery2(t, s.source.array, { records: countsRecords(b, t.key) }), ...w }) });
     }
     return true;
   }
@@ -15580,11 +15628,11 @@ async function verify(b, d, now) {
     const checks = [];
     for (const t of targets.filter((x) => !x.variantOf)) {
       const w = targetWindow(s, t);
-      const jobId = await d.api.createJob(checkQuery2(t, s.source.array), w.earliest, w.latest);
+      const jobId = await startJob(b, d, now, { kind: "count", target: t.key, query: checkQuery2(t, s.source.array, { records: countsRecords(b, t.key) }), ...w });
       checks.push({ key: t.key, jobId });
     }
     const listable = [s.source.datasetId, ...b.copies.filter((c) => c.dest === "lake" && !c.skipped).map((c) => c.datasetId)];
-    const objects = await d.api.createJob(objectsQuery(listable), s.earliest, s.latest).catch(quiet("engine/benchmark"));
+    const objects = await startJob(b, d, now, { kind: "objects", query: objectsQuery(listable), earliest: s.earliest, latest: s.latest }).catch(quiet("engine/benchmark"));
     if (objects)
       checks.push({ key: OBJECTS_KEY, jobId: objects });
     b.checks = checks;
@@ -15758,7 +15806,7 @@ async function search2(b, d, now) {
   }
   const others = await d.otherSearches?.().catch(quiet("engine/benchmark"));
   try {
-    next.jobId = await d.api.createJob(query, next.earliest, next.latest);
+    next.jobId = await startJob(b, d, now, { kind: "search", target: next.target, test: next.test, round: next.round, query, earliest: next.earliest, latest: next.latest });
     next.status = "running";
     next.submittedAt = now;
     if (others)

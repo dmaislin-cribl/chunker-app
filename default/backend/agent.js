@@ -14705,12 +14705,19 @@ function missingCount(b) {
   return missingExecs(b).length + (b.phase === "stopped" ? b.execs.filter((e) => e.status === "pending" || e.status === "running").length : 0);
 }
 var failedCount = (b) => b.execs.filter((e) => e.status === "failed" || e.status === "timeout").length;
-function checkQuery2(t2, array) {
+function checkQuery2(t2, array, opts = {}) {
   const base = `dataset=${kqlString(t2.datasetId)}`;
-  if (t2.stored === "whole" && array) {
+  if (opts.records && t2.stored === "whole" && array) {
     return `${base} | ${arrayLengthStage(array)} | summarize events=count(), records=sum(_bench_n), first=min(_time), last=max(_time)`;
   }
   return `${base} | summarize events=count(), first=min(_time), last=max(_time)`;
+}
+function recordTotal(c, array) {
+  if (!c)
+    return void 0;
+  if (c.records !== void 0)
+    return c.records;
+  return array && c.events !== void 0 ? Math.round(c.events * array.perEvent) : void 0;
 }
 var num5 = (v) => {
   const n3 = typeof v === "string" && v.trim() !== "" ? Number(v) : typeof v === "number" ? v : NaN;
@@ -15159,7 +15166,9 @@ async function inspectSource(api, datasetId, earliest, latest, opts = {}) {
     return look;
   try {
     const c = await api.runAndWait(checkQuery2({ datasetId, stored: array ? "whole" : "flat" }, array), earliest, latest, 5, 3e5, 1e3, opts.signal);
-    return { ...look, count: readCheck("source", c.rows) };
+    const count = readCheck("source", c.rows);
+    const records = array ? recordTotal(count, array) : void 0;
+    return { ...look, count: records !== void 0 ? { ...count, records, recordsAbout: true } : count };
   } catch (e) {
     if (opts.signal?.aborted)
       throw e;
@@ -15386,7 +15395,7 @@ function addTests(b, now, tests, searches, by) {
   if (lib.length)
     b.spec.searches = [...(b.spec.searches ?? []).filter((x) => !lib.some((l) => l.id === x.id)), ...lib.map((l) => structuredClone(l))];
   if (b.spec.windows) {
-    const records = b.checks.find((c) => c.key === "source")?.records;
+    const records = recordTotal(b.checks.find((c) => c.key === "source"), b.spec.source.array);
     b.spec.windows = { ...autoWindows({ ...b.spec, tests: ids }, records), ...b.spec.windows };
   }
   log2(b, now, "info", `Searches added${by ? ` by ${by}` : ""}: ${ids.map((t2) => testOf(t2, b.spec).title).join(", ")}.`);
