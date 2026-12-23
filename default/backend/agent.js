@@ -2243,161 +2243,6 @@ function providerAdvice(query, ds4, p) {
   };
 }
 
-// shared/stream/groupScale.ts
-var JOB_LIMIT_DEFAULTS = { taskLimit: 2, maxTaskPerc: 0.5, jobLimit: 10 };
-function jobLimitsOf(raw) {
-  const num6 = (v, min, max2 = Infinity) => typeof v === "number" && Number.isFinite(v) && v >= min && v <= max2 ? v : void 0;
-  return {
-    taskLimit: num6(raw?.concurrentTaskLimit, 1) ?? JOB_LIMIT_DEFAULTS.taskLimit,
-    maxTaskPerc: num6(raw?.maxTaskPerc, 0.01, 1) ?? JOB_LIMIT_DEFAULTS.maxTaskPerc,
-    jobLimit: num6(raw?.concurrentJobLimit, 1) ?? JOB_LIMIT_DEFAULTS.jobLimit
-  };
-}
-var SIZE_PROCESSES = [
-  { rate: 512, processes: 3, mbps: 6 },
-  { rate: 1024, processes: 6, mbps: 12 },
-  { rate: 2048, processes: 9, mbps: 24 },
-  { rate: 3072, processes: 14, mbps: 36 },
-  { rate: 4096, processes: 21, mbps: 48 },
-  { rate: 5120, processes: 30, mbps: 60 },
-  { rate: 7168, processes: 45, mbps: 84 },
-  { rate: 10240, processes: 62, mbps: 120 },
-  { rate: 13312, processes: 93, mbps: 156 },
-  { rate: 15360, processes: 186, mbps: 180 }
-];
-var mbpsOf = (rate) => SIZE_PROCESSES.find((s) => s.rate === rate)?.mbps ?? Math.round(rate * 1e9 / 86400 / 1e6);
-function slotsOf(processes, limits = JOB_LIMIT_DEFAULTS) {
-  const slots = Math.max(0, Math.floor(processes)) * limits.taskLimit;
-  const perJob = Math.max(1, Math.floor(slots * limits.maxTaskPerc));
-  const jobsToFill = slots ? Math.max(1, Math.min(limits.jobLimit, Math.ceil(slots / perJob))) : 1;
-  return { slots, perJob, jobsToFill };
-}
-function saturationOf(processes, limits, concurrency, inFlight, ownInFlight) {
-  const s = slotsOf(processes, limits);
-  return {
-    ...s,
-    inFlight,
-    ownInFlight,
-    share: inFlight !== void 0 && s.slots ? inFlight / s.slots : void 0,
-    concurrency,
-    canFill: s.slots > 0 && Math.min(concurrency, limits.jobLimit) * s.perJob >= s.slots
-  };
-}
-function saturationText(group, processes, sat) {
-  if (!sat.slots)
-    return `Worker Group ${group} has no connected Workers, so no Collector task can run.`;
-  const base = `${group} has ${processes} Worker ${processes === 1 ? "Process" : "Processes"}, so ${sat.slots} Collector tasks can run at once; one Collector run may use up to ${sat.perJob}.`;
-  const now = sat.inFlight !== void 0 ? ` ${sat.inFlight} ${sat.inFlight === 1 ? "is" : "are"} running now (${Math.round((sat.share ?? 0) * 100)}%).` : "";
-  const fill = sat.canFill ? ` ${sat.concurrency} at a time can fill them.` : ` ${sat.concurrency} at a time uses at most ${Math.min(sat.slots, sat.concurrency * sat.perJob)}; ${sat.jobsToFill} at a time fills them.`;
-  return base + now + fill;
-}
-function sizeOptions(currentRate, limits, bytes, perSlot) {
-  return SIZE_PROCESSES.map(({ rate, processes }) => {
-    const s = slotsOf(processes, limits);
-    const seconds = bytes && perSlot && perSlot > 0 ? bytes / (perSlot * s.slots) : void 0;
-    return { rate, mbps: mbpsOf(rate), processes, slots: s.slots, jobsToFill: s.jobsToFill, ...seconds !== void 0 ? { seconds } : {}, current: rate === currentRate };
-  });
-}
-var SCALE_READY_MS = 20 * 6e4;
-var SCALE_POLL_MS = 15e3;
-var SCALE_RESTORE_TRIES = 10;
-var restoreOwed = (s) => !!s && s.applied === true && (s.state === "pending" || s.state === "ready" || s.state === "waiting" || s.state === "restoring");
-function restorePlan(s, currentRate) {
-  if (currentRate === s.from)
-    return "done";
-  if (currentRate !== s.to)
-    return "changed";
-  return "restore";
-}
-var STORED_EXPANSION = 8;
-var SCALE_UP_SECONDS = 300;
-var REPLAY_SHARE = 0.8;
-var FINISH_CHOICES = [
-  { id: "1h", label: "1 hour", seconds: 3600 },
-  { id: "4h", label: "4 hours", seconds: 4 * 3600 },
-  { id: "12h", label: "12 hours", seconds: 12 * 3600 },
-  { id: "1d", label: "1 day", seconds: 86400 },
-  { id: "3d", label: "3 days", seconds: 3 * 86400 }
-];
-function replaySizing(bytes, finishSeconds, currentRate, loadBps = 0, managed = true) {
-  const sizes = SIZE_PROCESSES.map(({ rate, processes, mbps }) => {
-    const bps = Math.max(mbps * 1e6 * 0.1, mbps * 1e6 * REPLAY_SHARE - loadBps);
-    const current = rate === currentRate;
-    const bigger = currentRate !== void 0 && rate > currentRate;
-    const seconds = bytes / bps + (bigger ? SCALE_UP_SECONDS : 0);
-    return { rate, mbps, processes, current, bps, seconds, meets: seconds <= finishSeconds, pickable: current || managed && bigger };
-  });
-  const currentMeets = sizes.some((s) => s.current && s.meets);
-  const recommended2 = sizes.find((s) => s.pickable && s.meets)?.rate;
-  return { sizes, currentMeets, ...recommended2 !== void 0 ? { recommended: recommended2 } : {} };
-}
-function replaySizingText(group, r, finishLabel, dur2) {
-  const cur = r.sizes.find((s) => s.current);
-  const rec = r.sizes.find((s) => s.rate === r.recommended);
-  if (cur && r.currentMeets)
-    return `${group}'s size now (${cur.mbps} MB/s) finishes in about ${dur2(cur.seconds * 1e3)}, within ${finishLabel}. No change needed.`;
-  if (rec)
-    return `At ${cur ? `${cur.mbps} MB/s` : "its size now"} the replay takes about ${cur ? dur2(cur.seconds * 1e3) : "longer"}. ${rec.mbps} MB/s (${rec.processes} Worker Processes) is the smallest size that finishes within ${finishLabel}: about ${dur2(rec.seconds * 1e3)}, the scale-up included.`;
-  const best = [...r.sizes].reverse().find((s) => s.pickable);
-  return `No size ${group} can take finishes within ${finishLabel}${best ? `; the fastest, ${best.mbps} MB/s, takes about ${dur2(best.seconds * 1e3)}` : ""}. Pick a longer finish time, split the range into parts, or add a Worker Group for the replay.`;
-}
-
-// shared/stream/streamLoad.ts
-var GB_PER_DAY_PER_PROCESS = { arm: 480, x86: 200 };
-var MANAGED_RATES = [1024, 2048, 3072, 4096, 5120, 7168, 10240, 13312, 15360];
-var GB = 1e9;
-var DAY = 86400;
-var ingestOf = (rate) => rate * GB / DAY;
-function capacityOf(workers) {
-  return workers.reduce((n3, w) => n3 + w.processes * (w.arm ? GB_PER_DAY_PER_PROCESS.arm : GB_PER_DAY_PER_PROCESS.x86), 0) * GB / DAY;
-}
-function fmtRate(bps) {
-  const day2 = bps * DAY;
-  const perDay = day2 >= 1e12 ? `${(day2 / 1e12).toFixed(1)} TB a day` : `${numText(Math.round(day2 / GB))} GB a day`;
-  const perSec = bps >= 1e6 ? `${numText(Math.round(bps / 1e6))} MB/s` : `${numText(Math.max(1, Math.round(bps / 1e3)))} KB/s`;
-  return `${perSec} (${perDay})`;
-}
-var FIT_TIGHT = 0.7;
-function streamFit(size2, load, bytes, seconds, destinations, concurrency) {
-  const ingest = !!size2?.ingestLimit;
-  const basis = ingest ? "ingest" : "throughput";
-  const replay = bytes && seconds && seconds > 0 ? bytes * (ingest ? 1 : 1 + Math.max(1, destinations)) / seconds : 0;
-  const limit = ingest ? size2.ingestLimit : size2?.capacity;
-  if (!size2 || !size2.capacity || !limit || !replay)
-    return { fit: "unknown", replay, basis };
-  const busy = load ? ingest ? load.inRate : load.inRate + load.outRate : 0;
-  const share = (busy + replay) / limit;
-  const fit = share > 1 ? "over" : share > FIT_TIGHT ? "tight" : "fits";
-  if (fit === "fits")
-    return { fit, replay, share, basis };
-  const room = Math.max(0, limit * FIT_TIGHT - busy);
-  const suggested = Math.max(1, Math.min(concurrency - 1, Math.floor(room / (replay / Math.max(1, concurrency)))));
-  const nextRate = ingest ? MANAGED_RATES.find((r) => r > (size2.estimatedIngestRate ?? 0) && (busy + replay) / ingestOf(r) <= FIT_TIGHT) : void 0;
-  return { fit, replay, share, basis, suggested: concurrency > 1 ? suggested : void 0, nextRate };
-}
-function sizeText(size2) {
-  return size2.ingestLimit ? `${fmtRate(size2.ingestLimit)} of ingest` : `${fmtRate(size2.capacity)} in and out`;
-}
-function fitText(group, size2, f, concurrency) {
-  if (!size2)
-    return `The app could not read Worker Group ${group}'s size, so it can't tell whether this replay fits.`;
-  if (!size2.capacity)
-    return `Worker Group ${group} has no connected Workers right now, so nothing would be received.`;
-  if (f.fit === "unknown")
-    return `Worker Group ${group} handles about ${sizeText(size2)}. Run Test query or Recommended chunks to compare this replay with it.`;
-  const pct2 = `${Math.round((f.share ?? 0) * 100)}%`;
-  const adds = `This replay adds about ${fmtRate(f.replay)} ${f.basis === "ingest" ? "of ingest" : "in and out"}, ${pct2} of what ${group} handles with today's load`;
-  if (f.fit === "fits")
-    return `${adds}.`;
-  const slow = f.suggested ? ` ${f.suggested} at a time keeps it under ${Math.round(FIT_TIGHT * 100)}%.` : "";
-  const bigger = f.nextRate ? ` The ${fmtRate(ingestOf(f.nextRate))} size would fit.` : "";
-  if (f.fit === "tight")
-    return `${adds}, so live data may slow while it runs.${slow}${bigger}`;
-  return `At ${concurrency} at a time this replay needs about ${pct2} of what ${group} handles with today's load. The run slows down when Stream backs up, so it takes longer than planned and live data in ${group} slows too.${slow}${bigger}`;
-}
-var STREAM_CHECK_MS = 2 * 6e4;
-var STREAM_RECOVER_MS = 6 * 6e4;
-
 // shared/stream/breakers.ts
 var DEFAULT_MAX_EVENT_BYTES = 51200;
 var RECORD_MAX_EVENT_BYTES = 134217728;
@@ -3068,6 +2913,161 @@ function validateCollectTarget(cfg) {
   return out;
 }
 
+// shared/stream/groupScale.ts
+var JOB_LIMIT_DEFAULTS = { taskLimit: 2, maxTaskPerc: 0.5, jobLimit: 10 };
+function jobLimitsOf(raw) {
+  const num6 = (v, min, max2 = Infinity) => typeof v === "number" && Number.isFinite(v) && v >= min && v <= max2 ? v : void 0;
+  return {
+    taskLimit: num6(raw?.concurrentTaskLimit, 1) ?? JOB_LIMIT_DEFAULTS.taskLimit,
+    maxTaskPerc: num6(raw?.maxTaskPerc, 0.01, 1) ?? JOB_LIMIT_DEFAULTS.maxTaskPerc,
+    jobLimit: num6(raw?.concurrentJobLimit, 1) ?? JOB_LIMIT_DEFAULTS.jobLimit
+  };
+}
+var SIZE_PROCESSES = [
+  { rate: 512, processes: 3, mbps: 6 },
+  { rate: 1024, processes: 6, mbps: 12 },
+  { rate: 2048, processes: 9, mbps: 24 },
+  { rate: 3072, processes: 14, mbps: 36 },
+  { rate: 4096, processes: 21, mbps: 48 },
+  { rate: 5120, processes: 30, mbps: 60 },
+  { rate: 7168, processes: 45, mbps: 84 },
+  { rate: 10240, processes: 62, mbps: 120 },
+  { rate: 13312, processes: 93, mbps: 156 },
+  { rate: 15360, processes: 186, mbps: 180 }
+];
+var mbpsOf = (rate) => SIZE_PROCESSES.find((s) => s.rate === rate)?.mbps ?? Math.round(rate * 1e9 / 86400 / 1e6);
+function slotsOf(processes, limits = JOB_LIMIT_DEFAULTS) {
+  const slots = Math.max(0, Math.floor(processes)) * limits.taskLimit;
+  const perJob = Math.max(1, Math.floor(slots * limits.maxTaskPerc));
+  const jobsToFill = slots ? Math.max(1, Math.min(limits.jobLimit, Math.ceil(slots / perJob))) : 1;
+  return { slots, perJob, jobsToFill };
+}
+function saturationOf(processes, limits, concurrency, inFlight, ownInFlight) {
+  const s = slotsOf(processes, limits);
+  return {
+    ...s,
+    inFlight,
+    ownInFlight,
+    share: inFlight !== void 0 && s.slots ? inFlight / s.slots : void 0,
+    concurrency,
+    canFill: s.slots > 0 && Math.min(concurrency, limits.jobLimit) * s.perJob >= s.slots
+  };
+}
+function saturationText(group, processes, sat) {
+  if (!sat.slots)
+    return `Worker Group ${group} has no connected Workers, so no Collector task can run.`;
+  const base = `${group} has ${processes} Worker ${processes === 1 ? "Process" : "Processes"}, so ${sat.slots} Collector tasks can run at once; one Collector run may use up to ${sat.perJob}.`;
+  const now = sat.inFlight !== void 0 ? ` ${sat.inFlight} ${sat.inFlight === 1 ? "is" : "are"} running now (${Math.round((sat.share ?? 0) * 100)}%).` : "";
+  const fill = sat.canFill ? ` ${sat.concurrency} at a time can fill them.` : ` ${sat.concurrency} at a time uses at most ${Math.min(sat.slots, sat.concurrency * sat.perJob)}; ${sat.jobsToFill} at a time fills them.`;
+  return base + now + fill;
+}
+function sizeOptions(currentRate, limits, bytes, perSlot) {
+  return SIZE_PROCESSES.map(({ rate, processes }) => {
+    const s = slotsOf(processes, limits);
+    const seconds = bytes && perSlot && perSlot > 0 ? bytes / (perSlot * s.slots) : void 0;
+    return { rate, mbps: mbpsOf(rate), processes, slots: s.slots, jobsToFill: s.jobsToFill, ...seconds !== void 0 ? { seconds } : {}, current: rate === currentRate };
+  });
+}
+var SCALE_READY_MS = 20 * 6e4;
+var SCALE_POLL_MS = 15e3;
+var SCALE_RESTORE_TRIES = 10;
+var restoreOwed = (s) => !!s && s.applied === true && (s.state === "pending" || s.state === "ready" || s.state === "waiting" || s.state === "restoring");
+function restorePlan(s, currentRate) {
+  if (currentRate === s.from)
+    return "done";
+  if (currentRate !== s.to)
+    return "changed";
+  return "restore";
+}
+var STORED_EXPANSION = 8;
+var SCALE_UP_SECONDS = 300;
+var REPLAY_SHARE = 0.8;
+var FINISH_CHOICES = [
+  { id: "1h", label: "1 hour", seconds: 3600 },
+  { id: "4h", label: "4 hours", seconds: 4 * 3600 },
+  { id: "12h", label: "12 hours", seconds: 12 * 3600 },
+  { id: "1d", label: "1 day", seconds: 86400 },
+  { id: "3d", label: "3 days", seconds: 3 * 86400 }
+];
+function replaySizing(bytes, finishSeconds, currentRate, loadBps = 0, managed = true) {
+  const sizes = SIZE_PROCESSES.map(({ rate, processes, mbps }) => {
+    const bps = Math.max(mbps * 1e6 * 0.1, mbps * 1e6 * REPLAY_SHARE - loadBps);
+    const current = rate === currentRate;
+    const bigger = currentRate !== void 0 && rate > currentRate;
+    const seconds = bytes / bps + (bigger ? SCALE_UP_SECONDS : 0);
+    return { rate, mbps, processes, current, bps, seconds, meets: seconds <= finishSeconds, pickable: current || managed && bigger };
+  });
+  const currentMeets = sizes.some((s) => s.current && s.meets);
+  const recommended2 = sizes.find((s) => s.pickable && s.meets)?.rate;
+  return { sizes, currentMeets, ...recommended2 !== void 0 ? { recommended: recommended2 } : {} };
+}
+function replaySizingText(group, r, finishLabel, dur2) {
+  const cur = r.sizes.find((s) => s.current);
+  const rec = r.sizes.find((s) => s.rate === r.recommended);
+  if (cur && r.currentMeets)
+    return `${group}'s size now (${cur.mbps} MB/s) finishes in about ${dur2(cur.seconds * 1e3)}, within ${finishLabel}. No change needed.`;
+  if (rec)
+    return `At ${cur ? `${cur.mbps} MB/s` : "its size now"} the replay takes about ${cur ? dur2(cur.seconds * 1e3) : "longer"}. ${rec.mbps} MB/s (${rec.processes} Worker Processes) is the smallest size that finishes within ${finishLabel}: about ${dur2(rec.seconds * 1e3)}, the scale-up included.`;
+  const best = [...r.sizes].reverse().find((s) => s.pickable);
+  return `No size ${group} can take finishes within ${finishLabel}${best ? `; the fastest, ${best.mbps} MB/s, takes about ${dur2(best.seconds * 1e3)}` : ""}. Pick a longer finish time, split the range into parts, or add a Worker Group for the replay.`;
+}
+
+// shared/stream/streamLoad.ts
+var GB_PER_DAY_PER_PROCESS = { arm: 480, x86: 200 };
+var MANAGED_RATES = [1024, 2048, 3072, 4096, 5120, 7168, 10240, 13312, 15360];
+var GB = 1e9;
+var DAY = 86400;
+var ingestOf = (rate) => rate * GB / DAY;
+function capacityOf(workers) {
+  return workers.reduce((n3, w) => n3 + w.processes * (w.arm ? GB_PER_DAY_PER_PROCESS.arm : GB_PER_DAY_PER_PROCESS.x86), 0) * GB / DAY;
+}
+function fmtRate(bps) {
+  const day2 = bps * DAY;
+  const perDay = day2 >= 1e12 ? `${(day2 / 1e12).toFixed(1)} TB a day` : `${numText(Math.round(day2 / GB))} GB a day`;
+  const perSec = bps >= 1e6 ? `${numText(Math.round(bps / 1e6))} MB/s` : `${numText(Math.max(1, Math.round(bps / 1e3)))} KB/s`;
+  return `${perSec} (${perDay})`;
+}
+var FIT_TIGHT = 0.7;
+function streamFit(size2, load, bytes, seconds, destinations, concurrency) {
+  const ingest = !!size2?.ingestLimit;
+  const basis = ingest ? "ingest" : "throughput";
+  const replay = bytes && seconds && seconds > 0 ? bytes * (ingest ? 1 : 1 + Math.max(1, destinations)) / seconds : 0;
+  const limit = ingest ? size2.ingestLimit : size2?.capacity;
+  if (!size2 || !size2.capacity || !limit || !replay)
+    return { fit: "unknown", replay, basis };
+  const busy = load ? ingest ? load.inRate : load.inRate + load.outRate : 0;
+  const share = (busy + replay) / limit;
+  const fit = share > 1 ? "over" : share > FIT_TIGHT ? "tight" : "fits";
+  if (fit === "fits")
+    return { fit, replay, share, basis };
+  const room = Math.max(0, limit * FIT_TIGHT - busy);
+  const suggested = Math.max(1, Math.min(concurrency - 1, Math.floor(room / (replay / Math.max(1, concurrency)))));
+  const nextRate = ingest ? MANAGED_RATES.find((r) => r > (size2.estimatedIngestRate ?? 0) && (busy + replay) / ingestOf(r) <= FIT_TIGHT) : void 0;
+  return { fit, replay, share, basis, suggested: concurrency > 1 ? suggested : void 0, nextRate };
+}
+function sizeText(size2) {
+  return size2.ingestLimit ? `${fmtRate(size2.ingestLimit)} of ingest` : `${fmtRate(size2.capacity)} in and out`;
+}
+function fitText(group, size2, f, concurrency) {
+  if (!size2)
+    return `The app could not read Worker Group ${group}'s size, so it can't tell whether this replay fits.`;
+  if (!size2.capacity)
+    return `Worker Group ${group} has no connected Workers right now, so nothing would be received.`;
+  if (f.fit === "unknown")
+    return `Worker Group ${group} handles about ${sizeText(size2)}. Run Test query or Recommended chunks to compare this replay with it.`;
+  const pct2 = `${Math.round((f.share ?? 0) * 100)}%`;
+  const adds = `This replay adds about ${fmtRate(f.replay)} ${f.basis === "ingest" ? "of ingest" : "in and out"}, ${pct2} of what ${group} handles with today's load`;
+  if (f.fit === "fits")
+    return `${adds}.`;
+  const slow = f.suggested ? ` ${f.suggested} at a time keeps it under ${Math.round(FIT_TIGHT * 100)}%.` : "";
+  const bigger = f.nextRate ? ` The ${fmtRate(ingestOf(f.nextRate))} size would fit.` : "";
+  if (f.fit === "tight")
+    return `${adds}, so live data may slow while it runs.${slow}${bigger}`;
+  return `At ${concurrency} at a time this replay needs about ${pct2} of what ${group} handles with today's load. The run slows down when Stream backs up, so it takes longer than planned and live data in ${group} slows too.${slow}${bigger}`;
+}
+var STREAM_CHECK_MS = 2 * 6e4;
+var STREAM_RECOVER_MS = 6 * 6e4;
+
 // shared/api/base.ts
 var CriblBase = class {
   constructor(fetchFn, base, budget) {
@@ -3443,8 +3443,12 @@ var CriblBase = class {
   }
 };
 
-// shared/api/stream.ts
-var CriblStream = class extends CriblBase {
+// shared/api/streamGroups.ts
+var CriblGroups = class extends CriblBase {
+  /** A path in a Worker Group's context: /m/<group><rest>. */
+  gp(group, rest) {
+    return `/m/${encodeURIComponent(group)}${rest}`;
+  }
   // ---- Stream Replay: a Worker Group's size and load (shared/stream/streamLoad.ts) ----------------------
   /** A Worker Group's size: Cribl-managed or not, its connected Workers and their processes. */
   async groupSize(group) {
@@ -3583,35 +3587,10 @@ var CriblStream = class extends CriblBase {
     }
     return { inRate: inBytes / span, outRate: outBytes / span, outputs: [...outputs.values()], source };
   }
-  // ---- Stream: Cribl HTTP Source, Destinations, Routes, commit and deploy (shared/stream/streamRouting.ts)
-  gp(group, rest) {
-    return `/m/${encodeURIComponent(group)}${rest}`;
-  }
-  /** A group's Source by id, or undefined when it doesn't exist. */
-  async streamInput(group, id) {
-    const res = await this.call(this.gp(group, `/system/inputs/${encodeURIComponent(id)}`));
-    if (res.status === 404)
-      return void 0;
-    if (!res.ok)
-      return toError(res);
-    const item = (await res.json())?.items?.[0];
-    if (!item)
-      return void 0;
-    const { status: _status, ...conf } = item;
-    return conf;
-  }
-  /** Replaces a Source (Cribl removes omitted fields, so pass the whole object). */
-  async saveStreamInput(group, input) {
-    if (input.id !== CRIBL_HTTP_ID)
-      throw new Error(`Refusing to change Source ${String(input.id)}: the app only turns on ${CRIBL_HTTP_ID}.`);
-    const res = await this.call(this.gp(group, `/system/inputs/${encodeURIComponent(String(input.id))}`), {
-      method: "PATCH",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify(input)
-    });
-    if (!res.ok)
-      return toError(res);
-  }
+};
+
+// shared/api/streamCollect.ts
+var CriblCollect = class extends CriblGroups {
   // ---- Stream Replay: Collectors (shared/stream/collect.ts) ----
   /** The group's saved Collectors (saved jobs of type collection). */
   async savedCollectors(group) {
@@ -4011,6 +3990,36 @@ var CriblStream = class extends CriblBase {
       noteQuiet("api/stream", quietErr);
       return false;
     }
+  }
+};
+
+// shared/api/stream.ts
+var CriblStream = class extends CriblCollect {
+  // ---- Stream: Cribl HTTP Source, Destinations, Routes, commit and deploy (shared/stream/streamRouting.ts)
+  /** A group's Source by id, or undefined when it doesn't exist. */
+  async streamInput(group, id) {
+    const res = await this.call(this.gp(group, `/system/inputs/${encodeURIComponent(id)}`));
+    if (res.status === 404)
+      return void 0;
+    if (!res.ok)
+      return toError(res);
+    const item = (await res.json())?.items?.[0];
+    if (!item)
+      return void 0;
+    const { status: _status, ...conf } = item;
+    return conf;
+  }
+  /** Replaces a Source (Cribl removes omitted fields, so pass the whole object). */
+  async saveStreamInput(group, input) {
+    if (input.id !== CRIBL_HTTP_ID)
+      throw new Error(`Refusing to change Source ${String(input.id)}: the app only turns on ${CRIBL_HTTP_ID}.`);
+    const res = await this.call(this.gp(group, `/system/inputs/${encodeURIComponent(String(input.id))}`), {
+      method: "PATCH",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(input)
+    });
+    if (!res.ok)
+      return toError(res);
   }
   async streamOutputs(group) {
     const res = await this.call(this.gp(group, "/system/outputs"));
@@ -10334,6 +10343,12 @@ function partitionAdvice(ds4) {
 // shared/report/escape.ts
 var mdCell = (v) => String(v ?? "").replace(/\|/g, "\\|").replace(/\r?\n/g, " ");
 
+// shared/report/tables.ts
+var mdRow = (cells) => `| ${cells.join(" | ")} |`;
+function mdTable(head, rows) {
+  return [mdRow(head), `|${head.map(() => "---").join("|")}|`, ...rows.map(mdRow)];
+}
+
 // shared/run/report.ts
 var TAG_PLACEHOLDER = "<attempt tag>";
 function chunkQueries(config, runId, chunks, limit = 500) {
@@ -10393,11 +10408,10 @@ function runReport(run, now = Date.now()) {
     }
     lines.push("");
   }
-  lines.push("## Chunks", "", "| Chunk | From (UTC) | To (UTC) | Status | Attempts | Events | Took | Job |", "|---|---|---|---|---|---|---|---|");
-  for (const x of leaves) {
+  lines.push("## Chunks", "", ...mdTable(["Chunk", "From (UTC)", "To (UTC)", "Status", "Attempts", "Events", "Took", "Job"], leaves.map((x) => {
     const took = x.startedAt && x.completedAt ? x.completedAt - x.startedAt : void 0;
-    lines.push(`| ${x.id} | ${iso2(x.earliest)} | ${iso2(x.latest)} | ${x.status} | ${x.attempts} | ${numText(x.sentCount ?? x.eventCount)} | ${dur(took)} | ${x.jobId ?? x.lastJobId ?? ""} |`);
-  }
+    return [x.id, iso2(x.earliest), iso2(x.latest), x.status, String(x.attempts), numText(x.sentCount ?? x.eventCount), dur(took), x.jobId ?? x.lastJobId ?? ""];
+  })));
   lines.push("", "## Activity", "");
   for (const l of run.log.slice(-100))
     lines.push(`- ${isoMs(l.at)} ${l.level.toUpperCase()}${l.chunkId ? ` [${l.chunkId}]` : ""}: ${cell(l.message)}`);
@@ -15948,9 +15962,6 @@ var BENCH_TOOLS = [
     }
   }
 ];
-
-// shared/run/resultsExport.ts
-var TAR_OCTAL_MAX = 8 ** 11 - 1;
 
 // shared/sources/acceleration.ts
 var MAX_RECOMMENDED = 15;
