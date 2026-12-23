@@ -14433,7 +14433,7 @@ function fieldsUsed(id, f) {
 }
 function unrollStage(array, fields) {
   const lift = fields.filter((x, i, a) => a.indexOf(x) === i).map((f) => `${ref(f)}=_bench_r.${ref(f)}`);
-  return `extend _bench_o=parse_json(_raw) | extend _bench_r=_bench_o.${ref(array.field)} | mv-expand _bench_r${lift.length ? ` | extend ${lift.join(", ")}` : ""} | project-away _bench_o, _bench_r`;
+  return `extend _bench_o=parse_json(_raw) | mv-expand _bench_r=_bench_o.${ref(array.field)}${lift.length ? ` | extend ${lift.join(", ")}` : ""} | project-away _bench_o, _bench_r`;
 }
 function recordsOf(c, id) {
   if (c.stored !== "whole" || !c.array)
@@ -14795,8 +14795,8 @@ function copyQuery(source, shape) {
   return [
     base,
     "extend _bench_o=parse_json(_raw)",
-    `extend _bench_r=_bench_o.${ref(a.field)}`,
-    "mv-expand _bench_r",
+    // 1.3.150: the assignment form; `extend` then `mv-expand` left real events whole (see unrollStage).
+    `mv-expand _bench_r=_bench_o.${ref(a.field)}`,
     `extend _raw=tostring(_bench_r)${lift.length ? `, ${lift.join(", ")}` : ""}`,
     `project _time, _raw${keys.length ? `, ${keys.map(ref).join(", ")}` : ""}`
   ].join(" | ");

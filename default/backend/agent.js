@@ -14414,7 +14414,7 @@ function fieldsUsed(id, f) {
 }
 function unrollStage(array, fields) {
   const lift = fields.filter((x, i, a) => a.indexOf(x) === i).map((f) => `${ref(f)}=_bench_r.${ref(f)}`);
-  return `extend _bench_o=parse_json(_raw) | extend _bench_r=_bench_o.${ref(array.field)} | mv-expand _bench_r${lift.length ? ` | extend ${lift.join(", ")}` : ""} | project-away _bench_o, _bench_r`;
+  return `extend _bench_o=parse_json(_raw) | mv-expand _bench_r=_bench_o.${ref(array.field)}${lift.length ? ` | extend ${lift.join(", ")}` : ""} | project-away _bench_o, _bench_r`;
 }
 function recordsOf(c, id) {
   if (c.stored !== "whole" || !c.array)
