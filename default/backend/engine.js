@@ -16058,17 +16058,18 @@ function accessState(status) {
   return "error";
 }
 async function runAccessCheck(fetchFn, base, ids) {
-  const probes = ACCESS_PROBES.filter((p) => ids.includes(p.id));
-  return Promise.all(probes.map(async (p) => {
+  const out = [];
+  for (const p of ACCESS_PROBES.filter((x) => ids.includes(x.id))) {
     try {
       const res = await fetchFn(`${base}${p.path}`, { method: "GET" });
       const state = accessState(res.status);
-      await res.body?.cancel().catch(() => void 0);
-      return state === "ok" ? { id: p.id, state } : { id: p.id, state, status: res.status };
+      await res.text().catch(() => void 0);
+      out.push(state === "ok" ? { id: p.id, state } : { id: p.id, state, status: res.status });
     } catch (e) {
-      return { id: p.id, state: "error", message: e instanceof Error ? e.message : String(e) };
+      out.push({ id: p.id, state: "error", message: e instanceof Error ? e.message : String(e) });
     }
-  }));
+  }
+  return out;
 }
 function accessAreasOf(param) {
   if (!param)
