@@ -14289,6 +14289,39 @@ function recordJob(b, j) {
   const list2 = [...b.jobs ?? [], j];
   b.jobs = list2.length > MAX_BENCH_JOBS ? list2.slice(-MAX_BENCH_JOBS) : list2;
 }
+function benchJobs(b) {
+  if (b.jobs?.length)
+    return [...b.jobs].reverse();
+  const out = [];
+  const targets = benchTargets(b);
+  for (const c of b.checks) {
+    if (!c.jobId)
+      continue;
+    const t = targets.find((x) => x.key === c.key);
+    const w = targetWindow(b.spec, t);
+    out.push({ jobId: c.jobId, kind: c.key === "__objects" ? "objects" : "count", ...t ? { target: c.key } : {}, ...w, query: t ? checkQuery2(t, b.spec.source.array, { records: countsRecords(b, c.key) }) : "", at: b.createdAt });
+  }
+  for (const e of b.execs) {
+    if (!e.jobId)
+      continue;
+    let query = "";
+    try {
+      query = benchQuery(b, e.test, e.target);
+    } catch {
+    }
+    out.push({ jobId: e.jobId, kind: "search", target: e.target, test: e.test, round: e.round, earliest: e.earliest, latest: e.latest, query, at: e.submittedAt ?? e.createdAt ?? b.createdAt });
+  }
+  return out.sort((a, z) => z.at - a.at);
+}
+function canceledJobIds(b) {
+  return benchJobs(b).filter((j) => {
+    if (j.kind === "search") {
+      const e = b.execs.find((x) => x.jobId === j.jobId);
+      return !e || isCanceled(e, b);
+    }
+    return b.checks.some((c) => c.jobId === j.jobId && c.error === COUNT_UNFINISHED);
+  }).map((j) => j.jobId);
+}
 var DEST_LABEL = { lake: "Cribl Lake", lakehouse: "Lakehouse" };
 var SHAPE_LABEL = { whole: "whole events", split: "one event per record" };
 function copyLabel(c, withShape) {
@@ -15370,22 +15403,24 @@ function applyCommand2(b, cmd, now) {
   } else if (cmd.kind === "addTests") {
     addTests(b, now, cmd.tests, cmd.searches ?? [], cmd.by);
   } else if (cmd.kind === "note") {
-    setNote(b, now, cmd.text, cmd.by);
+    setNote(b, now, cmd.text, cmd.by, { ...cmd.from ? { from: cmd.from } : {}, ...cmd.basis ? { basis: cmd.basis } : {} });
   } else if (cmd.kind === "testNote") {
     setTestNote(b, now, cmd.test, cmd.text, cmd.by);
+  } else if (cmd.kind === "removeCanceledJobs") {
+    removeCanceledJobs(b, now, cmd.by);
   } else if (cmd.kind === "removeCanceled") {
     removeCanceled(b, now, cmd.by);
   }
 }
-function setNote(b, now, text2, by) {
+function setNote(b, now, text2, by, how = {}) {
   const t = text2.trim().slice(0, MAX_BENCH_NOTE);
-  if ((b.note?.text ?? "") === t)
+  if ((b.note?.text ?? "") === t && (b.note?.basis ?? "") === (how.basis ?? b.note?.basis ?? ""))
     return false;
   if (!t)
     delete b.note;
   else
-    b.note = { text: t, at: now, ...by ? { by } : {} };
-  log2(b, now, "info", `${t ? "Executive summary written" : "Executive summary removed"}${by ? ` by ${by}` : ""}.`);
+    b.note = { text: t, at: now, ...by ? { by } : {}, ...how.from ? { from: how.from } : {}, ...how.basis ? { basis: how.basis } : {} };
+  log2(b, now, "info", `${t ? `Executive summary ${how.from === "ai" ? "drafted by Ask Chunker and saved" : how.from === "numbers" ? "drafted from the numbers and saved" : "written"}` : "Executive summary removed"}${by ? ` by ${by}` : ""}.`);
   b.updatedAt = now;
   return true;
 }
@@ -15480,13 +15515,25 @@ function runMissing(b, now, by, only) {
 }
 function removeCanceled(b, now, by) {
   const before = b.execs.length;
+  const gone = new Set(b.execs.filter((e) => isCanceled(e, b) && e.jobId).map((e) => e.jobId));
   b.execs = b.execs.filter((e) => !isCanceled(e, b));
+  if (gone.size && b.jobs)
+    b.jobs = b.jobs.filter((j) => !gone.has(j.jobId));
   const n4 = before - b.execs.length;
   if (!n4)
     return 0;
   log2(b, now, "info", `Removed ${n4} canceled ${n4 === 1 ? "search" : "searches"} from the results${by ? ` (${by})` : ""}.`);
   b.updatedAt = now;
   return n4;
+}
+function removeCanceledJobs(b, now, by) {
+  const gone = new Set(canceledJobIds(b));
+  if (!gone.size)
+    return 0;
+  b.jobs = (b.jobs ? [...b.jobs] : benchJobs(b).sort((x, y) => x.at - y.at)).filter((j) => !gone.has(j.jobId));
+  log2(b, now, "info", `Removed ${gone.size} canceled ${gone.size === 1 ? "job" : "jobs"} from Search jobs${by ? ` (${by})` : ""}.`);
+  b.updatedAt = now;
+  return gone.size;
 }
 function retryFailed(b, now, by) {
   if (!canAddSearches(b))
