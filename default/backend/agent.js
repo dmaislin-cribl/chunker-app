@@ -6717,7 +6717,6 @@ var GOING = ["running", "paused"];
 var ARCHIVE_SUM = "archive/sum/";
 var ARCHIVE_DOC = "archive/doc/";
 var archivePartPrefix = (id) => `archive/part/${id}/`;
-var archivePartKey = (id, gen, n3) => `${archivePartPrefix(id)}${gen}/${n3}`;
 var DEFAULT_ARCHIVE_KEEP = 500;
 var DEFAULT_ARCHIVE_DAYS = 90;
 var MAX_ARCHIVE_KEEP = 5e3;
@@ -7694,7 +7693,6 @@ function strFromU8(dat, latin1) {
 var DOC_LIMIT_BYTES = 9e4;
 var PART_CHARS = 9e4;
 var PACKED = "chunker-gzip-b64";
-var partKey = (id, gen, n3) => `runs/part/${id}/${gen}/${n3}`;
 var partPrefix = (id) => `runs/part/${id}/`;
 function isPacked(v) {
   return !!v && typeof v === "object" && v.packed === PACKED && typeof v.data === "string";
@@ -7728,6 +7726,113 @@ function packDoc(doc, gen) {
 function unpackDoc(head, rest) {
   return JSON.parse(strFromU8(gunzipSync(fromBase64(head.data + rest.join("")))));
 }
+
+// shared/store/packedDocs.ts
+var newGeneration = (now = Date.now()) => `${now.toString(36)}${Math.random().toString(36).slice(2, 6)}`;
+var PackedDocs = class {
+  constructor(kv, keys, what, oldParts) {
+    this.known = /* @__PURE__ */ new Map();
+    this.kv = kv;
+    this.keys = keys;
+    this.what = what;
+    this.oldParts = oldParts;
+  }
+  partKey(id, gen, n3) {
+    return `${this.keys.parts(id)}${gen}/${n3}`;
+  }
+  async read(id, again = true) {
+    const head = await this.kv.get(this.keys.doc(id));
+    if (!isPacked(head)) {
+      this.known.delete(id);
+      return head;
+    }
+    const rest = [];
+    if (head.parts > 1 && head.gen) {
+      for (let n3 = 1; n3 < head.parts; n3++) {
+        const part = await this.kv.get(this.partKey(id, head.gen, n3));
+        if (typeof part !== "string") {
+          if (again)
+            return this.read(id, false);
+          throw new ApiError(500, `${this.what} "${id}" is stored in parts and part ${n3} is missing.`);
+        }
+        rest.push(part);
+      }
+      this.known.set(id, { gen: head.gen, parts: head.parts });
+    } else
+      this.known.delete(id);
+    return unpackDoc(head, rest);
+  }
+  async write(id, doc, now = Date.now()) {
+    const gen = newGeneration(now);
+    const { head, parts } = packDoc(doc, gen);
+    const prefix = this.keys.parts(id);
+    const listed = this.oldParts === "list" && (parts.length || isPacked(head)) ? await this.kv.keys(prefix).catch(quiet("packedDocs", [])) : [];
+    const prev = this.known.get(id);
+    for (const [i, part] of parts.entries())
+      await this.kv.put(this.partKey(id, gen, i + 1), part);
+    await this.kv.put(this.keys.doc(id), head);
+    if (parts.length)
+      this.known.set(id, { gen, parts: parts.length + 1 });
+    else
+      this.known.delete(id);
+    const old = this.oldParts === "list" ? listed.filter((k) => !k.startsWith(`${prefix}${gen}/`)) : prev && prev.gen !== gen ? Array.from({ length: prev.parts - 1 }, (_, i) => this.partKey(id, prev.gen, i + 1)) : [];
+    for (const k of old)
+      await this.kv.delete(k).catch(quiet("packedDocs"));
+  }
+  /** Deletes the envelope and every part. */
+  async remove(id) {
+    await this.kv.delete(this.keys.doc(id));
+    for (const k of await this.kv.keys(this.keys.parts(id)).catch(quiet("packedDocs", [])))
+      await this.kv.delete(k).catch(quiet("packedDocs"));
+    this.known.delete(id);
+  }
+};
+
+// shared/store/commandQueue.ts
+var CommandQueue = class {
+  constructor(kv, prefix, label2) {
+    this.kv = kv;
+    this.prefix = prefix;
+    this.label = label2;
+  }
+  async put(owner, name, command) {
+    await this.kv.put(`${this.prefix(owner)}${name}`, command);
+  }
+  /** Commands waiting for `owner`, oldest first (by `at`, then key), and every key that may be removed. */
+  async peek(owner) {
+    const listed = (await this.kv.keys(this.prefix(owner))).sort();
+    const commands = [];
+    const keys = [];
+    for (const key of listed) {
+      let command;
+      try {
+        command = await this.kv.get(key);
+      } catch (e) {
+        noteQuiet(this.label, e);
+        continue;
+      }
+      keys.push(key);
+      if (command)
+        commands.push({ key, command });
+    }
+    commands.sort((a, b) => a.command.at - b.command.at || (a.key < b.key ? -1 : a.key > b.key ? 1 : 0));
+    return { commands, keys };
+  }
+  async ack(keys) {
+    for (const k of keys)
+      await this.kv.delete(k).catch(quiet(this.label));
+  }
+  /** Deletes every command queued for `owner`. */
+  async clear(owner, strict = false) {
+    const keys = strict ? await this.kv.keys(this.prefix(owner)) : await this.kv.keys(this.prefix(owner)).catch(quiet(this.label, []));
+    for (const k of keys) {
+      if (strict)
+        await this.kv.delete(k);
+      else
+        await this.kv.delete(k).catch(quiet(this.label));
+    }
+  }
+};
 
 // shared/run/chunkLimit.ts
 var MAX_CHUNKS_CAP = 5e3;
@@ -8645,10 +8750,11 @@ function prefsKey(user) {
 var _RunStore = class {
   constructor(kv) {
     this.prefsRead = /* @__PURE__ */ new Map();
-    /** Last stored generation of a split run, so the next save can delete its parts. */
-    this.runParts = /* @__PURE__ */ new Map();
     this.lineageWritten = /* @__PURE__ */ new Map();
     this.kv = kv;
+    this.runDocs = new PackedDocs(kv, { doc: (id) => `runs/doc/${id}`, parts: partPrefix }, "Run", "tracked");
+    this.archiveDocs = new PackedDocs(kv, { doc: (id) => `${ARCHIVE_DOC}${id}`, parts: archivePartPrefix }, "Archived run", "list");
+    this.commands = new CommandQueue(kv, (runId) => `cmd/${runId}/`, "store");
   }
   settings() {
     const now = Date.now();
@@ -8692,46 +8798,16 @@ var _RunStore = class {
     const raw = await this.readRunDoc(id);
     return raw && migrateRun(raw).doc;
   }
-  /** Reads `runs/doc/<id>`: plain JSON, or packed and possibly split (shared/run/runDoc.ts). */
-  async readRunDoc(id, again = true) {
-    const head = await this.kv.get(`runs/doc/${id}`);
-    if (!isPacked(head))
-      return head;
-    const rest = [];
-    if (head.parts > 1 && head.gen) {
-      for (let n3 = 1; n3 < head.parts; n3++) {
-        const part = await this.kv.get(partKey(id, head.gen, n3));
-        if (typeof part !== "string") {
-          if (again)
-            return this.readRunDoc(id, false);
-          throw new ApiError(500, `Run "${id}" is stored in parts and part ${n3} is missing.`);
-        }
-        rest.push(part);
-      }
-      this.runParts.set(id, { gen: head.gen, parts: head.parts });
-    } else
-      this.runParts.delete(id);
-    return unpackDoc(head, rest);
+  /** Reads `runs/doc/<id>`: plain JSON, or packed and possibly split (shared/run/runDoc.ts, shared/store/packedDocs.ts). */
+  readRunDoc(id) {
+    return this.runDocs.read(id);
   }
   /**
    * Writes `runs/doc/<id>`. A run too big for one value (Cribl's 100 KiB) is gzipped, and split
    * when still too big: new parts first, then the envelope, then the old generation's parts.
    */
-  async putRunDoc(run) {
-    const prev = this.runParts.get(run.id);
-    const gen = `${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`;
-    const { head, parts } = packDoc(run, gen);
-    for (const [i, part] of parts.entries())
-      await this.kv.put(partKey(run.id, gen, i + 1), part);
-    await this.kv.put(`runs/doc/${run.id}`, head);
-    if (parts.length)
-      this.runParts.set(run.id, { gen, parts: parts.length + 1 });
-    else
-      this.runParts.delete(run.id);
-    if (prev && prev.gen !== gen) {
-      for (let n3 = 1; n3 < prev.parts; n3++)
-        await this.kv.delete(partKey(run.id, prev.gen, n3)).catch(quiet("store"));
-    }
+  putRunDoc(run) {
+    return this.runDocs.write(run.id, run);
   }
   /**
    * Writes the run, its summary, and its active marker. The marker is only rewritten when it
@@ -8840,34 +8916,22 @@ var _RunStore = class {
     return { archived };
   }
   async removeRun(id) {
-    for (const c of await this.kv.keys(`cmd/${id}/`))
-      await this.kv.delete(c);
+    await this.commands.clear(id, true);
     for (const k of await this.kv.keys(`${ALERT_LEDGER_PREFIX}${id}/`).catch(quiet("store", [])))
       await this.kv.delete(k).catch(quiet("store"));
     await this.kv.delete(`${SAVE_ERROR_PREFIX}${id}`).catch(quiet("store"));
     await this.kv.delete(`active/backend/${id}`);
     await this.kv.delete(`active/browser/${id}`);
     await this.kv.delete(`runs/sum/${id}`);
-    await this.kv.delete(`runs/doc/${id}`);
-    for (const k of await this.kv.keys(partPrefix(id)).catch(quiet("store", [])))
-      await this.kv.delete(k).catch(quiet("store"));
-    this.runParts.delete(id);
+    await this.runDocs.remove(id);
     await this.kv.delete(`diag/${id}`);
   }
   // ---- Run archive (1.3.111, shared/run/archive.ts) ----
   /** Keeps a copy of the run: the whole document, packed as runs are, and a row for the list. */
   async archiveRun(run, p = {}) {
     const now = p.now ?? Date.now();
-    const gen = `${now.toString(36)}${Math.random().toString(36).slice(2, 6)}`;
-    const { head, parts } = packDoc(run, gen);
-    const old = await this.kv.keys(archivePartPrefix(run.id)).catch(quiet("store", []));
-    for (const [i, part] of parts.entries())
-      await this.kv.put(archivePartKey(run.id, gen, i + 1), part);
-    await this.kv.put(`${ARCHIVE_DOC}${run.id}`, head);
+    await this.archiveDocs.write(run.id, run, now);
     await this.kv.put(`${ARCHIVE_SUM}${run.id}`, archiveRow(summarize(run), { at: now, by: p.by, why: p.why ?? "deleted", chunks: run.chunks.length }));
-    for (const k of old)
-      if (!k.startsWith(`${archivePartPrefix(run.id)}${gen}/`))
-        await this.kv.delete(k).catch(quiet("store"));
   }
   /** The archive's rows, newest first. */
   async archived() {
@@ -8887,27 +8951,12 @@ var _RunStore = class {
   }
   /** An archived run's whole document. */
   async getArchived(id) {
-    const head = await this.kv.get(`${ARCHIVE_DOC}${id}`);
-    if (!head)
-      return void 0;
-    if (!isPacked(head))
-      return migrateRun(head).doc;
-    const rest = [];
-    if (head.parts > 1 && head.gen) {
-      for (let n3 = 1; n3 < head.parts; n3++) {
-        const part = await this.kv.get(archivePartKey(id, head.gen, n3));
-        if (typeof part !== "string")
-          throw new ApiError(500, `Archived run "${id}" is stored in parts and part ${n3} is missing.`);
-        rest.push(part);
-      }
-    }
-    return migrateRun(unpackDoc(head, rest)).doc;
+    const doc = await this.archiveDocs.read(id);
+    return doc ? migrateRun(doc).doc : void 0;
   }
   async deleteArchived(id) {
     await this.kv.delete(`${ARCHIVE_SUM}${id}`);
-    await this.kv.delete(`${ARCHIVE_DOC}${id}`);
-    for (const k of await this.kv.keys(archivePartPrefix(id)).catch(quiet("store", [])))
-      await this.kv.delete(k).catch(quiet("store"));
+    await this.archiveDocs.remove(id);
   }
   /** Drops archived runs past the limits (Settings > Run archive). Returns how many. */
   async pruneArchive(now = Date.now(), cfg) {
@@ -8949,7 +8998,7 @@ var _RunStore = class {
     await this.kv.delete(`jobs/${id}`);
   }
   async queueCommand(cmd) {
-    await this.kv.put(`cmd/${cmd.runId}/${cmd.id}`, cmd);
+    await this.commands.put(cmd.runId, cmd.id, cmd);
   }
   /**
    * Reads queued commands, oldest first, without removing them. Remove them with `ackCommands`
@@ -8957,21 +9006,8 @@ var _RunStore = class {
    * A command that could not be read stays queued for the next pass.
    */
   async peekCommands(runId) {
-    const keys = await this.kv.keys(`cmd/${runId}/`);
-    const read = [];
-    for (const k of keys) {
-      try {
-        const c = await this.kv.get(k);
-        if (c)
-          read.push({ c, k });
-        else
-          read.push({ c: void 0, k });
-      } catch (quietErr) {
-        noteQuiet("store", quietErr);
-      }
-    }
-    const ok2 = read.filter((r) => r.c);
-    return { commands: ok2.map((r) => r.c).sort((a, b) => a.at - b.at), keys: read.map((r) => r.k) };
+    const { commands, keys } = await this.commands.peek(runId);
+    return { commands: commands.map((c) => c.command), keys };
   }
   /**
    * The alert ledger, kept apart from the run so it holds even when the run can't be saved:
@@ -9029,8 +9065,7 @@ var _RunStore = class {
     return { ok: true, notice: false, count: recent + 1 };
   }
   async ackCommands(keys) {
-    for (const k of keys)
-      await this.kv.delete(k).catch(quiet("store"));
+    await this.commands.ack(keys);
   }
   /** Reads and removes queued commands, oldest first. */
   async takeCommands(runId) {
@@ -13361,7 +13396,7 @@ function redactUrl(u) {
   return m ? `${m[1]}${m[2] ? "/\u2026" : ""}` : u;
 }
 
-// shared/stream/streamObjects.ts
+// shared/stream/streamObjModel.ts
 var OBJ_PREFIX = "streamobj/";
 var HISTORY_PREFIX = "streamobj-history/";
 function isKindFile(kind, path) {
@@ -13375,6 +13410,8 @@ function isKindFile(kind, path) {
 }
 var keyPart = (s) => s.replace(/[^A-Za-z0-9_.-]/g, "_");
 var recordKey = (group, kind, id) => `${OBJ_PREFIX}${keyPart(group)}/${kind}/${keyPart(id)}`;
+
+// shared/stream/streamObjCleanup.ts
 async function cleanupGuard(api, group, kinds) {
   const status = await api.versionStatus(group);
   if (!status)
@@ -15349,42 +15386,23 @@ var BENCH_SUM = "bench/sum/";
 var BENCH_ACTIVE = "bench/active/";
 var BENCH_CMD = "bench/cmd/";
 var partPrefix2 = (id) => `bench/part/${id}/`;
-var partKey2 = (id, gen, n3) => `${partPrefix2(id)}${gen}/${n3}`;
 var ACTIVE = /* @__PURE__ */ new Set(["copy", "wait", "verify", "search"]);
 var benchActive = (b) => ACTIVE.has(b.phase);
 var BenchStore = class {
   constructor(kv) {
     this.kv = kv;
+    this.docs = new PackedDocs(kv, { doc: (id) => `${BENCH_DOC}${id}`, parts: partPrefix2 }, "Benchmark", "list");
+    this.commands = new CommandQueue(kv, (id) => `${BENCH_CMD}${id}/`, "benchStore");
   }
-  async get(id) {
-    const head = await this.kv.get(`${BENCH_DOC}${id}`);
-    if (!isPacked(head))
-      return head;
-    const rest = [];
-    if (head.parts > 1 && head.gen) {
-      for (let n3 = 1; n3 < head.parts; n3++) {
-        const part = await this.kv.get(partKey2(id, head.gen, n3));
-        if (typeof part !== "string")
-          throw new Error(`Benchmark "${id}" is stored in parts and part ${n3} is missing.`);
-        rest.push(part);
-      }
-    }
-    return unpackDoc(head, rest);
+  get(id) {
+    return this.docs.read(id);
   }
   /** Writes the document, its row and its active marker (marker first when it becomes active, deleted last). */
   async save(b) {
-    const gen = `${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`;
-    const { head, parts } = packDoc(b, gen);
-    const old = parts.length || isPacked(head) ? await this.kv.keys(partPrefix2(b.id)).catch(quiet("benchStore", [])) : [];
     if (benchActive(b))
       await this.kv.put(`${BENCH_ACTIVE}${b.id}`, b.updatedAt);
-    for (const [i, part] of parts.entries())
-      await this.kv.put(partKey2(b.id, gen, i + 1), part);
-    await this.kv.put(`${BENCH_DOC}${b.id}`, head);
+    await this.docs.write(b.id, b);
     await this.kv.put(`${BENCH_SUM}${b.id}`, benchSummary(b));
-    for (const k of old)
-      if (!k.startsWith(`${partPrefix2(b.id)}${gen}/`))
-        await this.kv.delete(k).catch(quiet("benchStore"));
     if (!benchActive(b))
       await this.kv.delete(`${BENCH_ACTIVE}${b.id}`).catch(quiet("benchStore"));
   }
@@ -15400,56 +15418,31 @@ var BenchStore = class {
   async delete(id) {
     await this.kv.delete(`${BENCH_ACTIVE}${id}`).catch(quiet("benchStore"));
     await this.kv.delete(`${BENCH_SUM}${id}`);
-    await this.kv.delete(`${BENCH_DOC}${id}`);
-    for (const k of await this.kv.keys(partPrefix2(id)).catch(quiet("benchStore", [])))
-      await this.kv.delete(k).catch(quiet("benchStore"));
-    for (const k of await this.kv.keys(`${BENCH_CMD}${id}/`).catch(quiet("benchStore", [])))
-      await this.kv.delete(k).catch(quiet("benchStore"));
+    await this.docs.remove(id);
+    await this.commands.clear(id);
   }
   async queueCommand(id, cmd) {
-    await this.kv.put(`${BENCH_CMD}${id}/${cmd.at}${Math.random().toString(36).slice(2, 5)}`, cmd);
+    await this.commands.put(id, `${cmd.at}${Math.random().toString(36).slice(2, 5)}`, cmd);
   }
-  /**
-   * Commands waiting for the benchmark, oldest first, with their keys (deleted once applied and saved).
-   * 1.3.145: a command that could not be read stays queued for the next pass (its key isn't returned,
-   * so it is never acknowledged unread); a key that reads as nothing is returned so it is removed.
-   */
+  /** Commands waiting for the benchmark, oldest first, with their keys (shared/store/commandQueue.ts: an unread one stays queued). */
   async peekCommands(id) {
-    const keys = (await this.kv.keys(`${BENCH_CMD}${id}/`)).sort();
-    const commands = [];
-    const kept = [];
-    const byKey = /* @__PURE__ */ new Map();
-    for (const k of keys) {
-      let c;
-      try {
-        c = await this.kv.get(k);
-      } catch (e) {
-        noteQuiet("benchStore", e);
-        continue;
-      }
-      kept.push(k);
-      if (c) {
-        commands.push(c);
-        byKey.set(k, c);
-      }
-    }
-    return { commands, keys: kept, byKey };
+    const { commands, keys } = await this.commands.peek(id);
+    return { commands: commands.map((c) => c.command), keys, byKey: new Map(commands.map((c) => [c.key, c.command])) };
   }
   async ackCommands(keys) {
-    for (const k of keys)
-      await this.kv.delete(k).catch(quiet("benchStore"));
+    await this.commands.ack(keys);
   }
 };
 
-// shared/engine/benchmark.ts
-var VERIFY_SETTLE_MS = 10 * 6e4;
+// shared/bench/benchEdits.ts
 var CHECK_TIMEOUT_MS = 15 * 6e4;
 var LOG_MAX = 200;
-function log2(b, at, level, message) {
+function benchLog(b, at, level, message) {
   b.log.push({ at, level, message });
   if (b.log.length > LOG_MAX)
     b.log.splice(0, b.log.length - LOG_MAX);
 }
+var log2 = benchLog;
 var canAddSearches = (b) => b.phase === "search" || (b.phase === "done" || b.phase === "stopped") && b.execs.length > 0;
 function reopen(b) {
   if (b.phase === "search")
@@ -15598,6 +15591,9 @@ function rerun(b, now, repeats, by) {
   b.nextAt = void 0;
   log2(b, now, "info", `Running the searches again${by ? ` (${by})` : ""}: ${spec.repeats} more ${spec.repeats === 1 ? "round" : "rounds"}.`);
 }
+
+// shared/engine/benchmark.ts
+var VERIFY_SETTLE_MS = 10 * 6e4;
 
 // shared/bench/benchLibrary.ts
 var BENCH_LIB = "bench/lib/";

@@ -4676,6 +4676,227 @@ function cleanupLabel(mode) {
   return mode === "remove" ? "removed" : mode === "disable" ? "disabled" : "kept";
 }
 
+// shared/stream/streamObjModel.ts
+var OBJ_PREFIX = "streamobj/";
+var UNDO_PREFIX = "streamobj-undo/";
+var HISTORY_PREFIX = "streamobj-history/";
+var SWEEP_EVERY_MIN = 10;
+var RECORD_RUNS = 10;
+var DAY2 = 864e5;
+var KIND_LABEL = { collector: "Collector", ruleset: "Event Breaker ruleset", route: "Route", router: "Output Router", lake: "Cribl Lake Destination" };
+var objLabel = (o) => `${KIND_LABEL[o.kind]} ${o.id}`;
+var ruleClass = (k) => k === "collector" ? "collectors" : k === "ruleset" ? "rulesets" : "routes";
+function isKindFile(kind, path) {
+  if (kind === "collector")
+    return isJobsFile(path);
+  if (kind === "ruleset")
+    return isBreakersFile(path);
+  if (kind === "route")
+    return /(^|\/)local\/cribl\/pipelines\/route\.yml$/.test(path);
+  return /(^|\/)local\/cribl\/outputs\.yml$/.test(path);
+}
+var DEFAULT_CLEANUP = { mode: "quiet", rules: { collectors: "unused", rulesets: "keep", routes: "keep" }, days: 7, quietStart: 22, quietEnd: 6 };
+var RULES = ["keep", "after_run", "unused"];
+function cleanupSettings(s) {
+  const int = (v, d, lo, hi) => typeof v === "number" && Number.isFinite(v) ? Math.min(hi, Math.max(lo, Math.round(v))) : d;
+  const rule = (v, d) => RULES.includes(v) ? v : d;
+  return {
+    mode: s.objectCleanupMode === "auto" || s.objectCleanupMode === "quiet" || s.objectCleanupMode === "press" ? s.objectCleanupMode : DEFAULT_CLEANUP.mode,
+    rules: { collectors: rule(s.cleanupCollectors, DEFAULT_CLEANUP.rules.collectors), rulesets: rule(s.cleanupRulesets, DEFAULT_CLEANUP.rules.rulesets), routes: rule(s.cleanupRoutes, DEFAULT_CLEANUP.rules.routes) },
+    days: int(s.cleanupUnusedDays, DEFAULT_CLEANUP.days, 1, 365),
+    quietStart: int(s.cleanupQuietStart, DEFAULT_CLEANUP.quietStart, 0, 23),
+    quietEnd: int(s.cleanupQuietEnd, DEFAULT_CLEANUP.quietEnd, 0, 23)
+  };
+}
+function inQuietHours(c, now) {
+  const h = new Date(now).getUTCHours();
+  if (c.quietStart === c.quietEnd)
+    return true;
+  return c.quietStart < c.quietEnd ? h >= c.quietStart && h < c.quietEnd : h >= c.quietStart || h < c.quietEnd;
+}
+function ruleText(rule, days) {
+  return rule === "keep" ? "Kept until you remove it" : rule === "after_run" ? "Removed once no run uses it" : `Removed after ${days} ${days === 1 ? "day" : "days"} unused`;
+}
+var keyPart = (s) => s.replace(/[^A-Za-z0-9_.-]/g, "_");
+var recordKey = (group, kind, id) => `${OBJ_PREFIX}${keyPart(group)}/${kind}/${keyPart(id)}`;
+var undoKey = (group, kind, id) => `${UNDO_PREFIX}${keyPart(group)}/${kind}/${keyPart(id)}`;
+function stable(v) {
+  if (Array.isArray(v))
+    return `[${v.map(stable).join(",")}]`;
+  if (v && typeof v === "object") {
+    return `{${Object.keys(v).filter((k) => k !== "status" && k !== "notes").sort().map((k) => `${JSON.stringify(k)}:${stable(v[k])}`).join(",")}}`;
+  }
+  return JSON.stringify(v ?? null);
+}
+function confHash(conf) {
+  let h = 2166136261;
+  const s = stable(conf);
+  for (let i = 0; i < s.length; i++) {
+    h ^= s.charCodeAt(i);
+    h = Math.imul(h, 16777619) >>> 0;
+  }
+  return h.toString(36);
+}
+function touchRecord(prev, o, run, now, saved = false) {
+  const runs = [{ id: run.id, name: run.name, at: now }, ...(prev?.runs ?? []).filter((r) => r.id !== run.id)].slice(0, RECORD_RUNS);
+  const next = { ...prev ?? { firstSeen: now }, group: o.group, kind: o.kind, id: o.id, runs };
+  if (saved)
+    delete next.confHash;
+  delete next.hold;
+  delete next.holdSince;
+  return next;
+}
+async function noteObjects(kv, objs, run, now) {
+  await Promise.all(objs.filter((o) => isAppId(o.id)).map(async (o) => {
+    const key = recordKey(o.group, o.kind, o.id);
+    const prev = await kv.get(key).catch(quiet("streamObjects"));
+    await kv.put(key, touchRecord(prev, o, { id: run.id, name: run.config.name }, now, o.saved));
+  }));
+}
+async function readGroup(api, group) {
+  const partial = [];
+  const soft = (what, p, d) => p.catch((e) => {
+    partial.push(`${what}: ${errMsg(e)}`);
+    return d;
+  });
+  const [routes, outputs, jobs, breakers, inputs, status] = await Promise.all([
+    api.routesTable(group),
+    api.streamOutputs(group),
+    soft("Collectors", api.streamJobs(group), []),
+    soft("Event Breaker rulesets", api.streamBreakerConfs(group), []),
+    soft("Sources", api.streamInputs(group), []),
+    api.versionStatus(group).catch(quiet("streamObjects"))
+  ]);
+  return { group, jobs, breakers, routes, outputs, inputs, status, ...partial.length ? { partial } : {} };
+}
+function runObjects(run) {
+  const out = [];
+  const c = run.config.collect;
+  if (c && run.collect?.jobId)
+    out.push({ group: c.group, kind: "collector", id: run.collect.jobId });
+  if (c)
+    for (const r of collectorRulesets(c.source))
+      out.push({ group: c.group, kind: "ruleset", id: r });
+  for (const s of run.streamSetup ?? []) {
+    if (s.cleanup === "completed" && !s.shared)
+      continue;
+    out.push({ group: s.group, kind: "route", id: s.routeId });
+    if (s.routerId)
+      out.push({ group: s.group, kind: "router", id: s.routerId });
+    for (const id of s.createdOutputs ?? [])
+      out.push({ group: s.group, kind: "lake", id });
+  }
+  return out;
+}
+var confRulesets = (conf) => {
+  const v = conf?.input?.breakerRulesets ?? conf?.breakerRulesets;
+  return Array.isArray(v) ? v.filter((x) => typeof x === "string") : [];
+};
+function collectorDetail(j) {
+  const c = j.collector;
+  if (!c)
+    return void 0;
+  const conf = c.conf ?? {};
+  const unq = (v) => String(v ?? "?").replace(/^(['"`])(.*)\1$/, "$2");
+  if (c.type === "s3")
+    return `S3 bucket ${unq(conf.bucket)}${conf.path ? `, path ${String(conf.path)}` : ""}`;
+  if (c.type === "cribl_lake")
+    return `Cribl Lake dataset ${unq(conf.dataset)}`;
+  return c.type;
+}
+function inventoryOf(snap, records, runs, active, c, now) {
+  const g = snap.group;
+  const pending = new Set(snap.status ? statusPaths(snap.status) : []);
+  const uncommitted = (kind) => [...pending].some((p) => p.startsWith(`groups/${g}/`) && isKindFile(kind, p));
+  const runOf = new Map(runs.map((r) => [r.id, r]));
+  const items = [];
+  const add = (kind, conf, extra = {}) => {
+    const id = String(conf.id);
+    const rec = records.get(recordKey(g, kind, id));
+    const usedByRuns = active.get(`${g}/${kind}/${id}`) ?? [];
+    const known = (rec?.runs ?? []).map((r) => ({ r, at: Math.max(r.at, runOf.get(r.id)?.updatedAt ?? 0) }));
+    const owner = kind === "route" || kind === "router" ? runs.filter((r) => (stripAppPrefix(id) ?? "").startsWith(`${r.id}_`)).sort((a, b) => b.id.length - a.id.length)[0] : void 0;
+    if (owner && !known.some((k) => k.r.id === owner.id))
+      known.push({ r: { id: owner.id, name: owner.name, at: owner.updatedAt }, at: owner.updatedAt });
+    known.sort((a, b) => b.at - a.at);
+    const last = known[0];
+    const edited = (kind === "collector" || kind === "ruleset") && !!rec?.confHash && rec.confHash !== confHash(conf);
+    items.push({
+      group: g,
+      kind,
+      id,
+      conf,
+      status: usedByRuns.length ? "in_use" : rec?.keep ? "kept" : "left_over",
+      usedByRuns,
+      usedBy: [],
+      ...last ? { lastRun: { id: last.r.id, name: last.r.name }, lastUsed: usedByRuns.length ? now : last.at } : {},
+      firstSeen: rec?.firstSeen,
+      uncommitted: uncommitted(kind),
+      edited,
+      keep: rec?.keep,
+      hold: rec?.hold,
+      ...extra
+    });
+  };
+  for (const j of snap.jobs)
+    if (j.type === "collection" && isAppId(j.id))
+      add("collector", j, { detail: collectorDetail(j) });
+  for (const b of snap.breakers)
+    if (isAppId(b.id))
+      add("ruleset", b, { detail: `${Array.isArray(b.rules) ? b.rules.length : 0} rule${Array.isArray(b.rules) && b.rules.length === 1 ? "" : "s"}` });
+  for (const r of snap.routes.routes)
+    if (isAppId(r.id))
+      add("route", r, { disabled: r.disabled === true, reusable: isSharedRouteId(String(r.id)), detail: `${r.pipeline ? `Pipeline ${String(r.pipeline)}, ` : ""}to ${String(r.output ?? "?")}` });
+  for (const o of snap.outputs) {
+    if (!isAppId(o.id))
+      continue;
+    const lake = isAppLakeOutput(String(o.id));
+    const ds4 = o.destPath ?? o.dest;
+    add(lake ? "lake" : "router", o, { reusable: !lake && isSharedRouteId(String(o.id)), ...lake && typeof ds4 === "string" ? { dataset: ds4, detail: `Lake dataset ${ds4}` } : {} });
+  }
+  for (const i of items) {
+    if (i.kind === "ruleset") {
+      i.usedBy = [
+        ...snap.inputs.filter((x) => confRulesets(x).includes(i.id)).map((x) => `Source ${String(x.id)}`),
+        ...snap.jobs.filter((x) => x.id !== i.id && confRulesets(x).includes(i.id)).map((x) => `Collector ${String(x.id)}`)
+      ];
+    } else if (i.kind === "router" || i.kind === "lake") {
+      i.usedBy = [
+        ...snap.routes.routes.filter((r) => r.output === i.id && r.disabled !== true).map((r) => `Route ${String(r.id)}`),
+        ...snap.outputs.filter((o) => o.id !== i.id && JSON.stringify(o.rules ?? o.conf ?? "").includes(`"${i.id}"`)).map((o) => `Output Router ${String(o.id)}`),
+        ...snap.jobs.filter((j) => j.input?.output === i.id).map((j) => `Collector ${String(j.id)}`)
+      ];
+    }
+    if (i.usedBy.length && i.status === "left_over")
+      i.status = "in_use";
+    i.blocked = i.usedByRuns.length ? `Run ${i.usedByRuns.map((r) => r.name).join(", ")} ${i.usedByRuns.length === 1 ? "uses" : "use"} it.` : i.usedBy.length ? `${i.usedBy.slice(0, 3).join(", ")}${i.usedBy.length > 3 ? ", \u2026" : ""} ${i.usedBy.length === 1 ? "uses" : "use"} it.` : void 0;
+    const d = dueFor(i, c, now);
+    i.due = d.due;
+    i.dueWhy = d.why;
+  }
+  return items;
+}
+function dueFor(i, c, now) {
+  const rule = c.rules[ruleClass(i.kind)];
+  if (i.blocked)
+    return { due: false, why: i.blocked };
+  if (i.keep)
+    return { due: false, why: "You chose Keep." };
+  if (i.edited)
+    return { due: false, why: "Changed in Stream since the app saved it, so no rule removes it. Remove it yourself if no one needs it." };
+  if (rule === "keep")
+    return { due: false, why: `${ruleText(rule, c.days)} (Settings).` };
+  const since = i.lastUsed ?? i.firstSeen;
+  if (rule === "after_run")
+    return { due: true, why: "No run uses it." };
+  if (since === void 0)
+    return { due: false, why: "Not used yet." };
+  const left = since + c.days * DAY2 - now;
+  if (left <= 0)
+    return { due: true, why: `Unused for ${Math.floor((now - since) / DAY2)} days.` };
+  return { due: false, why: `Due in ${Math.ceil(left / DAY2)} ${Math.ceil(left / DAY2) === 1 ? "day" : "days"} if no run uses it.` };
+}
+
 // shared/plan/limits.ts
 function rowLimitApplies(config) {
   if (config.delivery === "search" || config.delivery === "direct")
@@ -10501,227 +10722,7 @@ async function watchRouting(run, deps) {
   }
 }
 
-// shared/stream/streamObjects.ts
-var OBJ_PREFIX = "streamobj/";
-var UNDO_PREFIX = "streamobj-undo/";
-var HISTORY_PREFIX = "streamobj-history/";
-var SWEEP_EVERY_MIN = 10;
-var RECORD_RUNS = 10;
-var DAY2 = 864e5;
-var ACTIVE = /* @__PURE__ */ new Set(["running", "paused", "waiting_to_send"]);
-var KIND_LABEL = { collector: "Collector", ruleset: "Event Breaker ruleset", route: "Route", router: "Output Router", lake: "Cribl Lake Destination" };
-var objLabel = (o) => `${KIND_LABEL[o.kind]} ${o.id}`;
-var ruleClass = (k) => k === "collector" ? "collectors" : k === "ruleset" ? "rulesets" : "routes";
-function isKindFile(kind, path) {
-  if (kind === "collector")
-    return isJobsFile(path);
-  if (kind === "ruleset")
-    return isBreakersFile(path);
-  if (kind === "route")
-    return /(^|\/)local\/cribl\/pipelines\/route\.yml$/.test(path);
-  return /(^|\/)local\/cribl\/outputs\.yml$/.test(path);
-}
-var DEFAULT_CLEANUP = { mode: "quiet", rules: { collectors: "unused", rulesets: "keep", routes: "keep" }, days: 7, quietStart: 22, quietEnd: 6 };
-var RULES = ["keep", "after_run", "unused"];
-function cleanupSettings(s) {
-  const int = (v, d, lo, hi) => typeof v === "number" && Number.isFinite(v) ? Math.min(hi, Math.max(lo, Math.round(v))) : d;
-  const rule = (v, d) => RULES.includes(v) ? v : d;
-  return {
-    mode: s.objectCleanupMode === "auto" || s.objectCleanupMode === "quiet" || s.objectCleanupMode === "press" ? s.objectCleanupMode : DEFAULT_CLEANUP.mode,
-    rules: { collectors: rule(s.cleanupCollectors, DEFAULT_CLEANUP.rules.collectors), rulesets: rule(s.cleanupRulesets, DEFAULT_CLEANUP.rules.rulesets), routes: rule(s.cleanupRoutes, DEFAULT_CLEANUP.rules.routes) },
-    days: int(s.cleanupUnusedDays, DEFAULT_CLEANUP.days, 1, 365),
-    quietStart: int(s.cleanupQuietStart, DEFAULT_CLEANUP.quietStart, 0, 23),
-    quietEnd: int(s.cleanupQuietEnd, DEFAULT_CLEANUP.quietEnd, 0, 23)
-  };
-}
-function inQuietHours(c, now) {
-  const h = new Date(now).getUTCHours();
-  if (c.quietStart === c.quietEnd)
-    return true;
-  return c.quietStart < c.quietEnd ? h >= c.quietStart && h < c.quietEnd : h >= c.quietStart || h < c.quietEnd;
-}
-function ruleText(rule, days) {
-  return rule === "keep" ? "Kept until you remove it" : rule === "after_run" ? "Removed once no run uses it" : `Removed after ${days} ${days === 1 ? "day" : "days"} unused`;
-}
-var keyPart = (s) => s.replace(/[^A-Za-z0-9_.-]/g, "_");
-var recordKey = (group, kind, id) => `${OBJ_PREFIX}${keyPart(group)}/${kind}/${keyPart(id)}`;
-var undoKey = (group, kind, id) => `${UNDO_PREFIX}${keyPart(group)}/${kind}/${keyPart(id)}`;
-function stable(v) {
-  if (Array.isArray(v))
-    return `[${v.map(stable).join(",")}]`;
-  if (v && typeof v === "object") {
-    return `{${Object.keys(v).filter((k) => k !== "status" && k !== "notes").sort().map((k) => `${JSON.stringify(k)}:${stable(v[k])}`).join(",")}}`;
-  }
-  return JSON.stringify(v ?? null);
-}
-function confHash(conf) {
-  let h = 2166136261;
-  const s = stable(conf);
-  for (let i = 0; i < s.length; i++) {
-    h ^= s.charCodeAt(i);
-    h = Math.imul(h, 16777619) >>> 0;
-  }
-  return h.toString(36);
-}
-function touchRecord(prev, o, run, now, saved = false) {
-  const runs = [{ id: run.id, name: run.name, at: now }, ...(prev?.runs ?? []).filter((r) => r.id !== run.id)].slice(0, RECORD_RUNS);
-  const next = { ...prev ?? { firstSeen: now }, group: o.group, kind: o.kind, id: o.id, runs };
-  if (saved)
-    delete next.confHash;
-  delete next.hold;
-  delete next.holdSince;
-  return next;
-}
-async function noteObjects(kv, objs, run, now) {
-  await Promise.all(objs.filter((o) => isAppId(o.id)).map(async (o) => {
-    const key = recordKey(o.group, o.kind, o.id);
-    const prev = await kv.get(key).catch(quiet("streamObjects"));
-    await kv.put(key, touchRecord(prev, o, { id: run.id, name: run.config.name }, now, o.saved));
-  }));
-}
-async function readGroup(api, group) {
-  const partial = [];
-  const soft = (what, p, d) => p.catch((e) => {
-    partial.push(`${what}: ${errMsg(e)}`);
-    return d;
-  });
-  const [routes, outputs, jobs, breakers, inputs, status] = await Promise.all([
-    api.routesTable(group),
-    api.streamOutputs(group),
-    soft("Collectors", api.streamJobs(group), []),
-    soft("Event Breaker rulesets", api.streamBreakerConfs(group), []),
-    soft("Sources", api.streamInputs(group), []),
-    api.versionStatus(group).catch(quiet("streamObjects"))
-  ]);
-  return { group, jobs, breakers, routes, outputs, inputs, status, ...partial.length ? { partial } : {} };
-}
-function runObjects(run) {
-  const out = [];
-  const c = run.config.collect;
-  if (c && run.collect?.jobId)
-    out.push({ group: c.group, kind: "collector", id: run.collect.jobId });
-  if (c)
-    for (const r of collectorRulesets(c.source))
-      out.push({ group: c.group, kind: "ruleset", id: r });
-  for (const s of run.streamSetup ?? []) {
-    if (s.cleanup === "completed" && !s.shared)
-      continue;
-    out.push({ group: s.group, kind: "route", id: s.routeId });
-    if (s.routerId)
-      out.push({ group: s.group, kind: "router", id: s.routerId });
-    for (const id of s.createdOutputs ?? [])
-      out.push({ group: s.group, kind: "lake", id });
-  }
-  return out;
-}
-var confRulesets = (conf) => {
-  const v = conf?.input?.breakerRulesets ?? conf?.breakerRulesets;
-  return Array.isArray(v) ? v.filter((x) => typeof x === "string") : [];
-};
-function collectorDetail(j) {
-  const c = j.collector;
-  if (!c)
-    return void 0;
-  const conf = c.conf ?? {};
-  const unq = (v) => String(v ?? "?").replace(/^(['"`])(.*)\1$/, "$2");
-  if (c.type === "s3")
-    return `S3 bucket ${unq(conf.bucket)}${conf.path ? `, path ${String(conf.path)}` : ""}`;
-  if (c.type === "cribl_lake")
-    return `Cribl Lake dataset ${unq(conf.dataset)}`;
-  return c.type;
-}
-function inventoryOf(snap, records, runs, active, c, now) {
-  const g = snap.group;
-  const pending = new Set(snap.status ? statusPaths(snap.status) : []);
-  const uncommitted = (kind) => [...pending].some((p) => p.startsWith(`groups/${g}/`) && isKindFile(kind, p));
-  const runOf = new Map(runs.map((r) => [r.id, r]));
-  const items = [];
-  const add = (kind, conf, extra = {}) => {
-    const id = String(conf.id);
-    const rec = records.get(recordKey(g, kind, id));
-    const usedByRuns = active.get(`${g}/${kind}/${id}`) ?? [];
-    const known = (rec?.runs ?? []).map((r) => ({ r, at: Math.max(r.at, runOf.get(r.id)?.updatedAt ?? 0) }));
-    const owner = kind === "route" || kind === "router" ? runs.filter((r) => (stripAppPrefix(id) ?? "").startsWith(`${r.id}_`)).sort((a, b) => b.id.length - a.id.length)[0] : void 0;
-    if (owner && !known.some((k) => k.r.id === owner.id))
-      known.push({ r: { id: owner.id, name: owner.name, at: owner.updatedAt }, at: owner.updatedAt });
-    known.sort((a, b) => b.at - a.at);
-    const last = known[0];
-    const edited = (kind === "collector" || kind === "ruleset") && !!rec?.confHash && rec.confHash !== confHash(conf);
-    items.push({
-      group: g,
-      kind,
-      id,
-      conf,
-      status: usedByRuns.length ? "in_use" : rec?.keep ? "kept" : "left_over",
-      usedByRuns,
-      usedBy: [],
-      ...last ? { lastRun: { id: last.r.id, name: last.r.name }, lastUsed: usedByRuns.length ? now : last.at } : {},
-      firstSeen: rec?.firstSeen,
-      uncommitted: uncommitted(kind),
-      edited,
-      keep: rec?.keep,
-      hold: rec?.hold,
-      ...extra
-    });
-  };
-  for (const j of snap.jobs)
-    if (j.type === "collection" && isAppId(j.id))
-      add("collector", j, { detail: collectorDetail(j) });
-  for (const b of snap.breakers)
-    if (isAppId(b.id))
-      add("ruleset", b, { detail: `${Array.isArray(b.rules) ? b.rules.length : 0} rule${Array.isArray(b.rules) && b.rules.length === 1 ? "" : "s"}` });
-  for (const r of snap.routes.routes)
-    if (isAppId(r.id))
-      add("route", r, { disabled: r.disabled === true, reusable: isSharedRouteId(String(r.id)), detail: `${r.pipeline ? `Pipeline ${String(r.pipeline)}, ` : ""}to ${String(r.output ?? "?")}` });
-  for (const o of snap.outputs) {
-    if (!isAppId(o.id))
-      continue;
-    const lake = isAppLakeOutput(String(o.id));
-    const ds4 = o.destPath ?? o.dest;
-    add(lake ? "lake" : "router", o, { reusable: !lake && isSharedRouteId(String(o.id)), ...lake && typeof ds4 === "string" ? { dataset: ds4, detail: `Lake dataset ${ds4}` } : {} });
-  }
-  for (const i of items) {
-    if (i.kind === "ruleset") {
-      i.usedBy = [
-        ...snap.inputs.filter((x) => confRulesets(x).includes(i.id)).map((x) => `Source ${String(x.id)}`),
-        ...snap.jobs.filter((x) => x.id !== i.id && confRulesets(x).includes(i.id)).map((x) => `Collector ${String(x.id)}`)
-      ];
-    } else if (i.kind === "router" || i.kind === "lake") {
-      i.usedBy = [
-        ...snap.routes.routes.filter((r) => r.output === i.id && r.disabled !== true).map((r) => `Route ${String(r.id)}`),
-        ...snap.outputs.filter((o) => o.id !== i.id && JSON.stringify(o.rules ?? o.conf ?? "").includes(`"${i.id}"`)).map((o) => `Output Router ${String(o.id)}`),
-        ...snap.jobs.filter((j) => j.input?.output === i.id).map((j) => `Collector ${String(j.id)}`)
-      ];
-    }
-    if (i.usedBy.length && i.status === "left_over")
-      i.status = "in_use";
-    i.blocked = i.usedByRuns.length ? `Run ${i.usedByRuns.map((r) => r.name).join(", ")} ${i.usedByRuns.length === 1 ? "uses" : "use"} it.` : i.usedBy.length ? `${i.usedBy.slice(0, 3).join(", ")}${i.usedBy.length > 3 ? ", \u2026" : ""} ${i.usedBy.length === 1 ? "uses" : "use"} it.` : void 0;
-    const d = dueFor(i, c, now);
-    i.due = d.due;
-    i.dueWhy = d.why;
-  }
-  return items;
-}
-function dueFor(i, c, now) {
-  const rule = c.rules[ruleClass(i.kind)];
-  if (i.blocked)
-    return { due: false, why: i.blocked };
-  if (i.keep)
-    return { due: false, why: "You chose Keep." };
-  if (i.edited)
-    return { due: false, why: "Changed in Stream since the app saved it, so no rule removes it. Remove it yourself if no one needs it." };
-  if (rule === "keep")
-    return { due: false, why: `${ruleText(rule, c.days)} (Settings).` };
-  const since = i.lastUsed ?? i.firstSeen;
-  if (rule === "after_run")
-    return { due: true, why: "No run uses it." };
-  if (since === void 0)
-    return { due: false, why: "Not used yet." };
-  const left = since + c.days * DAY2 - now;
-  if (left <= 0)
-    return { due: true, why: `Unused for ${Math.floor((now - since) / DAY2)} days.` };
-  return { due: false, why: `Due in ${Math.ceil(left / DAY2)} ${Math.ceil(left / DAY2) === 1 ? "day" : "days"} if no run uses it.` };
-}
+// shared/stream/streamObjCleanup.ts
 async function cleanupGuard(api, group, kinds) {
   const status = await api.versionStatus(group);
   if (!status)
@@ -10852,6 +10853,9 @@ async function commitOwn(api, group, kinds, before, message, deploy) {
   await api.deployGroup(group, commit);
   return { commit, files, leftAlone, deployed: true };
 }
+
+// shared/stream/streamObjSweep.ts
+var ACTIVE = /* @__PURE__ */ new Set(["running", "paused", "waiting_to_send"]);
 async function readRecords(kv, group) {
   const keys = await kv.keys(group ? `${OBJ_PREFIX}${keyPart(group)}/` : OBJ_PREFIX);
   const recs = await Promise.all(keys.map(async (k) => [k, await kv.get(k).catch(quiet("streamObjects"))]));
@@ -10974,7 +10978,6 @@ var GOING = ["running", "paused"];
 var ARCHIVE_SUM = "archive/sum/";
 var ARCHIVE_DOC = "archive/doc/";
 var archivePartPrefix = (id) => `archive/part/${id}/`;
-var archivePartKey = (id, gen, n4) => `${archivePartPrefix(id)}${gen}/${n4}`;
 var DEFAULT_ARCHIVE_KEEP = 500;
 var DEFAULT_ARCHIVE_DAYS = 90;
 var MAX_ARCHIVE_KEEP = 5e3;
@@ -11932,7 +11935,6 @@ function strFromU8(dat, latin1) {
 var DOC_LIMIT_BYTES = 9e4;
 var PART_CHARS = 9e4;
 var PACKED = "chunker-gzip-b64";
-var partKey = (id, gen, n4) => `runs/part/${id}/${gen}/${n4}`;
 var partPrefix = (id) => `runs/part/${id}/`;
 function isPacked(v) {
   return !!v && typeof v === "object" && v.packed === PACKED && typeof v.data === "string";
@@ -11966,6 +11968,113 @@ function packDoc(doc, gen) {
 function unpackDoc(head, rest) {
   return JSON.parse(strFromU8(gunzipSync(fromBase64(head.data + rest.join("")))));
 }
+
+// shared/store/packedDocs.ts
+var newGeneration = (now = Date.now()) => `${now.toString(36)}${Math.random().toString(36).slice(2, 6)}`;
+var PackedDocs = class {
+  constructor(kv, keys, what, oldParts) {
+    this.known = /* @__PURE__ */ new Map();
+    this.kv = kv;
+    this.keys = keys;
+    this.what = what;
+    this.oldParts = oldParts;
+  }
+  partKey(id, gen, n4) {
+    return `${this.keys.parts(id)}${gen}/${n4}`;
+  }
+  async read(id, again = true) {
+    const head = await this.kv.get(this.keys.doc(id));
+    if (!isPacked(head)) {
+      this.known.delete(id);
+      return head;
+    }
+    const rest = [];
+    if (head.parts > 1 && head.gen) {
+      for (let n4 = 1; n4 < head.parts; n4++) {
+        const part = await this.kv.get(this.partKey(id, head.gen, n4));
+        if (typeof part !== "string") {
+          if (again)
+            return this.read(id, false);
+          throw new ApiError(500, `${this.what} "${id}" is stored in parts and part ${n4} is missing.`);
+        }
+        rest.push(part);
+      }
+      this.known.set(id, { gen: head.gen, parts: head.parts });
+    } else
+      this.known.delete(id);
+    return unpackDoc(head, rest);
+  }
+  async write(id, doc, now = Date.now()) {
+    const gen = newGeneration(now);
+    const { head, parts } = packDoc(doc, gen);
+    const prefix = this.keys.parts(id);
+    const listed = this.oldParts === "list" && (parts.length || isPacked(head)) ? await this.kv.keys(prefix).catch(quiet("packedDocs", [])) : [];
+    const prev = this.known.get(id);
+    for (const [i, part] of parts.entries())
+      await this.kv.put(this.partKey(id, gen, i + 1), part);
+    await this.kv.put(this.keys.doc(id), head);
+    if (parts.length)
+      this.known.set(id, { gen, parts: parts.length + 1 });
+    else
+      this.known.delete(id);
+    const old = this.oldParts === "list" ? listed.filter((k) => !k.startsWith(`${prefix}${gen}/`)) : prev && prev.gen !== gen ? Array.from({ length: prev.parts - 1 }, (_, i) => this.partKey(id, prev.gen, i + 1)) : [];
+    for (const k of old)
+      await this.kv.delete(k).catch(quiet("packedDocs"));
+  }
+  /** Deletes the envelope and every part. */
+  async remove(id) {
+    await this.kv.delete(this.keys.doc(id));
+    for (const k of await this.kv.keys(this.keys.parts(id)).catch(quiet("packedDocs", [])))
+      await this.kv.delete(k).catch(quiet("packedDocs"));
+    this.known.delete(id);
+  }
+};
+
+// shared/store/commandQueue.ts
+var CommandQueue = class {
+  constructor(kv, prefix, label2) {
+    this.kv = kv;
+    this.prefix = prefix;
+    this.label = label2;
+  }
+  async put(owner, name, command) {
+    await this.kv.put(`${this.prefix(owner)}${name}`, command);
+  }
+  /** Commands waiting for `owner`, oldest first (by `at`, then key), and every key that may be removed. */
+  async peek(owner) {
+    const listed = (await this.kv.keys(this.prefix(owner))).sort();
+    const commands = [];
+    const keys = [];
+    for (const key of listed) {
+      let command;
+      try {
+        command = await this.kv.get(key);
+      } catch (e) {
+        noteQuiet(this.label, e);
+        continue;
+      }
+      keys.push(key);
+      if (command)
+        commands.push({ key, command });
+    }
+    commands.sort((a, b) => a.command.at - b.command.at || (a.key < b.key ? -1 : a.key > b.key ? 1 : 0));
+    return { commands, keys };
+  }
+  async ack(keys) {
+    for (const k of keys)
+      await this.kv.delete(k).catch(quiet(this.label));
+  }
+  /** Deletes every command queued for `owner`. */
+  async clear(owner, strict = false) {
+    const keys = strict ? await this.kv.keys(this.prefix(owner)) : await this.kv.keys(this.prefix(owner)).catch(quiet(this.label, []));
+    for (const k of keys) {
+      if (strict)
+        await this.kv.delete(k);
+      else
+        await this.kv.delete(k).catch(quiet(this.label));
+    }
+  }
+};
 
 // shared/run/migrate.ts
 var RUN_SCHEMA_VERSION = 2;
@@ -12806,10 +12915,11 @@ function prefsKey(user) {
 var _RunStore = class {
   constructor(kv) {
     this.prefsRead = /* @__PURE__ */ new Map();
-    /** Last stored generation of a split run, so the next save can delete its parts. */
-    this.runParts = /* @__PURE__ */ new Map();
     this.lineageWritten = /* @__PURE__ */ new Map();
     this.kv = kv;
+    this.runDocs = new PackedDocs(kv, { doc: (id) => `runs/doc/${id}`, parts: partPrefix }, "Run", "tracked");
+    this.archiveDocs = new PackedDocs(kv, { doc: (id) => `${ARCHIVE_DOC}${id}`, parts: archivePartPrefix }, "Archived run", "list");
+    this.commands = new CommandQueue(kv, (runId) => `cmd/${runId}/`, "store");
   }
   settings() {
     const now = Date.now();
@@ -12853,46 +12963,16 @@ var _RunStore = class {
     const raw = await this.readRunDoc(id);
     return raw && migrateRun(raw).doc;
   }
-  /** Reads `runs/doc/<id>`: plain JSON, or packed and possibly split (shared/run/runDoc.ts). */
-  async readRunDoc(id, again = true) {
-    const head = await this.kv.get(`runs/doc/${id}`);
-    if (!isPacked(head))
-      return head;
-    const rest = [];
-    if (head.parts > 1 && head.gen) {
-      for (let n4 = 1; n4 < head.parts; n4++) {
-        const part = await this.kv.get(partKey(id, head.gen, n4));
-        if (typeof part !== "string") {
-          if (again)
-            return this.readRunDoc(id, false);
-          throw new ApiError(500, `Run "${id}" is stored in parts and part ${n4} is missing.`);
-        }
-        rest.push(part);
-      }
-      this.runParts.set(id, { gen: head.gen, parts: head.parts });
-    } else
-      this.runParts.delete(id);
-    return unpackDoc(head, rest);
+  /** Reads `runs/doc/<id>`: plain JSON, or packed and possibly split (shared/run/runDoc.ts, shared/store/packedDocs.ts). */
+  readRunDoc(id) {
+    return this.runDocs.read(id);
   }
   /**
    * Writes `runs/doc/<id>`. A run too big for one value (Cribl's 100 KiB) is gzipped, and split
    * when still too big: new parts first, then the envelope, then the old generation's parts.
    */
-  async putRunDoc(run) {
-    const prev = this.runParts.get(run.id);
-    const gen = `${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`;
-    const { head, parts } = packDoc(run, gen);
-    for (const [i, part] of parts.entries())
-      await this.kv.put(partKey(run.id, gen, i + 1), part);
-    await this.kv.put(`runs/doc/${run.id}`, head);
-    if (parts.length)
-      this.runParts.set(run.id, { gen, parts: parts.length + 1 });
-    else
-      this.runParts.delete(run.id);
-    if (prev && prev.gen !== gen) {
-      for (let n4 = 1; n4 < prev.parts; n4++)
-        await this.kv.delete(partKey(run.id, prev.gen, n4)).catch(quiet("store"));
-    }
+  putRunDoc(run) {
+    return this.runDocs.write(run.id, run);
   }
   /**
    * Writes the run, its summary, and its active marker. The marker is only rewritten when it
@@ -13001,34 +13081,22 @@ var _RunStore = class {
     return { archived };
   }
   async removeRun(id) {
-    for (const c of await this.kv.keys(`cmd/${id}/`))
-      await this.kv.delete(c);
+    await this.commands.clear(id, true);
     for (const k of await this.kv.keys(`${ALERT_LEDGER_PREFIX}${id}/`).catch(quiet("store", [])))
       await this.kv.delete(k).catch(quiet("store"));
     await this.kv.delete(`${SAVE_ERROR_PREFIX}${id}`).catch(quiet("store"));
     await this.kv.delete(`active/backend/${id}`);
     await this.kv.delete(`active/browser/${id}`);
     await this.kv.delete(`runs/sum/${id}`);
-    await this.kv.delete(`runs/doc/${id}`);
-    for (const k of await this.kv.keys(partPrefix(id)).catch(quiet("store", [])))
-      await this.kv.delete(k).catch(quiet("store"));
-    this.runParts.delete(id);
+    await this.runDocs.remove(id);
     await this.kv.delete(`diag/${id}`);
   }
   // ---- Run archive (1.3.111, shared/run/archive.ts) ----
   /** Keeps a copy of the run: the whole document, packed as runs are, and a row for the list. */
   async archiveRun(run, p = {}) {
     const now = p.now ?? Date.now();
-    const gen = `${now.toString(36)}${Math.random().toString(36).slice(2, 6)}`;
-    const { head, parts } = packDoc(run, gen);
-    const old = await this.kv.keys(archivePartPrefix(run.id)).catch(quiet("store", []));
-    for (const [i, part] of parts.entries())
-      await this.kv.put(archivePartKey(run.id, gen, i + 1), part);
-    await this.kv.put(`${ARCHIVE_DOC}${run.id}`, head);
+    await this.archiveDocs.write(run.id, run, now);
     await this.kv.put(`${ARCHIVE_SUM}${run.id}`, archiveRow(summarize(run), { at: now, by: p.by, why: p.why ?? "deleted", chunks: run.chunks.length }));
-    for (const k of old)
-      if (!k.startsWith(`${archivePartPrefix(run.id)}${gen}/`))
-        await this.kv.delete(k).catch(quiet("store"));
   }
   /** The archive's rows, newest first. */
   async archived() {
@@ -13048,27 +13116,12 @@ var _RunStore = class {
   }
   /** An archived run's whole document. */
   async getArchived(id) {
-    const head = await this.kv.get(`${ARCHIVE_DOC}${id}`);
-    if (!head)
-      return void 0;
-    if (!isPacked(head))
-      return migrateRun(head).doc;
-    const rest = [];
-    if (head.parts > 1 && head.gen) {
-      for (let n4 = 1; n4 < head.parts; n4++) {
-        const part = await this.kv.get(archivePartKey(id, head.gen, n4));
-        if (typeof part !== "string")
-          throw new ApiError(500, `Archived run "${id}" is stored in parts and part ${n4} is missing.`);
-        rest.push(part);
-      }
-    }
-    return migrateRun(unpackDoc(head, rest)).doc;
+    const doc = await this.archiveDocs.read(id);
+    return doc ? migrateRun(doc).doc : void 0;
   }
   async deleteArchived(id) {
     await this.kv.delete(`${ARCHIVE_SUM}${id}`);
-    await this.kv.delete(`${ARCHIVE_DOC}${id}`);
-    for (const k of await this.kv.keys(archivePartPrefix(id)).catch(quiet("store", [])))
-      await this.kv.delete(k).catch(quiet("store"));
+    await this.archiveDocs.remove(id);
   }
   /** Drops archived runs past the limits (Settings > Run archive). Returns how many. */
   async pruneArchive(now = Date.now(), cfg) {
@@ -13110,7 +13163,7 @@ var _RunStore = class {
     await this.kv.delete(`jobs/${id}`);
   }
   async queueCommand(cmd) {
-    await this.kv.put(`cmd/${cmd.runId}/${cmd.id}`, cmd);
+    await this.commands.put(cmd.runId, cmd.id, cmd);
   }
   /**
    * Reads queued commands, oldest first, without removing them. Remove them with `ackCommands`
@@ -13118,21 +13171,8 @@ var _RunStore = class {
    * A command that could not be read stays queued for the next pass.
    */
   async peekCommands(runId) {
-    const keys = await this.kv.keys(`cmd/${runId}/`);
-    const read = [];
-    for (const k of keys) {
-      try {
-        const c = await this.kv.get(k);
-        if (c)
-          read.push({ c, k });
-        else
-          read.push({ c: void 0, k });
-      } catch (quietErr) {
-        noteQuiet("store", quietErr);
-      }
-    }
-    const ok = read.filter((r) => r.c);
-    return { commands: ok.map((r) => r.c).sort((a, b) => a.at - b.at), keys: read.map((r) => r.k) };
+    const { commands, keys } = await this.commands.peek(runId);
+    return { commands: commands.map((c) => c.command), keys };
   }
   /**
    * The alert ledger, kept apart from the run so it holds even when the run can't be saved:
@@ -13190,8 +13230,7 @@ var _RunStore = class {
     return { ok: true, notice: false, count: recent + 1 };
   }
   async ackCommands(keys) {
-    for (const k of keys)
-      await this.kv.delete(k).catch(quiet("store"));
+    await this.commands.ack(keys);
   }
   /** Reads and removes queued commands, oldest first. */
   async takeCommands(runId) {
@@ -15019,42 +15058,23 @@ var BENCH_SUM = "bench/sum/";
 var BENCH_ACTIVE = "bench/active/";
 var BENCH_CMD = "bench/cmd/";
 var partPrefix2 = (id) => `bench/part/${id}/`;
-var partKey2 = (id, gen, n4) => `${partPrefix2(id)}${gen}/${n4}`;
 var ACTIVE2 = /* @__PURE__ */ new Set(["copy", "wait", "verify", "search"]);
 var benchActive = (b) => ACTIVE2.has(b.phase);
 var BenchStore = class {
   constructor(kv) {
     this.kv = kv;
+    this.docs = new PackedDocs(kv, { doc: (id) => `${BENCH_DOC}${id}`, parts: partPrefix2 }, "Benchmark", "list");
+    this.commands = new CommandQueue(kv, (id) => `${BENCH_CMD}${id}/`, "benchStore");
   }
-  async get(id) {
-    const head = await this.kv.get(`${BENCH_DOC}${id}`);
-    if (!isPacked(head))
-      return head;
-    const rest = [];
-    if (head.parts > 1 && head.gen) {
-      for (let n4 = 1; n4 < head.parts; n4++) {
-        const part = await this.kv.get(partKey2(id, head.gen, n4));
-        if (typeof part !== "string")
-          throw new Error(`Benchmark "${id}" is stored in parts and part ${n4} is missing.`);
-        rest.push(part);
-      }
-    }
-    return unpackDoc(head, rest);
+  get(id) {
+    return this.docs.read(id);
   }
   /** Writes the document, its row and its active marker (marker first when it becomes active, deleted last). */
   async save(b) {
-    const gen = `${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`;
-    const { head, parts } = packDoc(b, gen);
-    const old = parts.length || isPacked(head) ? await this.kv.keys(partPrefix2(b.id)).catch(quiet("benchStore", [])) : [];
     if (benchActive(b))
       await this.kv.put(`${BENCH_ACTIVE}${b.id}`, b.updatedAt);
-    for (const [i, part] of parts.entries())
-      await this.kv.put(partKey2(b.id, gen, i + 1), part);
-    await this.kv.put(`${BENCH_DOC}${b.id}`, head);
+    await this.docs.write(b.id, b);
     await this.kv.put(`${BENCH_SUM}${b.id}`, benchSummary(b));
-    for (const k of old)
-      if (!k.startsWith(`${partPrefix2(b.id)}${gen}/`))
-        await this.kv.delete(k).catch(quiet("benchStore"));
     if (!benchActive(b))
       await this.kv.delete(`${BENCH_ACTIVE}${b.id}`).catch(quiet("benchStore"));
   }
@@ -15070,44 +15090,19 @@ var BenchStore = class {
   async delete(id) {
     await this.kv.delete(`${BENCH_ACTIVE}${id}`).catch(quiet("benchStore"));
     await this.kv.delete(`${BENCH_SUM}${id}`);
-    await this.kv.delete(`${BENCH_DOC}${id}`);
-    for (const k of await this.kv.keys(partPrefix2(id)).catch(quiet("benchStore", [])))
-      await this.kv.delete(k).catch(quiet("benchStore"));
-    for (const k of await this.kv.keys(`${BENCH_CMD}${id}/`).catch(quiet("benchStore", [])))
-      await this.kv.delete(k).catch(quiet("benchStore"));
+    await this.docs.remove(id);
+    await this.commands.clear(id);
   }
   async queueCommand(id, cmd) {
-    await this.kv.put(`${BENCH_CMD}${id}/${cmd.at}${Math.random().toString(36).slice(2, 5)}`, cmd);
+    await this.commands.put(id, `${cmd.at}${Math.random().toString(36).slice(2, 5)}`, cmd);
   }
-  /**
-   * Commands waiting for the benchmark, oldest first, with their keys (deleted once applied and saved).
-   * 1.3.145: a command that could not be read stays queued for the next pass (its key isn't returned,
-   * so it is never acknowledged unread); a key that reads as nothing is returned so it is removed.
-   */
+  /** Commands waiting for the benchmark, oldest first, with their keys (shared/store/commandQueue.ts: an unread one stays queued). */
   async peekCommands(id) {
-    const keys = (await this.kv.keys(`${BENCH_CMD}${id}/`)).sort();
-    const commands = [];
-    const kept = [];
-    const byKey = /* @__PURE__ */ new Map();
-    for (const k of keys) {
-      let c;
-      try {
-        c = await this.kv.get(k);
-      } catch (e) {
-        noteQuiet("benchStore", e);
-        continue;
-      }
-      kept.push(k);
-      if (c) {
-        commands.push(c);
-        byKey.set(k, c);
-      }
-    }
-    return { commands, keys: kept, byKey };
+    const { commands, keys } = await this.commands.peek(id);
+    return { commands: commands.map((c) => c.command), keys, byKey: new Map(commands.map((c) => [c.key, c.command])) };
   }
   async ackCommands(keys) {
-    for (const k of keys)
-      await this.kv.delete(k).catch(quiet("benchStore"));
+    await this.commands.ack(keys);
   }
 };
 
@@ -15355,48 +15350,15 @@ function parseObjects(rows, asked) {
   };
 }
 
-// shared/engine/benchmark.ts
-var VERIFY_SETTLE_MS = 10 * 6e4;
-var VERIFY_RETRY_MS = 6e4;
+// shared/bench/benchEdits.ts
 var CHECK_TIMEOUT_MS = 15 * 6e4;
 var LOG_MAX = 200;
-var SPINUP_MS = 1e4;
-var MAX_RESTARTS = 2;
-var OBJECTS_KEY = "__objects";
-function log2(b, at, level, message) {
+function benchLog(b, at, level, message) {
   b.log.push({ at, level, message });
   if (b.log.length > LOG_MAX)
     b.log.splice(0, b.log.length - LOG_MAX);
 }
-var spend = (d, n4) => d.canSpend?.(n4) ?? true;
-async function copyConfig(b, c, store) {
-  const s = b.spec;
-  const settings = await store.settings();
-  const spec = {
-    name: `Benchmark ${b.name}: ${copyLabel(c, !!s.source.array)}`,
-    query: copyQuery(s.source, c.shape),
-    earliest: s.earliest,
-    latest: s.latest,
-    delivery: c.dest === "lake" ? "export-lake" : "export-search",
-    dataset: c.datasetId,
-    createDataset: true,
-    retentionDays: s.retentionDays,
-    datasetSuffix: false,
-    chunk: copyChunk(s.latest - s.earliest),
-    concurrency: s.copyConcurrency ?? 2,
-    tee: false,
-    waitForEach: false,
-    ...s.timeZone ? { timeZone: s.timeZone } : {},
-    ...c.dest === "lake" ? { lakeFormat: s.lake?.format ?? "json", lakeVersion: s.lake?.searchVersion ?? "v2" } : { engine: s.lakehouse?.engineId }
-  };
-  const r = configFromSpec(spec, settings, { runId: c.runId, nowSec: Math.floor(Date.now() / 1e3) });
-  if (!r.config)
-    throw new Error(r.errors.join(" "));
-  const config = { ...r.config, benchId: b.id };
-  if (config.export && c.dest === "lake" && s.lake?.lakeId)
-    config.export = { ...config.export, lakeId: s.lake.lakeId };
-  return config;
-}
+var log2 = benchLog;
 function applyCommand2(b, cmd, now) {
   if (cmd.kind === "stop") {
     if (!benchActive(b))
@@ -15638,6 +15600,42 @@ function rerun(b, now, repeats, by) {
   b.nextAt = void 0;
   log2(b, now, "info", `Running the searches again${by ? ` (${by})` : ""}: ${spec.repeats} more ${spec.repeats === 1 ? "round" : "rounds"}.`);
 }
+
+// shared/engine/benchmark.ts
+var VERIFY_SETTLE_MS = 10 * 6e4;
+var VERIFY_RETRY_MS = 6e4;
+var SPINUP_MS = 1e4;
+var MAX_RESTARTS = 2;
+var OBJECTS_KEY = "__objects";
+var spend = (d, n4) => d.canSpend?.(n4) ?? true;
+async function copyConfig(b, c, store) {
+  const s = b.spec;
+  const settings = await store.settings();
+  const spec = {
+    name: `Benchmark ${b.name}: ${copyLabel(c, !!s.source.array)}`,
+    query: copyQuery(s.source, c.shape),
+    earliest: s.earliest,
+    latest: s.latest,
+    delivery: c.dest === "lake" ? "export-lake" : "export-search",
+    dataset: c.datasetId,
+    createDataset: true,
+    retentionDays: s.retentionDays,
+    datasetSuffix: false,
+    chunk: copyChunk(s.latest - s.earliest),
+    concurrency: s.copyConcurrency ?? 2,
+    tee: false,
+    waitForEach: false,
+    ...s.timeZone ? { timeZone: s.timeZone } : {},
+    ...c.dest === "lake" ? { lakeFormat: s.lake?.format ?? "json", lakeVersion: s.lake?.searchVersion ?? "v2" } : { engine: s.lakehouse?.engineId }
+  };
+  const r = configFromSpec(spec, settings, { runId: c.runId, nowSec: Math.floor(Date.now() / 1e3) });
+  if (!r.config)
+    throw new Error(r.errors.join(" "));
+  const config = { ...r.config, benchId: b.id };
+  if (config.export && c.dest === "lake" && s.lake?.lakeId)
+    config.export = { ...config.export, lakeId: s.lake.lakeId };
+  return config;
+}
 async function stepBenchmark(input, d) {
   const b = structuredClone(input);
   const now = d.now();
@@ -15666,7 +15664,7 @@ async function stepBenchmark(input, d) {
         break;
     }
   } catch (e) {
-    log2(b, now, "error", `Pass failed, trying again in a minute: ${errMsg(e)}`);
+    benchLog(b, now, "error", `Pass failed, trying again in a minute: ${errMsg(e)}`);
     b.nextAt = now + 6e4;
     changed = true;
   }
@@ -15684,7 +15682,7 @@ async function startCopies(b, d, now) {
     if (!existing) {
       const config = await copyConfig(b, c, d.store);
       await saveNewRun({ api: d.api, store: d.store, now: d.now, user: b.createdBy }, config, "backend", c.runId);
-      log2(b, now, "info", `Started the copy into ${c.datasetId} (run ${c.runId}).`);
+      benchLog(b, now, "info", `Started the copy into ${c.datasetId} (run ${c.runId}).`);
     }
     c.status = "running";
   }
@@ -15718,7 +15716,7 @@ async function waitCopies(b, d, now) {
       c.events = sum.events;
       if (run.startedAt && run.finishedAt)
         c.copyMs = run.finishedAt - run.startedAt;
-      log2(b, now, "info", `Copy into ${c.datasetId} finished: ${sum.events?.toLocaleString("en-US") ?? "an unknown number of"} events.`);
+      benchLog(b, now, "info", `Copy into ${c.datasetId} finished: ${sum.events?.toLocaleString("en-US") ?? "an unknown number of"} events.`);
       changed = true;
     } else {
       if (c.status !== "failed") {
@@ -15732,7 +15730,7 @@ async function waitCopies(b, d, now) {
     const hold2 = `Waiting: ${failed.join("; ")}. Open the copy run and re-run what failed, or choose Search anyway to leave it out.`;
     if (b.hold !== hold2) {
       b.hold = hold2;
-      log2(b, now, "warn", hold2);
+      benchLog(b, now, "warn", hold2);
       changed = true;
     }
     return changed;
@@ -15741,7 +15739,7 @@ async function waitCopies(b, d, now) {
     for (const c of b.copies)
       if (c.status !== "completed" && !c.skipped) {
         c.skipped = true;
-        log2(b, now, "warn", `Left out ${c.datasetId}: its copy didn't finish.`);
+        benchLog(b, now, "warn", `Left out ${c.datasetId}: its copy didn't finish.`);
       }
   }
   if (b.copies.every((c) => c.status === "completed" || c.skipped)) {
@@ -15750,7 +15748,7 @@ async function waitCopies(b, d, now) {
     b.verifyStartedAt = now;
     if (!b.adding?.length)
       b.checks = [];
-    log2(b, now, "info", b.copies.length ? "Every copy finished. Checking that each holds what the source holds." : "No copies to make. Counting the events in each dataset's window.");
+    benchLog(b, now, "info", b.copies.length ? "Every copy finished. Checking that each holds what the source holds." : "No copies to make. Counting the events in each dataset's window.");
     changed = true;
   }
   return changed;
@@ -15830,7 +15828,7 @@ async function verify(b, d, now) {
   if (!graded.ok && !b.searchAnyway) {
     const settling = graded.problems.length > (graded.empty?.length ?? 0);
     if (settling && b.copies.length && !b.checks.some((c) => c.error === COUNT_UNFINISHED) && now - (b.verifyStartedAt ?? now) < VERIFY_SETTLE_MS) {
-      log2(b, now, "info", `Counts don't match yet (${graded.problems.join(" ")}). Counting again in a minute: a copy can take a few minutes to settle.`);
+      benchLog(b, now, "info", `Counts don't match yet (${graded.problems.join(" ")}). Counting again in a minute: a copy can take a few minutes to settle.`);
       b.checks = [];
       b.nextAt = now + VERIFY_RETRY_MS;
       return true;
@@ -15839,15 +15837,15 @@ async function verify(b, d, now) {
     const hold2 = ranOut ? `A count ran out of time (${Math.round(checkTimeoutMs(b) / 6e4)} minutes): ${graded.problems.join(" ")} Count again with a longer timeout, or choose Search anyway.` : settling && b.copies.length ? `The copies don't hold what the source holds: ${graded.problems.join(" ")} Check the copy runs, or choose Search anyway.` : (graded.empty?.length ?? 0) >= graded.problems.length ? `Not every dataset has data to search: ${graded.problems.join(" ")} Pick another window or dataset, or choose Search anyway.` : `Not every dataset could be counted: ${graded.problems.join(" ")} Choose Search anyway, or Stop and try another window.`;
     if (b.hold !== hold2) {
       b.hold = hold2;
-      log2(b, now, "warn", hold2);
+      benchLog(b, now, "warn", hold2);
       return true;
     }
     return false;
   }
   if (!graded.ok)
-    log2(b, now, "warn", `Searching anyway: ${graded.problems.join(" ")}`);
+    benchLog(b, now, "warn", `Searching anyway: ${graded.problems.join(" ")}`);
   else
-    log2(b, now, "info", b.copies.length ? "Every copy holds what the source holds. Starting the searches." : "Counted. Starting the searches, one at a time.");
+    benchLog(b, now, "info", b.copies.length ? "Every copy holds what the source holds. Starting the searches." : "Counted. Starting the searches, one at a time.");
   await readEnv(b, d);
   b.hold = void 0;
   b.phase = "search";
@@ -15881,7 +15879,7 @@ async function search2(b, d, now) {
       if (st?.provisioning) {
         if (!cur.spinning) {
           cur.spinning = true;
-          log2(b, now, "info", `${cur.test} on ${cur.target}: compute is spinning up. The search is started again once it has, so spin-up isn't timed.`);
+          benchLog(b, now, "info", `${cur.test} on ${cur.target}: compute is spinning up. The search is started again once it has, so spin-up isn't timed.`);
           return true;
         }
         if (now - (cur.submittedAt ?? now) <= timeoutMs + PROVISIONING_GRACE_MS)
@@ -15897,7 +15895,7 @@ async function search2(b, d, now) {
       cur.status = "timeout";
       cur.canceled = true;
       cur.error = `Did not finish in ${b.spec.timeoutMinutes} minutes (canceled).`;
-      log2(b, now, "warn", `${cur.test} on ${cur.target}: timed out.`);
+      benchLog(b, now, "warn", `${cur.test} on ${cur.target}: timed out.`);
       return true;
     }
     const job = await d.api.getJob(cur.jobId).catch(quiet("engine/benchmark"));
@@ -15925,7 +15923,7 @@ async function search2(b, d, now) {
         cur.canceled = true;
       cur.error = await d.api.jobFailureReason(cur.jobId).catch(quiet("engine/benchmark")) ?? `The search ${status}.`;
       cur.runMs = void 0;
-      log2(b, now, "warn", `${cur.test} on ${cur.target}: ${cur.error}`);
+      benchLog(b, now, "warn", `${cur.test} on ${cur.target}: ${cur.error}`);
       return true;
     }
     const stats = await d.api.readStats(cur.jobId).catch(() => ({}));
@@ -15945,7 +15943,7 @@ async function search2(b, d, now) {
   if (!next) {
     b.phase = "done";
     b.finishedAt = now;
-    log2(b, now, "info", `Done: ${b.execs.filter((e) => e.status === "done").length} searches timed, ${b.execs.filter((e) => e.status !== "done").length} failed.`);
+    benchLog(b, now, "info", `Done: ${b.execs.filter((e) => e.status === "done").length} searches timed, ${b.execs.filter((e) => e.status !== "done").length} failed.`);
     return true;
   }
   if (!spend(d, 3))
@@ -15968,14 +15966,14 @@ async function search2(b, d, now) {
   } catch (e) {
     next.status = "failed";
     next.error = `Cribl refused the search: ${errMsg(e)}`;
-    log2(b, now, "warn", `${next.test} on ${next.target}: ${next.error}`);
+    benchLog(b, now, "warn", `${next.test} on ${next.target}: ${next.error}`);
   }
   return true;
 }
 function restart(b, e, now, why) {
   e.spinupMs = (e.spinupMs ?? 0) + Math.max(0, (e.startedAt ?? now) - (e.createdAt ?? e.submittedAt ?? now));
   e.restarts = (e.restarts ?? 0) + 1;
-  log2(b, now, "info", `${e.test} on ${e.target}: stopped and started again (${why}); spin-up isn't counted.`);
+  benchLog(b, now, "info", `${e.test} on ${e.target}: stopped and started again (${why}); spin-up isn't counted.`);
   for (const k of ["jobId", "submittedAt", "createdAt", "startedAt", "completedAt", "totalMs", "waitMs", "runMs", "spinning"])
     delete e[k];
   e.status = "pending";
