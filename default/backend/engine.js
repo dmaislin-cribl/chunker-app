@@ -44,25 +44,25 @@ function text(e) {
   })();
   return (m ?? String(e)).slice(0, MESSAGE_CHARS);
 }
-function noteQuiet(label2, e, now = Date.now()) {
+function noteQuiet(label3, e, now = Date.now()) {
   if (expected(e))
     return;
-  const f = failures.get(label2);
+  const f = failures.get(label3);
   if (f) {
     f.count += 1;
     f.lastAt = now;
     f.last = text(e);
-    failures.delete(label2);
-    failures.set(label2, f);
+    failures.delete(label3);
+    failures.set(label3, f);
     return;
   }
-  failures.set(label2, { label: label2, count: 1, firstAt: now, lastAt: now, last: text(e) });
+  failures.set(label3, { label: label3, count: 1, firstAt: now, lastAt: now, last: text(e) });
   while (failures.size > QUIET_MAX_LABELS)
     failures.delete(failures.keys().next().value);
 }
-function quiet(label2, fallback) {
+function quiet(label3, fallback) {
   return (e) => {
-    noteQuiet(label2, e);
+    noteQuiet(label3, e);
     return fallback;
   };
 }
@@ -85,16 +85,16 @@ function alertGroup(cfg) {
 function floodText(max2) {
   return `the workspace's alert limit (${max2 ? `${max2} ` : ""}alerts and System Messages from Chunker in any hour, all runs together; Settings > Alert flood guard) was reached`;
 }
-function floodNotice(max2, at) {
+function floodNotice(max2, at2) {
   return {
-    id: `chunker_alertflood_${Math.floor(at / ALERT_FLOOD_WINDOW_MS)}`,
+    id: `chunker_alertflood_${Math.floor(at2 / ALERT_FLOOD_WINDOW_MS)}`,
     severity: "warn",
-    time: at,
+    time: at2,
     title: "Chunker is holding back alerts",
     text: `Chunker sent ${max2} alerts and System Messages in the last hour, its limit for the whole workspace, so it holds back the rest until the hour has passed. Each run's log says what it held back; runs carry on. Change the limit in Chunker's Settings > Alert flood guard.`
   };
 }
-async function passFloodGate(store, post, at) {
+async function passFloodGate(store, post, at2) {
   let max2 = ALERT_FLOOD_DEFAULT;
   try {
     max2 = alertFloodLimit(await store.settings());
@@ -103,13 +103,13 @@ async function passFloodGate(store, post, at) {
   }
   let r;
   try {
-    r = await store.claimFlood(at, max2, ALERT_FLOOD_WINDOW_MS);
+    r = await store.claimFlood(at2, max2, ALERT_FLOOD_WINDOW_MS);
   } catch (quietErr) {
     noteQuiet("flood", quietErr);
     return false;
   }
   if (!r.ok && r.notice && post)
-    await post(floodNotice(max2, at)).catch(quiet("flood"));
+    await post(floodNotice(max2, at2)).catch(quiet("flood"));
   return r.ok;
 }
 
@@ -247,10 +247,10 @@ var DATASET_VIEW_TYPE = "dataset_view";
 var LAKEHOUSE_TYPES = /^(cribl_search|cribl_local)$/i;
 var MIGRATABLE_TYPES = /^(cribl_lake|s3|aws_s3|s3_.*|cribl_lake_.*)$/i;
 var CallBudget = class {
-  constructor(limit, opts = {}) {
+  constructor(limit, opts2 = {}) {
     this.used = 0;
     this.limit = limit;
-    this.hard = !!opts.hard;
+    this.hard = !!opts2.hard;
   }
   get remaining() {
     return this.limit - this.used;
@@ -284,8 +284,8 @@ function retryAfterMs(v, now = Date.now()) {
   const secs = Number(v);
   if (Number.isFinite(secs))
     return Math.max(0, secs * 1e3);
-  const at = Date.parse(v);
-  return Number.isFinite(at) ? Math.max(0, at - now) : void 0;
+  const at2 = Date.parse(v);
+  return Number.isFinite(at2) ? Math.max(0, at2 - now) : void 0;
 }
 function parseResults(text2) {
   const rows = [];
@@ -587,25 +587,25 @@ function resolveCapacity(p) {
     const overall = resolveLimit(overallV, base);
     const perUserV = limitOf(g, "maxConcurrentAdhocSearchesPerUser");
     const perUser = resolveLimit(perUserV, countOf(overallV) ?? (dynamic ? sys : cpus));
-    const show = (v, n4) => pctOf(v) ? `${v} = ${n4}` : `${n4}`;
+    const show2 = (v, n4) => pctOf(v) ? `${v} = ${n4}` : `${n4}`;
     return [
-      ...overall !== void 0 ? [{ n: overall, why: `Usage Group ${g.id}: Overall limit ${show(overallV, overall)}` }] : [],
-      ...perUser !== void 0 ? [{ n: perUser, why: `Usage Group ${g.id}: ad hoc searches per user ${show(perUserV, perUser)}` }] : []
+      ...overall !== void 0 ? [{ n: overall, why: `Usage Group ${g.id}: Overall limit ${show2(overallV, overall)}` }] : [],
+      ...perUser !== void 0 ? [{ n: perUser, why: `Usage Group ${g.id}: ad hoc searches per user ${show2(perUserV, perUser)}` }] : []
     ];
   };
   const mine = groupFor(groups, p.memberIds);
   const group = mine && mine.id !== SYSTEM_GROUP ? mine : void 0;
   const sysPerUser = (s) => caps(system ? { ...system, rules: { maxConcurrentAdhocSearchesPerUser: system.rules?.maxConcurrentAdhocSearchesPerUser } } : void 0, s);
-  const at = (s) => [
+  const at2 = (s) => [
     ...s !== void 0 ? [{ n: s, why: setBy }] : [],
     ...caps(group, s),
     ...sysPerUser(s)
   ];
-  const nowCaps = at(sysNow);
+  const nowCaps = at2(sysNow);
   if (!nowCaps.length)
     return void 0;
   const tight = nowCaps.reduce((a, b) => b.n < a.n ? b : a);
-  const maxCaps = at(sysMax);
+  const maxCaps = at2(sysMax);
   const ceiling = Math.max(tight.n, maxCaps.length ? Math.min(...maxCaps.map((c) => c.n)) : tight.n);
   const running = p.running;
   return {
@@ -671,10 +671,10 @@ function timeStage(expr, unit) {
   return `extend _vt=${scaled} | where isnull(_vt) or _vt < todouble(latestTime()) | extend _time=iff(_vt > 0, _vt, _time)`;
 }
 var away = (fields) => `project-away ${[.../* @__PURE__ */ new Set(["_vt", ...ARGS, ...fields])].join(", ")}`;
-function normalizeUrl(input, opts) {
+function normalizeUrl(input, opts2) {
   let t = input.trim();
   if (!t)
-    return { error: `Enter the address, for example ${opts.example}.` };
+    return { error: `Enter the address, for example ${opts2.example}.` };
   if (/^http:\/\//i.test(t))
     return { error: "Use https: Cribl Cloud calls the API over the internet." };
   if (!/^https:\/\//i.test(t))
@@ -683,20 +683,20 @@ function normalizeUrl(input, opts) {
   try {
     u = new URL(t);
   } catch {
-    return { error: `That isn't an address. Enter it like ${opts.example}.` };
+    return { error: `That isn't an address. Enter it like ${opts2.example}.` };
   }
   if (!u.hostname.includes("."))
-    return { error: `Enter the full host name, for example ${opts.example}.` };
-  const port = u.port || opts.defaultPort;
-  const path = opts.keepPath ? u.pathname.replace(/\/+$/, "") : "";
+    return { error: `Enter the full host name, for example ${opts2.example}.` };
+  const port = u.port || opts2.defaultPort;
+  const path = opts2.keepPath ? u.pathname.replace(/\/+$/, "") : "";
   return { host: `https://${u.hostname}${port ? `:${port}` : ""}${path}` };
 }
 var required = (what) => (v) => v.trim() ? void 0 : `Enter ${what}.`;
 var ident = (what) => (v) => /^[A-Za-z_][\w.`]*$/.test(v.trim()) ? void 0 : `${what} must be a column name (letters, digits, _ and dots).`;
-var bearer = (label2, help) => ({
+var bearer = (label3, help) => ({
   id: "bearer",
-  label: label2,
-  fields: [{ key: "token", label: label2, secret: true, help, check: required("the token") }],
+  label: label3,
+  fields: [{ key: "token", label: label3, secret: true, help, check: required("the token") }],
   headers: (v) => [{ name: "Authorization", value: `Bearer ${v.token.trim()}` }]
 });
 function base64(s) {
@@ -713,10 +713,10 @@ var basic = (userLabel = "User", passLabel = "Password", help) => ({
 });
 var NONE = { id: "none", label: "No sign-in", fields: [] };
 var EXABEAM_REGIONS = ["us-west", "us-east", "ca", "eu", "ch", "uk", "sg", "jp", "au"].map((r) => ({ id: r, label: `api.${r}.exabeam.cloud` }));
-var exabeamSearch = (id, signal, label2, path, timeField, note2, example) => ({
+var exabeamSearch = (id, signal, label3, path, timeField, note2, example) => ({
   id,
   signal,
-  label: label2,
+  label: label3,
   method: "POST_BODY",
   path,
   body: 'JSON.stringify({filter: `${query}`, fields: ["*"], startTime: `${startTime}`, endTime: `${endTime}`, limit: 3000})',
@@ -760,12 +760,12 @@ var EXABEAM = {
   }]
 };
 var DD_SITES = ["datadoghq.com", "us3.datadoghq.com", "us5.datadoghq.com", "datadoghq.eu", "ap1.datadoghq.com", "ap2.datadoghq.com", "ddog-gov.com"].map((s) => ({ id: s, label: s }));
-var ddSearch = (id, signal, label2, path, limit, wrapData, timeField, example) => {
+var ddSearch = (id, signal, label3, path, limit, wrapData, timeField, example) => {
   const inner = `filter: {query: \`\${query}\`, from: \`\${startTime}\`, to: \`\${endTime}\`}, page: {limit: ${limit}}, sort: "timestamp"`;
   return {
     id,
     signal,
-    label: label2,
+    label: label3,
     method: "POST_BODY",
     path,
     body: wrapData ? `JSON.stringify({data: {type: "search_request", attributes: {${inner}}}})` : `JSON.stringify({${inner}})`,
@@ -968,10 +968,10 @@ var DATABRICKS = {
   }]
 };
 var xsiamFilter = (field) => `filters: [{field: "${field}", operator: "gte", value: Number(\`\${startTime}\`)}, {field: "${field}", operator: "lte", value: Number(\`\${endTime}\`)}]`;
-var xsiamList = (id, signal, label2, path, field, dataField, timeField) => ({
+var xsiamList = (id, signal, label3, path, field, dataField, timeField) => ({
   id,
   signal,
-  label: label2,
+  label: label3,
   method: "POST_BODY",
   path,
   body: `JSON.stringify({request_data: {${xsiamFilter(field)}, search_from: 0, search_to: 100, sort: {field: "${field}", keyword: "asc"}}})`,
@@ -1510,7 +1510,7 @@ function readStatus(rows) {
   return void 0;
 }
 var isTrue = (v) => v === true || v === 1 || v === "1" || String(v).toLowerCase() === "true";
-function splunkProblems(s, opts = {}) {
+function splunkProblems(s, opts2 = {}) {
   const out = [];
   if (isXsiam(s)) {
     if (!s.spl.trim())
@@ -1530,7 +1530,7 @@ function splunkProblems(s, opts = {}) {
   if (s.mode === "paged" && s.dataset) {
     if (!s.resultsDataset)
       out.push("Migrate from Splunk: choose the dataset that reads the job's results.");
-    if (opts.verifyCounts && !s.statusDataset)
+    if (opts2.verifyCounts && !s.statusDataset)
       out.push("Migrate from Splunk: Verify counts needs the status dataset (it reads Splunk's resultCount).");
     if (s.pageSize !== void 0 && (s.pageSize < 1 || s.pageSize > SPLUNK_PAGE_MAX))
       out.push(`Migrate from Splunk: page size must be 1 to ${numText(SPLUNK_PAGE_MAX)}.`);
@@ -2152,6 +2152,7 @@ function readProvider(raw) {
 }
 
 // shared/stream/breakers.ts
+var DEFAULT_MAX_EVENT_BYTES = 51200;
 var RECORD_MAX_EVENT_BYTES = 134217728;
 var str = (v) => typeof v === "string" && v ? v : void 0;
 function parseRulesets(items) {
@@ -2199,13 +2200,15 @@ function appRulesetId(spec) {
     return "chunker_lines_large";
   return `chunker_json_array_${slug(spec.arrayField)}${spec.timeField ? `_${slug(spec.timeField)}` : ""}`;
 }
-function buildAppRuleset(spec) {
+var madeFor = (f = "stream") => f === "search" ? "Made by the Chunker app for Search datasets" : "Made by the Chunker app for Stream Replay";
+function buildAppRuleset(spec, opts2 = {}) {
+  const made = madeFor(opts2.for);
   if (spec.copyOf) {
     const c = spec.copyOf;
     return {
       id: appRulesetId(spec),
       lib: "custom",
-      description: `Made by the Chunker app for Stream Replay: a copy of ${c.from} with every rule's Max event bytes at ${numText(RECORD_MAX_EVENT_BYTES)}${c.opened?.length ? ` and ${c.opened.join(", ")} applying to every file` : ""}.`,
+      description: `${made}: a copy of ${c.from} with every rule's Max event bytes at ${numText(RECORD_MAX_EVENT_BYTES)}${c.opened?.length ? ` and ${c.opened.join(", ")} applying to every file` : ""}.`,
       tags: "chunker",
       // Cribl's own rules may leave `type` out (regex is the default), but Stream requires it on a custom ruleset (live, 2026-12-21).
       rules: c.rules.map((r) => ({ ...r, type: typeof r.type === "string" && r.type ? r.type : "regex", maxEventBytes: RECORD_MAX_EVENT_BYTES, ...c.opened?.includes(String(r.name)) ? { condition: "true" } : {} }))
@@ -2215,7 +2218,7 @@ function buildAppRuleset(spec) {
     return {
       id: appRulesetId(spec),
       lib: "custom",
-      description: `Made by the Chunker app for Stream Replay: one event per line, up to ${numText(RECORD_MAX_EVENT_BYTES)} bytes each.`,
+      description: `${made}: one event per line, up to ${numText(RECORD_MAX_EVENT_BYTES)} bytes each.`,
       tags: "chunker",
       rules: [{
         name: "Large lines",
@@ -2233,7 +2236,7 @@ function buildAppRuleset(spec) {
   return {
     id: appRulesetId(spec),
     lib: "custom",
-    description: `Made by the Chunker app for Stream Replay: one event per item of ${spec.arrayField}.`,
+    description: `${made}: one event per item of ${spec.arrayField}.`,
     tags: "chunker",
     rules: [{
       name: `JSON Array ${spec.arrayField}`,
@@ -2282,6 +2285,26 @@ function rulesetWhat(spec) {
     return `a copy of ${spec.copyOf.from} (${spec.copyOf.rules.length} rule${spec.copyOf.rules.length === 1 ? "" : "s"}) with every rule's Max event bytes at ${max2}${spec.copyOf.opened?.length ? `, and ${spec.copyOf.opened.join(", ")} applying to every file` : ""}`;
   return spec.lines ? `one event per line, up to ${max2} bytes each` : `one event per item of ${spec.arrayField}${spec.timeField ? `, with each event's time from ${spec.timeField}` : ""}, up to ${max2} bytes each`;
 }
+function conditionMisses(cond, where) {
+  const m = (cond ?? "").match(/^\/(.+)\/[a-z]*\.test\(\s*source\s*\)$/);
+  if (!m || where === void 0)
+    return false;
+  try {
+    return !new RegExp(m[1]).test(where);
+  } catch {
+    return false;
+  }
+}
+function copyRuleset(r, opts2 = {}) {
+  const raw = r.raw ?? r.rules.map((x) => ({ ...x }));
+  const opened = r.rules.filter((x) => !x.disabled && (opts2.rule ? opts2.rule(x) : true) && conditionMisses(x.condition, opts2.where)).map((x) => x.name);
+  const small = r.rules.filter((x) => !x.disabled && (x.maxEventBytes ?? DEFAULT_MAX_EVENT_BYTES) < RECORD_MAX_EVENT_BYTES);
+  const changes = [
+    ...small.length ? [`raised Max event bytes from ${[...new Set(small.map((x) => numText(x.maxEventBytes ?? DEFAULT_MAX_EVENT_BYTES)))].join(" / ")} to ${numText(RECORD_MAX_EVENT_BYTES)} on ${small.length === r.rules.length ? "every rule" : small.map((x) => x.name).join(", ")}`] : [],
+    ...opened.length ? [`made ${opened.join(", ")} apply to every file (${opened.length === 1 ? "its condition doesn't" : "their conditions don't"} match ${opts2.where})`] : []
+  ];
+  return { spec: { arrayField: "", copyOf: { from: r.id, rules: raw, ...opened.length ? { opened } : {} } }, changes };
+}
 
 // shared/stream/collectSetup.ts
 var TOKEN = /\$\{/;
@@ -2317,7 +2340,7 @@ function s3Providers(providers, datasets) {
 }
 function searchS3Source(dataset, provider) {
   const notes = [];
-  const locations = [];
+  const locations2 = [];
   const add = (bucket, path, region, scheme, filters) => {
     if (typeof bucket !== "string" || !bucket)
       return;
@@ -2333,8 +2356,8 @@ function searchS3Source(dataset, provider) {
       notes.push(`Cribl Search reads only the files matching ${narrow.join(", ")} under s3://${loc.bucket}${loc.path}; the Collector reads every file under its path, so narrow the path if other files sit there.`);
     if (splunk)
       notes.push(`${loc.bucket} is partitioned as Splunk DDSS (Splunk journal files). Cribl Search reads them with its Splunk journal datatype; check that the Stream Collector's Event Breakers can read them with Check access and a short run first.`);
-    if (!locations.some((l) => l.bucket === loc.bucket && l.path === loc.path))
-      locations.push(loc);
+    if (!locations2.some((l) => l.bucket === loc.bucket && l.path === loc.path))
+      locations2.push(loc);
   };
   const paths = Array.isArray(dataset.paths) ? dataset.paths : [];
   for (const p of paths)
@@ -2352,7 +2375,7 @@ function searchS3Source(dataset, provider) {
   const rulesets = Array.isArray(dataset.breakerRulesets) ? dataset.breakerRulesets.filter((r) => typeof r === "string") : [];
   if (types.length)
     notes.push(`Search's Datatypes (${types.join(", ")}) don't carry over: the Collector breaks events with Stream's Event Breakers (Cribl's defaults handle JSON, CSV and most logs). Check a short run's events before a long one.`);
-  return { datasetId: String(dataset.id ?? ""), provider: typeof dataset.provider === "string" ? dataset.provider : void 0, locations, auth, rulesets: types.length ? [] : rulesets, types, notes };
+  return { datasetId: String(dataset.id ?? ""), provider: typeof dataset.provider === "string" ? dataset.provider : void 0, locations: locations2, auth, rulesets: types.length ? [] : rulesets, types, notes };
 }
 function identityFromEnv(env) {
   if (!env)
@@ -2984,30 +3007,30 @@ var CriblBase = class {
    * Cribl's reason when the job failed or was canceled, and `timeoutMessage` after `timeoutMs`.
    * The job is left running on timeout; callers decide whether to cancel it.
    */
-  async waitForJob(id, opts = {}) {
-    const { timeoutMs = 9e4, pollMs = 1e3, isCurrent = () => true } = opts;
+  async waitForJob(id, opts2 = {}) {
+    const { timeoutMs = 9e4, pollMs = 1e3, isCurrent = () => true } = opts2;
     const t0 = Date.now();
     let provisioned = 0;
     let last = t0;
     let shown;
-    const show = (p) => {
+    const show2 = (p) => {
       if (p === shown)
         return;
       shown = p;
-      opts.onProvisioning?.(p);
+      opts2.onProvisioning?.(p);
       this.onProvisioning?.(id, p);
     };
     try {
       for (let first = true; ; first = false) {
-        if (!first || opts.firstPollDelay) {
+        if (!first || opts2.firstPollDelay) {
           await new Promise((r) => {
             const t = setTimeout(done, pollMs);
             function done() {
               clearTimeout(t);
-              opts.signal?.removeEventListener("abort", done);
+              opts2.signal?.removeEventListener("abort", done);
               r();
             }
-            opts.signal?.addEventListener("abort", done, { once: true });
+            opts2.signal?.addEventListener("abort", done, { once: true });
           });
         }
         if (!isCurrent())
@@ -3017,7 +3040,7 @@ var CriblBase = class {
         if (provisioning)
           provisioned += now - last;
         last = now;
-        show(provisioning);
+        show2(provisioning);
         if (isTerminalJobStatus(st)) {
           if (st !== "completed") {
             const f = await this.jobFailure(id);
@@ -3027,10 +3050,10 @@ var CriblBase = class {
           return true;
         }
         if (now - t0 - Math.min(provisioned, PROVISIONING_GRACE_MS) > timeoutMs)
-          throw new Error(opts.timeoutMessage ?? `The search took longer than ${Math.round(timeoutMs / 1e3)} seconds.`);
+          throw new Error(opts2.timeoutMessage ?? `The search took longer than ${Math.round(timeoutMs / 1e3)} seconds.`);
       }
     } finally {
-      show(void 0);
+      show2(void 0);
     }
   }
   /**
@@ -3085,9 +3108,9 @@ var CriblBase = class {
     return { stored: r.stored ?? r.total, matched: r.matched, limited: r.limited };
   }
   /** Search job history visible to the caller, newest first. */
-  async listJobs(opts = {}) {
-    const q2 = new URLSearchParams({ output: "short", sortExp: "timeCreated", sortDir: "desc", limit: String(opts.limit ?? 50), offset: String(opts.offset ?? 0) });
-    for (const id of opts.ids ?? [])
+  async listJobs(opts2 = {}) {
+    const q2 = new URLSearchParams({ output: "short", sortExp: "timeCreated", sortDir: "desc", limit: String(opts2.limit ?? 50), offset: String(opts2.offset ?? 0) });
+    for (const id of opts2.ids ?? [])
       q2.append("id", id);
     const res = await this.call(this.jobs(`?${q2}`));
     if (!res.ok)
@@ -3447,7 +3470,7 @@ var CriblCollect = class extends CriblGroups {
    * it early and keep what came so far. Cribl reports a refused capture as an error line, which throws
    * here rather than reading as "no events". Read-only toward Stream.
    */
-  async captureEvents(group, opts) {
+  async captureEvents(group, opts2) {
     const out = [];
     const take = (line2) => {
       if (!line2.trim())
@@ -3467,9 +3490,9 @@ var CriblCollect = class extends CriblGroups {
     };
     let res;
     try {
-      res = await this.call(this.gp(group, "/system/capture"), { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ filter: opts.filter, level: opts.level ?? 0, duration: opts.duration, maxEvents: opts.maxEvents, workerThreshold: 0 }), ...opts.signal ? { signal: opts.signal } : {} });
+      res = await this.call(this.gp(group, "/system/capture"), { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ filter: opts2.filter, level: opts2.level ?? 0, duration: opts2.duration, maxEvents: opts2.maxEvents, workerThreshold: 0 }), ...opts2.signal ? { signal: opts2.signal } : {} });
     } catch (e) {
-      if (opts.signal?.aborted)
+      if (opts2.signal?.aborted)
         return out;
       throw e;
     }
@@ -3495,7 +3518,7 @@ var CriblCollect = class extends CriblGroups {
       }
       take(rest + dec.decode());
     } catch (e) {
-      if (!opts.signal?.aborted)
+      if (!opts2.signal?.aborted)
         throw e;
     }
     return out;
@@ -3524,21 +3547,21 @@ var CriblCollect = class extends CriblGroups {
    * without an id (an ad-hoc job, as Check access does). Nothing is saved, committed or deployed.
    * `onLog` gets each step as it happens (the panel's Debug log); the same lines are returned.
    */
-  async sampleCollect(group, job, earliest, latest, opts = {}) {
-    const maxEvents = opts.maxEvents ?? SAMPLE_EVENTS;
-    const duration = opts.duration ?? SAMPLE_SECONDS;
-    const now = opts.now ?? Date.now;
-    const sleep2 = opts.sleep ?? ((ms2) => new Promise((r) => setTimeout(r, ms2)));
+  async sampleCollect(group, job, earliest, latest, opts2 = {}) {
+    const maxEvents = opts2.maxEvents ?? SAMPLE_EVENTS;
+    const duration = opts2.duration ?? SAMPLE_SECONDS;
+    const now = opts2.now ?? Date.now;
+    const sleep2 = opts2.sleep ?? ((ms2) => new Promise((r) => setTimeout(r, ms2)));
     const t0 = now();
     const log3 = [];
     const note2 = (step, text2, level = "info") => {
       const l = { ms: now() - t0, step, text: text2, level };
       log3.push(l);
-      opts.onLog?.(l);
+      opts2.onLog?.(l);
     };
     const body = runBody(job, {}, earliest, latest, "preview");
     body.run.capture = { duration, maxEvents, level: 0 };
-    if (!opts.saved)
+    if (!opts2.saved)
       delete body.id;
     if (needsLakeRuleset(job))
       note2("job", `The Lake Collector names no ruleset, so this run uses ${LAKE_RULESET} (Cribl's own NDJSON), which reads each event's _raw and _time.`);
@@ -3561,7 +3584,7 @@ var CriblCollect = class extends CriblGroups {
         capturing = false;
       });
       cap.catch(quiet("api/stream"));
-      await sleep2(opts.resumeAfterMs ?? 1e3);
+      await sleep2(opts2.resumeAfterMs ?? 1e3);
       try {
         note2("resume", `POST /m/${group}/jobs/${jobId}/resume: HTTP ${await this.resumeCollectJob(group, jobId)}`);
       } catch (e) {
@@ -3570,7 +3593,7 @@ var CriblCollect = class extends CriblGroups {
       const watch = (async () => {
         let last = "";
         while (capturing) {
-          await sleep2(opts.pollMs ?? 2e3);
+          await sleep2(opts2.pollMs ?? 2e3);
           if (!capturing)
             break;
           try {
@@ -3652,14 +3675,14 @@ var CriblCollect = class extends CriblGroups {
    * (`<ts>.<n>.adhoc.<ts>_<rand>`) and refuses an unsaved id with 404 "Failed to find saved job".
    * Polls up to `waitMs`. Read-only toward Stream's config.
    */
-  async checkCollectorAccess(group, job, earliest, latest, opts = {}) {
-    const now = opts.now ?? Date.now;
-    const sleep2 = opts.sleep ?? ((ms2) => new Promise((r) => setTimeout(r, ms2)));
+  async checkCollectorAccess(group, job, earliest, latest, opts2 = {}) {
+    const now = opts2.now ?? Date.now;
+    const sleep2 = opts2.sleep ?? ((ms2) => new Promise((r) => setTimeout(r, ms2)));
     const ctx = { group, bucket: savedS3(job)?.bucket, roleArn: savedS3(job)?.roleArn };
     let id;
     try {
       const body = runBody(job, {}, earliest, latest, "list");
-      if (!opts.saved)
+      if (!opts2.saved)
         delete body.id;
       id = await this.runCollectJob(group, body);
     } catch (e) {
@@ -3668,7 +3691,7 @@ var CriblCollect = class extends CriblGroups {
         return { state: "unknown", at: now(), message: `Stream wouldn't run a Collector that isn't saved yet (${msg}). Start the run: the app saves it, and the first chunk shows whether the Workers can read the bucket.` };
       return { state: "failed", at: now(), message: `Stream refused the list run: ${msg}`, advice: collectErrorAdvice(msg, ctx) };
     }
-    const until = now() + (opts.waitMs ?? 9e4);
+    const until = now() + (opts2.waitMs ?? 9e4);
     for (; ; ) {
       const info = await this.collectJob(group, id);
       if (["finished", "failed", "cancelled", "orphaned"].includes(info.state)) {
@@ -3683,7 +3706,7 @@ var CriblCollect = class extends CriblGroups {
         await this.cancelCollectJob(group, id);
         return { state: "unknown", at: now(), message: "The list run was still going after 90 seconds, so the app stopped it. Large prefixes take longer to list: a path with time tokens lists only the chunk's own folders." };
       }
-      await sleep2(opts.pollMs ?? 2e3);
+      await sleep2(opts2.pollMs ?? 2e3);
     }
   }
   async cancelCollectJob(group, id) {
@@ -3811,18 +3834,18 @@ var CriblStream = class extends CriblCollect {
     const log3 = await this.versionLog(this.gp(group, `/version?count=${CHANGED_LOG_WINDOW}`));
     if (!log3)
       return void 0;
-    let at = log3.findIndex((c) => sameCommit(c.hash, commit));
-    if (at < 0) {
+    let at2 = log3.findIndex((c) => sameCommit(c.hash, commit));
+    if (at2 < 0) {
       const leader = await this.versionLog(`/version?count=${CHANGED_LOG_WINDOW * 2}`).catch(quiet("api/stream"));
       const dep = leader?.find((c) => sameCommit(c.hash, commit));
       const depAt = dep && gitDate(dep.date);
       if (depAt === void 0)
         return void 0;
-      at = log3.findIndex((c) => (gitDate(c.date) ?? Infinity) <= depAt);
-      if (at < 0)
-        at = log3.length;
+      at2 = log3.findIndex((c) => (gitDate(c.date) ?? Infinity) <= depAt);
+      if (at2 < 0)
+        at2 = log3.length;
     }
-    const newer = log3.slice(0, at).slice(0, MAX_CHANGED_COMMITS);
+    const newer = log3.slice(0, at2).slice(0, MAX_CHANGED_COMMITS);
     const files = await Promise.all(newer.map((c) => this.commitFilesOf(group, c.hash)));
     return [...new Set(files.flat())].sort();
   }
@@ -3906,7 +3929,537 @@ var CriblStream = class extends CriblCollect {
   }
 };
 
+// shared/sources/searchRulesets.ts
+var SEARCH_AWS_SHIPPED = "AWS Datatypes";
+var SEARCH_AWS_LARGE = "chunker_search_aws_large";
+var SEARCH_RECORDS_LARGE = "chunker_search_records_large";
+var SEARCH_APP_RULESETS = [SEARCH_AWS_LARGE, SEARCH_RECORDS_LARGE];
+var RECORDS_CONDITION = '/^\\s*\\{\\s*"records"\\s*:\\s*\\[/.test(_raw)';
+var CLOUDTRAIL_RECORDS_CONDITION = '/^\\s*\\{\\s*"Records"\\s*:\\s*\\[/.test(_raw)';
+var RULE_TIME = { timestampAnchorRegex: "/^/", timestamp: { type: "auto", length: 150 }, timestampTimezone: "utc", eventBreakerRegex: "/[\\n\\r]+(?!\\s)/" };
+function recordsLargeBody() {
+  const rule = (name, condition, field, time) => ({
+    name,
+    condition,
+    type: "json_array",
+    ...RULE_TIME,
+    maxEventBytes: RECORD_MAX_EVENT_BYTES,
+    jsonExtractAll: true,
+    jsonArrayField: field,
+    jsonTimeField: time,
+    disabled: false
+  });
+  return {
+    id: SEARCH_RECORDS_LARGE,
+    lib: "custom",
+    description: `Made by the Chunker app for Search datasets: one event per item of a records array (Event Hubs, Azure diagnostic logs) or a Records array (CloudTrail), up to ${numText(RECORD_MAX_EVENT_BYTES)} bytes each.`,
+    tags: "chunker",
+    rules: [
+      rule("Event Hubs records", RECORDS_CONDITION, "records", "time"),
+      rule("CloudTrail Records", CLOUDTRAIL_RECORDS_CONDITION, "Records", "eventTime")
+    ]
+  };
+}
+function awsLargeBody(shipped) {
+  const { spec } = copyRuleset(shipped);
+  return { ...buildAppRuleset(spec, { for: "search" }), id: SEARCH_AWS_LARGE };
+}
+function rulesetWrites(ids, items) {
+  const list2 = parseRulesets(items);
+  const raw = new Map((Array.isArray(items) ? items : []).filter((r) => typeof r?.id === "string").map((r) => [String(r.id), r]));
+  const out = [];
+  for (const id of ids) {
+    let body;
+    let what = "";
+    if (id === SEARCH_RECORDS_LARGE) {
+      body = recordsLargeBody();
+      what = `json_array rules on records and Records with Max event bytes ${numText(RECORD_MAX_EVENT_BYTES)}`;
+    } else if (id === SEARCH_AWS_LARGE) {
+      const aws = list2.find((r) => r.id === SEARCH_AWS_SHIPPED);
+      if (!aws)
+        continue;
+      body = awsLargeBody(aws);
+      what = `a copy of ${SEARCH_AWS_SHIPPED} with Max event bytes ${numText(RECORD_MAX_EVENT_BYTES)} on every rule`;
+    }
+    if (!body)
+      continue;
+    const have = raw.get(id);
+    if (have && sameRuleset(have, body))
+      continue;
+    out.push({ id, body, method: have ? "PATCH" : "POST", line: `${have ? "Raises" : "Creates"} Event Breaker ruleset ${id} in Cribl Search: ${what}.` });
+  }
+  return out;
+}
+
+// shared/sources/datasetConfig.ts
+var READ_ONLY_FIELDS = [
+  "lastUsed",
+  "favorites",
+  "isFavorited",
+  "favoriteCount",
+  "searchCount30d",
+  "totalEventCount",
+  "totalByteCount",
+  "minEventTime",
+  "maxEventTime",
+  "intelligenceEnabled",
+  "criblLakeCacheServerId",
+  "engineDeleted",
+  "lakeStorageFormat"
+];
+var FIXED_FIELDS = ["id", "provider", "type"];
+var LAKEHOUSE_DATASET_TYPES = /* @__PURE__ */ new Set(["cribl_search", "cribl_local"]);
+var FORM_TYPES = /* @__PURE__ */ new Set(["s3", "azure_blob", "gcs", "amazon_security_lake", "cribl_lake", "cribl_search", "cribl_local"]);
+var VERSIONED_TYPES = /* @__PURE__ */ new Set(["s3", "azure_blob", "cribl_lake"]);
+var PARTITION_SCHEMES = [
+  { value: "none", label: "Defined in Path" },
+  { value: "ddss", label: "Splunk DDSS" },
+  { value: "smart_store", label: "Splunk SmartStore" }
+];
+var STALE_FLUSH = { min: 10, max: 432e5, default: 1e4 };
+var RETENTION_DAYS = { min: 1, max: 3650, default: 3650 };
+var MAX_EXPECTED_LATEST_SECONDS = 7 * 86400;
+var POOL_ROUTING_KEY = /^\S(?:[\s\S]*\S)?$/;
+var opts = (pairs) => pairs.map(([value, label3]) => ({ value, label: label3 }));
+var STORAGE_CLASSES = {
+  s3: opts([["STANDARD", "S3 Standard"], ["INTELLIGEN", "S3 Intelligent-Tiering"], ["STANDARD_I", "S3 Standard-IA"], ["ONEZONE_IA", "S3 One Zone-IA"], ["GLACIER_IR", "S3 Glacier Instant Retrieval"], ["REDUCED_RE", "Reduced Redundancy"], ["_RESTORED", "Restored from Glacier"]]),
+  azure_blob: opts([["Hot", "Hot"], ["Cool", "Cool"], ["Cold", "Cold"]]),
+  gcs: opts([["STANDARD", "Standard"], ["NEARLINE", "Nearline"], ["COLDLINE", "Coldline"], ["ARCHIVE", "Archive"], ["MULTI_REGI", "Multi-Regional"], ["REGIONAL", "Regional"], ["DURABLE_RE", "Durable Reduced Availability"]])
+};
+var isObj = (v) => !!v && typeof v === "object" && !Array.isArray(v);
+var str2 = (v) => typeof v === "string" ? v : void 0;
+var arr = (v) => Array.isArray(v) ? v.filter(isObj) : [];
+var clone = (v) => v === void 0 ? v : JSON.parse(JSON.stringify(v));
+var typeOf = (raw) => str2(raw.type) ?? "";
+var isLakehouseRecord = (raw) => LAKEHOUSE_DATASET_TYPES.has(typeOf(raw)) || raw.provider === "lakehouse";
+var bucketKey = (type) => type === "azure_blob" ? "containerName" : "bucket";
+var hasRegion = (type) => type === "s3";
+function versionOf(raw) {
+  if (!VERSIONED_TYPES.has(typeOf(raw)))
+    return void 0;
+  const v = str2(raw.searchVersion) ?? str2(isObj(raw.searchConfig) ? raw.searchConfig.searchVersion : void 0);
+  return v === "v2" ? "v2" : "v1";
+}
+function editable(raw) {
+  const out = clone(raw);
+  for (const k of READ_ONLY_FIELDS)
+    delete out[k];
+  if (!isLakehouseRecord(raw))
+    delete out.engine;
+  return out;
+}
+function tidy(v) {
+  if (Array.isArray(v))
+    return v.map(tidy);
+  if (!isObj(v))
+    return v;
+  const out = {};
+  for (const [k, x] of Object.entries(v))
+    if (x !== void 0)
+      out[k] = tidy(x);
+  return out;
+}
+function forSave(fresh, edited) {
+  const out = editable(tidy(edited));
+  for (const k of FIXED_FIELDS)
+    if (fresh[k] !== void 0)
+      out[k] = fresh[k];
+  if (isLakehouseRecord(fresh)) {
+    if (fresh.engine !== void 0)
+      out.engine = fresh.engine;
+    if (fresh.breakerRulesets !== void 0)
+      out.breakerRulesets = clone(fresh.breakerRulesets);
+    else
+      delete out.breakerRulesets;
+  }
+  return out;
+}
+function stableJson(v) {
+  if (Array.isArray(v))
+    return `[${v.map(stableJson).join(",")}]`;
+  if (isObj(v))
+    return `{${Object.keys(v).filter((k) => v[k] !== void 0).sort().map((k) => `${JSON.stringify(k)}:${stableJson(v[k])}`).join(",")}}`;
+  return JSON.stringify(v ?? null);
+}
+function configHash(raw) {
+  const t = stableJson(editable(raw));
+  let h = 2166136261;
+  for (let i = 0; i < t.length; i++) {
+    h ^= t.charCodeAt(i);
+    h = Math.imul(h, 16777619) >>> 0;
+  }
+  return `${h.toString(36)}.${t.length}`;
+}
+var VERSION = {
+  key: "searchVersion",
+  title: "Search version",
+  kind: "enum",
+  options: opts([["v1", "Search v1"], ["v2", "Search v2"]]),
+  default: "v1",
+  expertEdit: true,
+  help: "Core Search fixes this when the dataset is made. To test the other version, Duplicate as\u2026 makes a copy over the same data. In Expert mode the app can switch this dataset itself; its settings are kept for Put back."
+};
+var UNIT_RANK = { year: 6, month: 5, day: 4, hour: 3, minute: 2, second: 1 };
+var STRF_UNIT = { Y: "year", y: "year", G: "year", m: "month", b: "month", B: "month", h: "month", d: "day", e: "day", j: "day", H: "hour", I: "hour", k: "hour", l: "hour", M: "minute", S: "second", s: "second" };
+function pathTimeUnits(path) {
+  const out = [];
+  for (const m of path.matchAll(/\$\{_time:([^}]*)\}/g)) {
+    for (const c of m[1].matchAll(/%([A-Za-z])/g)) {
+      const u = STRF_UNIT[c[1]];
+      if (u)
+        out.push(u);
+    }
+  }
+  return out;
+}
+function pathTokenProblem(path) {
+  const units = pathTimeUnits(path);
+  const seen = /* @__PURE__ */ new Set();
+  for (let i = 0; i < units.length; i++) {
+    const u = units[i];
+    if (seen.has(u))
+      return `The ${u} appears twice in the path's time tokens.`;
+    seen.add(u);
+    if (i && UNIT_RANK[u] > UNIT_RANK[units[i - 1]])
+      return `The path's time tokens must go from larger to smaller (year, month, day, hour, minute, second): the ${u} comes after the ${units[i - 1]}.`;
+  }
+  return void 0;
+}
+var timeInPath = (p) => /\$\{_time[:}]/.test(p) || /\$\{__(earliest|latest)\}/.test(p);
+var splunkScheme = (s) => s === "ddss" || s === "smart_store";
+var blank = (v) => v === void 0 || v === null || typeof v === "string" && !v.trim();
+function relativeSeconds(t) {
+  if (t.trim() === "now")
+    return 0;
+  const m = t.trim().match(/^([+-]?)(\d+)\s*(s|m|h|d|w)$/);
+  if (!m)
+    return void 0;
+  const n4 = Number(m[2]) * { s: 1, m: 60, h: 3600, d: 86400, w: 604800 }[m[3]];
+  return m[1] === "-" ? -n4 : n4;
+}
+function locations(type, cfg, v) {
+  if (type === "amazon_security_lake")
+    return [{ key: "", pathKey: "path", path: str2(cfg.path) ?? "", scheme: "none", autoRegion: true, region: void 0 }];
+  if (type === "cribl_lake" || !(type === "s3" || type === "azure_blob" || type === "gcs"))
+    return [];
+  if (v === "v2")
+    return arr(cfg.paths).map((p, i) => ({ key: `paths.${i}`, pathKey: `paths.${i}.bucket`, path: str2(p.bucket) ?? "", scheme: p.partitioningScheme, autoRegion: p.autoDetectRegion, region: p.region }));
+  const key = bucketKey(type);
+  return [
+    { key: "", pathKey: key, path: str2(cfg[key]) ?? "", scheme: cfg.partitioningScheme, autoRegion: cfg.autoDetectRegion, region: cfg.region },
+    ...arr(cfg.extraPaths).map((p, i) => ({ key: `extraPaths.${i}`, pathKey: `extraPaths.${i}.${key}`, path: str2(p[key]) ?? "", scheme: p.partitioningScheme, autoRegion: p.autoDetectRegion, region: p.region }))
+  ];
+}
+var at = (base, k) => base ? `${base}.${k}` : k;
+function configProblems(cfg, before) {
+  if (!isObj(cfg))
+    return [{ key: "", text: "The settings must be a JSON object." }];
+  const out = [];
+  const add = (key, text2) => out.push({ key, text: text2 });
+  const type = typeOf(cfg) || (before ? typeOf(before) : "");
+  if (before) {
+    for (const k of FIXED_FIELDS)
+      if (before[k] !== void 0 && cfg[k] !== before[k])
+        add(k, `Cribl doesn't change a dataset's ${k === "id" ? "ID" : k}. Use Duplicate as\u2026 for a new one.`);
+    if (isLakehouseRecord(before)) {
+      if (cfg.engine !== before.engine)
+        add("engine", "A Lakehouse dataset stays on its engine.");
+      if (stableJson(cfg.breakerRulesets) !== stableJson(before.breakerRulesets))
+        add("breakerRulesets", "Cribl refuses a change to a Lakehouse dataset's datatypes.");
+    }
+    if (versionOf(before) === "v2" && versionOf(cfg) === "v1" && isObj(before.metadata) && before.metadata.enableAcceleration === true) {
+      add("searchVersion", `Cribl won't switch a v2 dataset with acceleration on to v1 ("searchVersion mismatch"). Turn acceleration off first, or Duplicate as v1.`);
+    }
+  }
+  if (cfg.description !== void 0 && typeof cfg.description !== "string")
+    add("description", "The description must be text.");
+  if (cfg.tags !== void 0 && typeof cfg.tags !== "string")
+    add("tags", "Tags must be text (comma-separated).");
+  if (cfg.staleChannelFlushMs !== void 0) {
+    const n4 = cfg.staleChannelFlushMs;
+    if (typeof n4 !== "number" || !Number.isFinite(n4) || n4 < STALE_FLUSH.min || n4 > STALE_FLUSH.max)
+      add("staleChannelFlushMs", `The Event Breaker buffer timeout must be ${STALE_FLUSH.min} to ${STALE_FLUSH.max.toLocaleString("en-US")} ms.`);
+  }
+  if (cfg.breakerRulesets !== void 0 && !isLakehouseRecord(cfg) && (!Array.isArray(cfg.breakerRulesets) || cfg.breakerRulesets.some((r) => typeof r !== "string" || !r)))
+    add("breakerRulesets", "Datatypes must be a list of ruleset names.");
+  if (isLakehouseRecord(cfg)) {
+    const r = cfg.retentionPeriod;
+    if (typeof r !== "number" || !Number.isInteger(r) || r < RETENTION_DAYS.min || r > RETENTION_DAYS.max)
+      add("retentionPeriod", `Retention must be a whole number of days, ${RETENTION_DAYS.min} to ${RETENTION_DAYS.max}.`);
+    const range = cfg.expectedRelativeTimeRange;
+    if (range !== void 0) {
+      if (!isObj(range))
+        add("expectedRelativeTimeRange", "The expected time range must be an object with latest (and earliest).");
+      else {
+        const latest = str2(range.latest);
+        if (latest === void 0)
+          add("expectedRelativeTimeRange.latest", "Expected latest is required, e.g. 1d.");
+        else {
+          const s = relativeSeconds(latest);
+          if (s === void 0)
+            add("expectedRelativeTimeRange.latest", `${latest} isn't a relative time like 1d.`);
+          else if (s > MAX_EXPECTED_LATEST_SECONDS)
+            add("expectedRelativeTimeRange.latest", "Expected latest can be at most 7 days ahead.");
+        }
+        if (range.earliest !== void 0 && range.earliest !== "" && (typeof range.earliest !== "string" || relativeSeconds(range.earliest) === void 0))
+          add("expectedRelativeTimeRange.earliest", `${String(range.earliest)} isn't a relative time like -30d.`);
+      }
+    }
+    return out;
+  }
+  const v = versionOf(cfg);
+  if (v === "v2") {
+    const paths = cfg.paths;
+    if (!Array.isArray(paths) || !paths.length)
+      add("paths", "A v2 dataset needs a path.");
+    arr(paths).forEach((p, i) => {
+      if (type !== "cribl_lake" && blank(p.bucket))
+        add(`paths.${i}.bucket`, "The bucket path is required.");
+      const filters = p.filters;
+      if (!Array.isArray(filters) || !filters.length)
+        add(`paths.${i}.filters`, "A path needs at least one filter.");
+      arr(filters).forEach((f, j) => {
+        if (blank(f.filter))
+          add(`paths.${i}.filters.${j}.filter`, "Each filter needs a path glob (** for everything).");
+        if (blank(f.dataTypeId))
+          add(`paths.${i}.filters.${j}.dataTypeId`, "Each filter needs a datatype.");
+      });
+    });
+    const ex = cfg.searchExecution;
+    if (ex !== void 0) {
+      if (!isObj(ex))
+        add("searchExecution", "The executor must be an object with backendId.");
+      else if (ex.backendId === "dynamic") {
+        if (ex.poolRoutingKey !== void 0)
+          add("searchExecution", "A dynamic executor takes no pool routing key.");
+      } else if (ex.backendId === "byo" && type !== "cribl_lake") {
+        if (typeof ex.poolRoutingKey !== "string" || !POOL_ROUTING_KEY.test(ex.poolRoutingKey))
+          add("searchExecution", "Your own pool needs a pool routing key (no spaces at either end).");
+      } else
+        add("searchExecution", type === "cribl_lake" ? "The executor's backendId must be dynamic." : "The executor's backendId must be dynamic or byo.");
+    }
+  } else if (type === "amazon_security_lake") {
+    const b = cfg.selectedBuckets;
+    if (!Array.isArray(b) || !b.length)
+      add("selectedBuckets", "Pick at least one Security Lake bucket.");
+    const names = /* @__PURE__ */ new Set();
+    arr(b).forEach((x, i) => {
+      if (blank(x.name))
+        add(`selectedBuckets.${i}.name`, "Each bucket needs a name.");
+      else if (names.has(String(x.name)))
+        add(`selectedBuckets.${i}.name`, `${String(x.name)} is listed twice.`);
+      else
+        names.add(String(x.name));
+      if (blank(x.region))
+        add(`selectedBuckets.${i}.region`, "Each bucket needs its region.");
+    });
+  } else if (type === "s3" || type === "azure_blob" || type === "gcs") {
+    const key = bucketKey(type);
+    if (blank(cfg[key]))
+      add(key, type === "azure_blob" ? "The container path is required." : "The bucket path is required.");
+    arr(cfg.extraPaths).forEach((p, i) => {
+      if (blank(p[key]))
+        add(`extraPaths.${i}.${key}`, "Each extra path needs its bucket path.");
+    });
+  }
+  const locs = locations(type, cfg, v);
+  for (const l of locs) {
+    if (hasRegion(type) && l.autoRegion === false && blank(l.region))
+      add(at(l.key, "region"), "Pick a region, or turn Auto-detect region back on.");
+    const tp = l.path ? pathTokenProblem(l.path) : void 0;
+    if (tp)
+      add(l.pathKey, tp);
+    if (l.scheme !== void 0 && !PARTITION_SCHEMES.some((s) => s.value === l.scheme))
+      add(at(l.key, "partitioningScheme"), `${String(l.scheme)} isn't a partitioning scheme.`);
+  }
+  const schemes = locs.map((l) => l.scheme ?? "none");
+  if (schemes.includes("smart_store") && schemes.some((s) => s !== "smart_store"))
+    add("partitioningScheme", "Splunk SmartStore can't be mixed with other partitioning schemes in one dataset.");
+  if (cfg.skipEventTimeFilter === true) {
+    const bad = locs.filter((l) => !timeInPath(l.path) && !splunkScheme(l.scheme));
+    if (bad.length || !locs.length)
+      add("skipEventTimeFilter", "Skip event time filter needs a ${_time\u2026} (or ${__earliest} / ${__latest}) token in every path, or Splunk DDSS/SmartStore.");
+  }
+  const classes = STORAGE_CLASSES[type];
+  if (cfg.storageClasses !== void 0 && classes) {
+    const sc = cfg.storageClasses;
+    if (!Array.isArray(sc) || !sc.length)
+      add("storageClasses", "Pick at least one storage class.");
+    else {
+      const bad = sc.filter((x) => !classes.some((c) => c.value === x));
+      if (bad.length)
+        add("storageClasses", `${bad.join(", ")} ${bad.length === 1 ? "isn't a storage class" : "aren't storage classes"} for this type.`);
+    }
+  }
+  const meta = cfg.metadata;
+  if (meta !== void 0 && !isObj(meta))
+    add("metadata", "metadata must be an object.");
+  else if (isObj(meta) && meta.scanMode !== void 0 && meta.scanMode !== "quick" && meta.scanMode !== "detailed")
+    add("metadata.scanMode", "Scan mode must be quick or detailed.");
+  return out;
+}
+var SECRET_KEY = /secret|password|passwd|passphrase|token|api[-_]?key|access[-_]?key|private[-_]?key|credential|sas|connection[-_]?string/i;
+var SECRET_VALUE = /AKIA[0-9A-Z]{16}|-----BEGIN [A-Z ]*PRIVATE KEY-----|AccountKey=|SharedAccessSignature|sig=[A-Za-z0-9%]{20,}/;
+var LABELS = {
+  description: "Description",
+  tags: "Tags",
+  searchVersion: "Search version",
+  bucket: "Bucket path",
+  containerName: "Container path",
+  filter: "Path filter",
+  autoDetectRegion: "Auto-detect region",
+  region: "Region",
+  partitioningScheme: "Partitioning scheme",
+  extraPaths: "More path",
+  paths: "Path",
+  filters: "Filter",
+  dataTypeId: "Datatype",
+  breakerRulesets: "Datatypes",
+  staleChannelFlushMs: "Event Breaker buffer timeout",
+  storageClasses: "Storage classes",
+  skipEventTimeFilter: "Skip event time filter",
+  metadata: "Metadata",
+  earliest: "earliest",
+  latest: "latest",
+  enableAcceleration: "Acceleration",
+  scanMode: "Scan mode",
+  searchExecution: "Executor",
+  backendId: "backend",
+  poolRoutingKey: "pool routing key",
+  retentionPeriod: "Retention (days)",
+  expectedRelativeTimeRange: "Expected time range",
+  selectedBuckets: "Bucket",
+  name: "name",
+  path: "Path template"
+};
+var label = (parts) => parts.map((p) => /^\d+$/.test(p) ? String(Number(p) + 1) : LABELS[p] ?? p).join(" ").replace(/ (\d+) /g, " $1 \xB7 ").replace(/ (\d+)$/, " $1");
+function show(v, key) {
+  if (v === void 0)
+    return "\u2014";
+  if (SECRET_KEY.test(key) || typeof v === "string" && SECRET_VALUE.test(v))
+    return "(hidden)";
+  if (Array.isArray(v) && v.every((x) => typeof x !== "object"))
+    return v.length ? v.join(", ") : "(none)";
+  const t = typeof v === "string" ? v : JSON.stringify(v);
+  return t.length > 140 ? `${t.slice(0, 137)}\u2026` : t || "(empty)";
+}
+var isPrimList = (v) => Array.isArray(v) && v.every((x) => typeof x !== "object" || x === null);
+function changeLines(before, after) {
+  const out = [];
+  const walk = (a, b, parts) => {
+    if (stableJson(a) === stableJson(b))
+      return;
+    const key = parts[parts.length - 1] ?? "";
+    if (isObj(a) && isObj(b)) {
+      for (const k of /* @__PURE__ */ new Set([...Object.keys(b), ...Object.keys(a)]))
+        walk(a[k], b[k], [...parts, k]);
+      return;
+    }
+    const rows = (v) => Array.isArray(v) && v.length > 0 && !isPrimList(v);
+    if ((Array.isArray(a) || a === void 0) && (Array.isArray(b) || b === void 0) && (rows(a) || rows(b))) {
+      a = a ?? [];
+      b = b ?? [];
+      if (!Array.isArray(a) || !Array.isArray(b))
+        return;
+      const n4 = Math.max(a.length, b.length);
+      for (let i = 0; i < n4; i++) {
+        if (i >= a.length)
+          out.push(`${label([...parts, String(i)])}: added (${show(b[i], key)})`);
+        else if (i >= b.length)
+          out.push(`${label([...parts, String(i)])}: removed`);
+        else
+          walk(a[i], b[i], [...parts, String(i)]);
+      }
+      return;
+    }
+    if (isObj(b) && a === void 0) {
+      for (const k of Object.keys(b).sort())
+        walk(void 0, b[k], [...parts, k]);
+      return;
+    }
+    if (isObj(a) && b === void 0) {
+      out.push(`${label(parts)}: removed`);
+      return;
+    }
+    out.push(`${label(parts)}: ${show(a, key)} \u2192 ${show(b, key)}`);
+  };
+  walk(editable(before), editable(after), []);
+  return out;
+}
+function keepable(raw) {
+  const hits = [];
+  const walk = (v, path) => {
+    if (Array.isArray(v))
+      return v.forEach((x, i) => walk(x, `${path}[${i}]`));
+    if (isObj(v)) {
+      for (const [k, x] of Object.entries(v)) {
+        if (SECRET_KEY.test(k) && x !== void 0 && x !== null && x !== "" && typeof x !== "boolean")
+          hits.push(path ? `${path}.${k}` : k);
+        else
+          walk(x, path ? `${path}.${k}` : k);
+      }
+      return;
+    }
+    if (typeof v === "string" && SECRET_VALUE.test(v))
+      hits.push(path || "(value)");
+  };
+  walk(raw, "");
+  return hits.length ? { ok: false, why: `It holds ${hits.length === 1 ? "a field" : "fields"} that may be a credential (${hits.slice(0, 3).join(", ")}${hits.length > 3 ? ", \u2026" : ""}), so the app keeps only what changed.` } : { ok: true };
+}
+var CONFIG_HISTORY_KEEP = 10;
+var CONFIG_HISTORY_DAYS = 90;
+var CONFIG_HISTORY_PREFIX = "dsconfig/";
+
+// shared/sources/datasets.ts
+function datasetsWrittenBy(config) {
+  const ids = [config.export?.datasetId, config.lake?.datasetId, ...(config.lake?.destinations ?? []).map((d) => d.export?.datasetId)];
+  return [...new Set(ids.filter((x) => !!x))];
+}
+function lakeNameConflict(id, existing) {
+  const lower = id.toLowerCase();
+  for (const d of existing) {
+    if (d.id.toLowerCase() !== lower)
+      continue;
+    if (d.deletionStartedAt) {
+      return `Lake dataset ${d.id} is still being deleted, so a new dataset called ${id} could clash with it. Wait for the deletion to finish, or choose another name.`;
+    }
+    if (d.id !== id)
+      return `Lake dataset ${d.id} already exists and differs from ${id} only in letter case. Choose another name, or write into ${d.id}.`;
+  }
+  return void 0;
+}
+var CRIBL_MANAGED_TYPES = /* @__PURE__ */ new Set(["cribl_edge", "cribl_leader", "cribl_meta"]);
+function editability(ds4) {
+  const type = ds4.type ?? "";
+  if (ds4.view)
+    return { ok: false, reason: "A Dataset view. Change it in Cribl Search, under Data \u203A Dataset Views." };
+  if (CRIBL_MANAGED_TYPES.has(type) || CRIBL_MANAGED_TYPES.has(ds4.provider ?? ""))
+    return { ok: false, reason: "Cribl manages this dataset; its settings can't be changed." };
+  if (ds4.id.startsWith(CACHE_DATASET_PREFIX))
+    return { ok: false, reason: "A cache dataset the app made for a run. It goes when the run is done." };
+  const lakehouse = ds4.lakehouse || LAKEHOUSE_DATASET_TYPES.has(type);
+  return {
+    ok: true,
+    mode: FORM_TYPES.has(type) ? "form" : "json",
+    versioned: VERSIONED_TYPES.has(type),
+    duplicable: !lakehouse,
+    ...type === "cribl_lake" ? { note: "Retention and format are Cribl Lake settings: change them in Cribl Lake." } : {}
+  };
+}
+
 // shared/api/data.ts
+var ChangedSinceError = class extends Error {
+  constructor(id, current) {
+    super(`${id} changed in Cribl since you opened it. Reload to see its settings now, then make your change again.`);
+    this.name = "ChangedSinceError";
+    this.current = current;
+  }
+};
+var editCheck = (raw, what) => {
+  const e = editability({ id: String(raw.id ?? ""), type: typeOf(raw) || void 0, provider: typeof raw.provider === "string" ? raw.provider : void 0, lakehouse: isLakehouseRecord(raw) });
+  if (!e.ok)
+    throw new Error(`Refusing to ${what} ${String(raw.id)}: ${e.reason}`);
+};
 var CriblData = class extends CriblStream {
   // ---- Notification targets and saved searches (run alerts, shared/alerts/notify.ts) --------------------
   /** Every notification target (all types; pickableTargets filters them). Empty when none exist. */
@@ -4375,6 +4928,89 @@ var CriblData = class extends CriblStream {
     const back = Array.isArray(item?.acceleratedFields) ? item.acceleratedFields.map((f) => f && typeof f === "object" ? String(f.id ?? "") : String(f)).filter(Boolean) : void 0;
     return back ?? ids;
   }
+  // ---- Dataset settings (1.3.153, shared/sources/datasetConfig.ts) ----------------------------------
+  /**
+   * Saves a dataset's settings. Reads it fresh first: when its hash isn't `expectedHash` (someone
+   * changed it since the page read it) nothing is written and ChangedSinceError carries the record
+   * now. Otherwise PATCHes the whole record (`forSave`: Cribl's PATCH replaces it), after
+   * `beforeWrite(fresh)` (the caller keeps the old settings for Put back there). Only on the user's
+   * confirmed Save, Put back or approved card. Returns the record before and as Cribl saved it.
+   */
+  async updateSearchDataset(id, next, expectedHash, beforeWrite) {
+    const fresh = await this.searchDatasetConfig(id);
+    if (!fresh)
+      throw new Error(`Dataset ${id} wasn't found in Cribl Search.`);
+    editCheck(fresh, "change");
+    if (configHash(fresh) !== expectedHash)
+      throw new ChangedSinceError(id, fresh);
+    const body = forSave(fresh, next);
+    const problems = configProblems(body, fresh);
+    if (problems.length)
+      throw new Error(`Cribl would refuse these settings: ${problems.map((p) => p.text).join(" ")}`);
+    await beforeWrite?.(fresh);
+    const res = await this.call(`/m/${SEARCH_GROUP}/search/datasets/${encodeURIComponent(id)}`, { method: "PATCH", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
+    if (res.status === 403 && body.searchVersion === "v2" && fresh.searchVersion !== "v2")
+      await this.v2Refused(res);
+    if (!res.ok)
+      return toError(res);
+    const item = (await res.json().catch(quiet("api/data")))?.items?.[0];
+    return { before: fresh, after: item && typeof item === "object" ? item : body };
+  }
+  /**
+   * Creates a Search dataset from a whole record (Duplicate as…). Returns false when the id is taken.
+   * Lakehouse datasets are refused (a copy would hold no data); Cribl's 403 to v2 gets the license reason.
+   */
+  async createSearchDatasetRaw(body) {
+    if (typeof body.id !== "string" || !body.id)
+      throw new Error("A new dataset needs an id.");
+    editCheck(body, "create");
+    if (isLakehouseRecord(body))
+      throw new Error("Refusing to copy a Lakehouse dataset: a copy would hold no data.");
+    const problems = configProblems(body);
+    if (problems.length)
+      throw new Error(`Cribl would refuse these settings: ${problems.map((p) => p.text).join(" ")}`);
+    const res = await this.call(`/m/${SEARCH_GROUP}/search/datasets`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
+    if (res.status === 409)
+      return false;
+    if (res.status === 403 && body.searchVersion === "v2")
+      await this.v2Refused(res);
+    if (!res.ok) {
+      const text2 = await res.clone().text().catch(quiet("api/data", ""));
+      if (res.status === 400 && /already exists/i.test(text2))
+        return false;
+      return toError(res);
+    }
+    return true;
+  }
+  /** Cribl's 403 to a Search v2 dataset: the license reason when it says so. Throws. */
+  async v2Refused(res) {
+    const body = await res.text().catch(quiet("api/data", ""));
+    if (/v2|licen/i.test(body))
+      throw new Error(`Cribl refused a Search v2 dataset (it needs an Enterprise license with Search v2 turned on). Use Search v1 instead. ${body.slice(0, 200)}`.trim());
+    throw new Error(`HTTP 403 Forbidden: ${body.slice(0, 300)}`);
+  }
+  /** The app's large-record rulesets (shared/sources/searchRulesets.ts) a dataset using `ids` still needs written. */
+  async searchRulesetWrites(ids) {
+    if (!ids.some((r) => SEARCH_APP_RULESETS.includes(r)))
+      return [];
+    return rulesetWrites(ids, await this.searchRulesets());
+  }
+  /**
+   * Saves one of the app's Search v1 rulesets: POST, or PATCH when it is there but different. Refuses
+   * any id not the app's. Returns what it did. Search has no commit or deploy step.
+   */
+  async saveSearchRuleset(body) {
+    assertAppId(body.id, "Event Breaker ruleset", "change");
+    const id = body.id;
+    const have = (await this.searchRulesets()).find((r) => r.id === id);
+    if (have && sameRuleset(have, body))
+      return "same";
+    const path = `/m/${SEARCH_GROUP}/lib/breakers${have ? `/${encodeURIComponent(id)}` : ""}`;
+    const res = await this.call(path, { method: have ? "PATCH" : "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
+    if (!res.ok)
+      return toError(res);
+    return have ? "updated" : "created";
+  }
   /** Deletes a Search (Lakehouse) dataset with all of its data. Cannot be undone. */
   async deleteSearchDataset(id) {
     const res = await this.call(`/m/${SEARCH_GROUP}/search/datasets/${encodeURIComponent(id)}`, { method: "DELETE" });
@@ -4462,8 +5098,8 @@ var ALERT_MARK_PREFIX = "alertsearch/";
 var ALERT_FOREIGN_PREFIX = "alertforeign/";
 var ALERT_IDLE_MS = 30 * 6e4;
 var ALERT_CLEANUP_EVERY_MIN = 10;
-async function markAlertSearches(kv, savedIds, at) {
-  await Promise.all(savedIds.map((id) => kv.put(`${ALERT_MARK_PREFIX}${id}/${at}`, { at })));
+async function markAlertSearches(kv, savedIds, at2) {
+  await Promise.all(savedIds.map((id) => kv.put(`${ALERT_MARK_PREFIX}${id}/${at2}`, { at: at2 })));
 }
 function lastAlertTimes(markerKeys) {
   const last = /* @__PURE__ */ new Map();
@@ -4547,12 +5183,12 @@ function checkCriblHttp(input) {
   if (!input)
     return { state: "missing", text: `This Worker Group has no Cribl HTTP Source named ${CRIBL_HTTP_ID}, so send has nowhere to deliver. Add one in Stream (Data > Sources > Cribl HTTP, port 10200).` };
   const port = typeof input.port === "number" ? input.port : void 0;
-  const at = port ? ` (port ${port})` : "";
+  const at2 = port ? ` (port ${port})` : "";
   if (input.disabled === true)
-    return { state: "disabled", port, text: `The Cribl HTTP Source ${CRIBL_HTTP_ID}${at} is turned off, so events sent to this group are refused.` };
+    return { state: "disabled", port, text: `The Cribl HTTP Source ${CRIBL_HTTP_ID}${at2} is turned off, so events sent to this group are refused.` };
   if (input.sendToRoutes === false)
-    return { state: "notRoutes", port, text: `The Cribl HTTP Source ${CRIBL_HTTP_ID}${at} uses QuickConnect, so its events skip Routes and the app's Route would never see them. Switch it to Send to Routes, or choose "I'll set up Stream myself".` };
-  return { state: "ok", port, text: `Cribl HTTP Source ${CRIBL_HTTP_ID} is on${at} and sends to Routes.` };
+    return { state: "notRoutes", port, text: `The Cribl HTTP Source ${CRIBL_HTTP_ID}${at2} uses QuickConnect, so its events skip Routes and the app's Route would never see them. Switch it to Send to Routes, or choose "I'll set up Stream myself".` };
+  return { state: "ok", port, text: `Cribl HTTP Source ${CRIBL_HTTP_ID} is on${at2} and sends to Routes.` };
 }
 function routeFilter(marker) {
   return `__inputId=='${CRIBL_HTTP_INPUT}' && ${MARKER_FIELD}=='${marker}'`;
@@ -4652,9 +5288,9 @@ function routerInPlace(outputs, router) {
 function hasRoute(table, routeId, enabled = true) {
   return table.routes.some((r) => r.id === routeId && (!enabled || r.disabled !== true));
 }
-function configFiles(group, opts) {
+function configFiles(group, opts2) {
   const dir = `groups/${group}/local/cribl`;
-  return [`${dir}/pipelines/route.yml`, ...opts.router ? [`${dir}/outputs.yml`] : [], ...opts.input ? [`${dir}/inputs.yml`] : []];
+  return [`${dir}/pipelines/route.yml`, ...opts2.router ? [`${dir}/outputs.yml`] : [], ...opts2.input ? [`${dir}/inputs.yml`] : []];
 }
 function statusPaths(st) {
   const renamed = (st.renamed ?? []).flatMap((r) => typeof r === "string" ? [r] : [r.from, r.to].filter((x) => !!x));
@@ -5024,12 +5660,12 @@ var MAX_LOG = 300;
 var MAX_POLL_ERRORS = 5;
 var MAX_TEXT = 600;
 var clip = (t) => t.length > MAX_TEXT ? `${t.slice(0, MAX_TEXT - 1)}\u2026` : t;
-function log(run, at, level, message, chunkId) {
-  run.log.push({ at, level, message: clip(message), ...chunkId ? { chunkId } : {} });
+function log(run, at2, level, message, chunkId) {
+  run.log.push({ at: at2, level, message: clip(message), ...chunkId ? { chunkId } : {} });
   if (run.log.length > MAX_LOG)
     run.log.splice(0, run.log.length - MAX_LOG);
 }
-var clone = (v) => JSON.parse(JSON.stringify(v));
+var clone2 = (v) => JSON.parse(JSON.stringify(v));
 function isChunkTerminal(c) {
   return c.status === "completed" || c.status === "failed" || c.status === "canceled" || c.status === "split";
 }
@@ -5304,39 +5940,39 @@ function validateDestinations(dests) {
   const keys = /* @__PURE__ */ new Set();
   const ids = /* @__PURE__ */ new Set();
   dests.forEach((d, i) => {
-    const label2 = `Destination ${i + 1}`;
+    const label3 = `Destination ${i + 1}`;
     if (!/^[a-z0-9]+$/.test(d.id) || ids.has(d.id))
-      out.push(`${label2}: internal id ${d.id} is missing or repeated.`);
+      out.push(`${label3}: internal id ${d.id} is missing or repeated.`);
     ids.add(d.id);
     if (d.kind === "stream") {
       if (!d.send)
-        out.push(`${label2}: choose the Worker Group or URL.`);
+        out.push(`${label3}: choose the Worker Group or URL.`);
       else {
         const e = validateSendTarget(d.send);
         if (e)
-          out.push(`${label2}: ${e}`);
+          out.push(`${label3}: ${e}`);
       }
     } else if (d.kind === "lake" || d.kind === "search") {
       const x = d.export;
       if (!x || x.kind !== d.kind)
-        out.push(`${label2}: choose the dataset.`);
+        out.push(`${label3}: choose the dataset.`);
       else {
         const e = validateExportTarget(x);
         if (e)
-          out.push(`${label2}: ${e}`);
+          out.push(`${label3}: ${e}`);
         if (x.datasetId.startsWith(CACHE_DATASET_PREFIX))
-          out.push(`${label2}: that is a temporary cache dataset. Choose a dataset you keep.`);
+          out.push(`${label3}: that is a temporary cache dataset. Choose a dataset you keep.`);
         if (x.create?.suffix)
-          out.push(`${label2}: destinations do not add the date suffix.`);
+          out.push(`${label3}: destinations do not add the date suffix.`);
       }
     } else
-      out.push(`${label2}: unknown type.`);
+      out.push(`${label3}: unknown type.`);
     const eng = d.export?.create?.newEngine ? d.export.create.engineId : void 0;
     if (eng && dests.some((o, j) => j < i && o.export?.create?.newEngine && o.export.create.engineId === eng))
-      out.push(`${label2}: engine ${eng} is already created by another destination. Pick it as an existing engine there, or use one new engine.`);
+      out.push(`${label3}: engine ${eng} is already created by another destination. Pick it as an existing engine there, or use one new engine.`);
     const k = destinationKey(d);
     if (k && keys.has(k))
-      out.push(`${label2}: ${describeDestination(d)} is listed twice.`);
+      out.push(`${label3}: ${describeDestination(d)} is listed twice.`);
     if (k)
       keys.add(k);
   });
@@ -5406,10 +6042,10 @@ var MAX_STAGGER_MINUTES = 24 * 60;
 function applyStart(run, start, now) {
   if (!start)
     return run;
-  const at = start.at ?? (start.delayMinutes ? now + Math.min(start.delayMinutes, MAX_STAGGER_MINUTES) * 6e4 : void 0);
+  const at2 = start.at ?? (start.delayMinutes ? now + Math.min(start.delayMinutes, MAX_STAGGER_MINUTES) * 6e4 : void 0);
   const out = { ...run };
-  if (at && at > now)
-    out.startAt = at;
+  if (at2 && at2 > now)
+    out.startAt = at2;
   if (start.afterRunId)
     out.after = start.afterRunId;
   return out;
@@ -5457,8 +6093,8 @@ function waitText(seconds) {
 }
 function lastSentAt(run) {
   if (run.config.delivery === "direct") {
-    const at = leafChunks(run.chunks).map((c) => c.completedAt ?? 0);
-    return at.length ? Math.max(...at) || void 0 : void 0;
+    const at2 = leafChunks(run.chunks).map((c) => c.completedAt ?? 0);
+    return at2.length ? Math.max(...at2) || void 0 : void 0;
   }
   const batches = (run.cache?.deliveries ?? []).map((b) => b.completedAt ?? 0);
   const last = batches.length ? Math.max(...batches) : 0;
@@ -5861,9 +6497,9 @@ function readConfirm(c, rows) {
     const channel = String(r.channel ?? "");
     const id = byChannel.get(channel);
     if (id) {
-      const at = Number(r.at);
+      const at2 = Number(r.at);
       if (!sent.some((s) => s.id === id))
-        sent.push({ id, at: Number.isFinite(at) ? Math.round(at * 1e3) : c.fireAt });
+        sent.push({ id, at: Number.isFinite(at2) ? Math.round(at2 * 1e3) : c.fireAt });
       continue;
     }
     const m = String(r.message ?? "").match(/target (\S+) is disabled/) ?? channel.match(/^output:(.+)$/);
@@ -7916,25 +8552,6 @@ async function postStageMessage(run, deps) {
   }
 }
 
-// shared/sources/datasets.ts
-function datasetsWrittenBy(config) {
-  const ids = [config.export?.datasetId, config.lake?.datasetId, ...(config.lake?.destinations ?? []).map((d) => d.export?.datasetId)];
-  return [...new Set(ids.filter((x) => !!x))];
-}
-function lakeNameConflict(id, existing) {
-  const lower = id.toLowerCase();
-  for (const d of existing) {
-    if (d.id.toLowerCase() !== lower)
-      continue;
-    if (d.deletionStartedAt) {
-      return `Lake dataset ${d.id} is still being deleted, so a new dataset called ${id} could clash with it. Wait for the deletion to finish, or choose another name.`;
-    }
-    if (d.id !== id)
-      return `Lake dataset ${d.id} already exists and differs from ${id} only in letter case. Choose another name, or write into ${d.id}.`;
-  }
-  return void 0;
-}
-
 // shared/run/countCheck.ts
 function sourceCountQuery(query) {
   return `${trimTrailingPipe(query)} | summarize n=count()`;
@@ -8644,9 +9261,9 @@ function setControl(run, mode, now) {
     return void 0;
   if (mode === "auto") {
     run.config.tuneConcurrency = true;
-    const at = Math.max(1, Math.min(run.config.concurrency, run.flow?.limit ?? run.config.concurrency));
-    run.flow = { limit: at, since: now, movedAtStart: movedEvents(run), rates: {} };
-    return `Auto: the app now sets parallel searches (up to ${run.config.concurrency}) and slows down for other searches by itself, starting from ${at} at a time.`;
+    const at2 = Math.max(1, Math.min(run.config.concurrency, run.flow?.limit ?? run.config.concurrency));
+    run.flow = { limit: at2, since: now, movedAtStart: movedEvents(run), rates: {} };
+    return `Auto: the app now sets parallel searches (up to ${run.config.concurrency}) and slows down for other searches by itself, starting from ${at2} at a time.`;
   }
   run.config.tuneConcurrency = false;
   delete run.flow;
@@ -10310,7 +10927,7 @@ async function stepRun(input, deps) {
   const scaleDue = scaleRestoreDue(input, deps.now(), TERMINAL.has(input.status));
   if (input.status !== "running" && !paused && !sendPending && !cancels && !alertDue && !cleanupDue && !lateDue && !arrival && !restoreChore && !confirmDue && !resendDue && !scaleDue)
     return { run: input, changed: false };
-  const run = clone(input);
+  const run = clone2(input);
   const before = JSON.stringify(run);
   const now = deps.now();
   run.startedAt ??= now;
@@ -11420,11 +12037,11 @@ function mergeSpans(windows) {
 function capSpans(spans, max2 = MAX_SPANS) {
   const out = spans.map((s) => ({ ...s }));
   while (out.length > max2) {
-    let at = 0;
+    let at2 = 0;
     for (let i = 1; i < out.length - 1; i++)
-      if (out[i + 1].earliest - out[i].latest < out[at + 1].earliest - out[at].latest)
-        at = i;
-    out.splice(at, 2, { earliest: out[at].earliest, latest: out[at + 1].latest });
+      if (out[i + 1].earliest - out[i].latest < out[at2 + 1].earliest - out[at2].latest)
+        at2 = i;
+    out.splice(at2, 2, { earliest: out[at2].earliest, latest: out[at2 + 1].latest });
   }
   return out;
 }
@@ -12212,19 +12829,19 @@ var gzl = function(d) {
 var gzhl = function(o) {
   return 10 + (o.filename ? o.filename.length + 1 : 0);
 };
-function gzipSync(data, opts) {
-  if (!opts)
-    opts = {};
+function gzipSync(data, opts2) {
+  if (!opts2)
+    opts2 = {};
   var c = crc(), l = data.length;
   c.p(data);
-  var d = dopt(data, opts, gzhl(opts), 8), s = d.length;
-  return gzh(d, opts), wbytes(d, s - 8, c.d()), wbytes(d, s - 4, l), d;
+  var d = dopt(data, opts2, gzhl(opts2), 8), s = d.length;
+  return gzh(d, opts2), wbytes(d, s - 8, c.d()), wbytes(d, s - 4, l), d;
 }
-function gunzipSync(data, opts) {
+function gunzipSync(data, opts2) {
   var st = gzs(data), sc = data.length - st - 8, su = gzl(data);
   if (sc < 0 || su > sc * 1032)
     err(6, "invalid gzip data");
-  return inflt(data.subarray(st, -8), { i: 2 }, opts && opts.out || new u8(su), opts && opts.dictionary);
+  return inflt(data.subarray(st, -8), { i: 2 }, opts2 && opts2.out || new u8(su), opts2 && opts2.dictionary);
 }
 var te = typeof TextEncoder != "undefined" && /* @__PURE__ */ new TextEncoder();
 var td = typeof TextDecoder != "undefined" && /* @__PURE__ */ new TextDecoder();
@@ -12250,17 +12867,17 @@ var dutf8 = function(d) {
       r += String.fromCharCode((c & 15) << 12 | (d[i++] & 63) << 6 | d[i++] & 63);
   }
 };
-function strToU8(str2, latin1) {
+function strToU8(str3, latin1) {
   if (latin1) {
-    var ar_1 = new u8(str2.length);
-    for (var i = 0; i < str2.length; ++i)
-      ar_1[i] = str2.charCodeAt(i);
+    var ar_1 = new u8(str3.length);
+    for (var i = 0; i < str3.length; ++i)
+      ar_1[i] = str3.charCodeAt(i);
     return ar_1;
   }
   if (te)
-    return te.encode(str2);
-  var l = str2.length;
-  var ar = new u8(str2.length + (str2.length >> 1));
+    return te.encode(str3);
+  var l = str3.length;
+  var ar = new u8(str3.length + (str3.length >> 1));
   var ai = 0;
   var w = function(v) {
     ar[ai++] = v;
@@ -12271,13 +12888,13 @@ function strToU8(str2, latin1) {
       n4.set(ar);
       ar = n4;
     }
-    var c = str2.charCodeAt(i);
+    var c = str3.charCodeAt(i);
     if (c < 128 || latin1)
       w(c);
     else if (c < 2048)
       w(192 | c >> 6), w(128 | c & 63);
     else if (c > 55295 && c < 57344)
-      c = 65536 + ((c & 1023) << 10) | str2.charCodeAt(++i) & 1023, w(240 | c >> 18), w(128 | c >> 12 & 63), w(128 | c >> 6 & 63), w(128 | c & 63);
+      c = 65536 + ((c & 1023) << 10) | str3.charCodeAt(++i) & 1023, w(240 | c >> 18), w(128 | c >> 12 & 63), w(128 | c >> 6 & 63), w(128 | c & 63);
     else
       w(224 | c >> 12), w(128 | c >> 6 & 63), w(128 | c & 63);
   }
@@ -12400,10 +13017,10 @@ var PackedDocs = class {
 
 // shared/store/commandQueue.ts
 var CommandQueue = class {
-  constructor(kv, prefix, label2) {
+  constructor(kv, prefix, label3) {
     this.kv = kv;
     this.prefix = prefix;
-    this.label = label2;
+    this.label = label3;
   }
   async put(owner, name, command) {
     await this.kv.put(`${this.prefix(owner)}${name}`, command);
@@ -12665,14 +13282,14 @@ var UNIT_SECONDS = { hours: 3600, days: 86400, weeks: 604800 };
 function periodSeconds(s) {
   return s.every ? s.every.amount * UNIT_SECONDS[s.every.unit] : 0;
 }
-function scheduledRunId(scheduleId, at) {
-  return `s${scheduleId}${at.toString(36)}`;
+function scheduledRunId(scheduleId, at2) {
+  return `s${scheduleId}${at2.toString(36)}`;
 }
 var CONTINUE_MAX_PERIODS = 7;
-function windowFor(s, at, from) {
+function windowFor(s, at2, from) {
   if (s.mode === "once")
     return { earliest: s.config.earliest, latest: s.config.latest };
-  const latest = at - (s.lagSeconds ?? 0);
+  const latest = at2 - (s.lagSeconds ?? 0);
   const normal = latest - periodSeconds(s);
   const earliest = from !== void 0 && from < normal ? Math.max(from, latest - CONTINUE_MAX_PERIODS * periodSeconds(s)) : normal;
   return { earliest, latest };
@@ -12694,11 +13311,11 @@ function lastGoodEnd(run) {
   }
   return Math.min(until, run.config.latest);
 }
-function runFor(s, at, from) {
-  const config = { ...s.config, ...windowFor(s, at, from), scheduleId: s.id, name: `${s.name} \xB7 ${new Date(at * 1e3).toISOString().slice(0, 16).replace("T", " ")} UTC` };
+function runFor(s, at2, from) {
+  const config = { ...s.config, ...windowFor(s, at2, from), scheduleId: s.id, name: `${s.name} \xB7 ${new Date(at2 * 1e3).toISOString().slice(0, 16).replace("T", " ")} UTC` };
   const now = Date.now();
-  const run = createRun(config, "backend", scheduledRunId(s.id, at), now, `schedule "${s.name}"`);
-  const offset = jitterOffsetMs(`${s.id}@${at}`, s.jitterMinutes);
+  const run = createRun(config, "backend", scheduledRunId(s.id, at2), now, `schedule "${s.name}"`);
+  const offset = jitterOffsetMs(`${s.id}@${at2}`, s.jitterMinutes);
   if (offset > 0)
     run.startAt = now + offset;
   return run;
@@ -12734,11 +13351,11 @@ function validateSchedule(s, settings, now = Date.now() / 1e3) {
   }
   return errors;
 }
-function nextAfter(s, at) {
-  return s.mode === "repeat" && s.every ? at + periodSeconds(s) : void 0;
+function nextAfter(s, at2) {
+  return s.mode === "repeat" && s.every ? at2 + periodSeconds(s) : void 0;
 }
-function nextKey(id, at) {
-  return `schedules/next/${id}/${at}`;
+function nextKey(id, at2) {
+  return `schedules/next/${id}/${at2}`;
 }
 function parseNextKey(key) {
   const m = /^schedules\/next\/([^/]+)\/(\d+)$/.exec(key);
@@ -12753,8 +13370,8 @@ var ALERT_FLOOD_NOTICE_PREFIX = "alertflood-notice/";
 var SAVE_ERROR_PREFIX = "runerr/";
 var KV_KEY = /^[A-Za-z0-9/_.-]+$/;
 var kvSafe = (s) => s.replace(/[^A-Za-z0-9/_.-]/g, "_");
-async function pruneOld(kv, keys, prefix, at, keepMs) {
-  const old = keys.filter((k) => at - Number(k.slice(prefix.length).split("_")[0]) > keepMs).slice(0, 10);
+async function pruneOld(kv, keys, prefix, at2, keepMs) {
+  const old = keys.filter((k) => at2 - Number(k.slice(prefix.length).split("_")[0]) > keepMs).slice(0, 10);
   for (const k of old)
     await kv.delete(k).catch(quiet("store"));
 }
@@ -12911,8 +13528,8 @@ function pausesNote(run) {
   const resumed = (run.pauses ?? []).filter((p) => p.resumedAt !== void 0);
   if (!resumed.length)
     return void 0;
-  const at = resumed.map((p) => p.nextChunk).filter(Boolean);
-  return `Paused and resumed ${resumed.length === 1 ? "once" : `${resumed.length} times`}; each Resume carried on at the next waiting chunk${at.length ? ` (${at.join(", ")})` : ""}, so nothing was searched twice or skipped.`;
+  const at2 = resumed.map((p) => p.nextChunk).filter(Boolean);
+  return `Paused and resumed ${resumed.length === 1 ? "once" : `${resumed.length} times`}; each Resume carried on at the next waiting chunk${at2.length ? ` (${at2.join(", ")})` : ""}, so nothing was searched twice or skipped.`;
 }
 
 // shared/run/validate.ts
@@ -13280,6 +13897,7 @@ function prefsKey(user) {
 }
 
 // shared/store.ts
+var datasetConfigPrefix = (datasetId) => `${CONFIG_HISTORY_PREFIX}${lineageSegment(datasetId)}/`;
 var _RunStore = class {
   constructor(kv) {
     this.prefsRead = /* @__PURE__ */ new Map();
@@ -13347,9 +13965,9 @@ var _RunStore = class {
    * changes (`wasActive`), which keeps a backend tick's API calls down.
    * Pass `engineChanged` when a run moves between engines, to clear the old engine's marker.
    */
-  async saveRun(run, opts = {}) {
+  async saveRun(run, opts2 = {}) {
     const active = needsEngine(run);
-    const markerChange = opts.wasActive === void 0 || opts.wasActive !== active || !!opts.engineChanged;
+    const markerChange = opts2.wasActive === void 0 || opts2.wasActive !== active || !!opts2.engineChanged;
     if (markerChange && active)
       await this.kv.put(`active/${run.engine}/${run.id}`, run.updatedAt);
     await this.putRunDoc(run);
@@ -13359,7 +13977,7 @@ var _RunStore = class {
     if (run.lateCheck?.state === "pending" && run.engine === "backend" && !active) {
       await this.kv.put(nextKey(lateWakeId(run.id), Math.ceil(run.lateCheck.dueAt / 1e3)), run.lateCheck.dueAt);
     }
-    if (opts.engineChanged) {
+    if (opts2.engineChanged) {
       const other = run.engine === "backend" ? "browser" : "backend";
       await this.kv.delete(`active/${other}/${run.id}`);
     }
@@ -13447,19 +14065,19 @@ var _RunStore = class {
    * unless `archive` is false (runs a schedule or continuous copy prunes). When the copy can't be written,
    * nothing is deleted; a run whose document can't be read is deleted without one.
    */
-  async deleteRun(id, opts = {}) {
+  async deleteRun(id, opts2 = {}) {
     let archived = false;
-    if (opts.archive !== false) {
+    if (opts2.archive !== false) {
       const cfg = archiveSettings(await this.settings().catch(quiet("store", {})));
       const run = cfg.enabled ? await this.getRun(id).catch(quiet("store")) : void 0;
       if (run) {
         try {
-          await this.archiveRun(run, { by: opts.by, why: "deleted", now: opts.now });
+          await this.archiveRun(run, { by: opts2.by, why: "deleted", now: opts2.now });
         } catch (e) {
           throw new Error(`Could not keep a copy of "${run.config.name}" in the run archive (${errMsg(e)}), so it was not deleted. Try again, or turn the archive off in Settings > Run archive.`);
         }
         archived = true;
-        await this.pruneArchive(opts.now ?? Date.now(), cfg).catch(quiet("store", 0));
+        await this.pruneArchive(opts2.now ?? Date.now(), cfg).catch(quiet("store", 0));
       }
     }
     await this.removeRun(id);
@@ -13528,6 +14146,61 @@ var _RunStore = class {
     await this.deleteArchived(id);
     return back;
   }
+  // ---- Dataset settings history (1.3.153, Put back) -----------------------------------------------
+  /**
+   * Keeps a dataset's settings as they were before a save, at `dsconfig/<id>/<ms>`, then prunes to the
+   * newest CONFIG_HISTORY_KEEP within CONFIG_HISTORY_DAYS. A record that may hold a credential (or is
+   * too big for one KV value) is never kept: only what changed is.
+   */
+  async keepDatasetConfig(datasetId, before, after, p = {}) {
+    const now = p.now ?? Date.now();
+    const record = editable(before);
+    const ok = keepable(record);
+    const v = {
+      datasetId,
+      at: now,
+      changes: changeLines(before, after),
+      ...p.by ? { by: p.by } : {},
+      ...p.via ? { via: p.via } : {},
+      ...ok.ok ? { record } : { notKept: ok.why }
+    };
+    const key = `${datasetConfigPrefix(datasetId)}${now}`;
+    try {
+      await this.kv.put(key, v);
+    } catch (e) {
+      if (!v.record)
+        throw e;
+      delete v.record;
+      v.notKept = `It was too big to keep (${errMsg(e)}), so the app keeps only what changed.`;
+      await this.kv.put(key, v);
+    }
+    await this.pruneDatasetConfigs(datasetId, now);
+    return v;
+  }
+  /** A dataset's kept earlier settings, newest first. */
+  async datasetConfigHistory(datasetId) {
+    const prefix = datasetConfigPrefix(datasetId);
+    const keys = (await this.kv.keys(prefix)).filter((k) => /^\d+$/.test(k.slice(prefix.length)));
+    const out = [];
+    for (const k of keys.sort((a, b) => Number(b.slice(prefix.length)) - Number(a.slice(prefix.length))).slice(0, CONFIG_HISTORY_KEEP * 2)) {
+      const v = await this.kv.get(k).catch(quiet("store"));
+      if (v && v.datasetId === datasetId)
+        out.push({ ...v, key: k });
+    }
+    return out.sort((a, b) => b.at - a.at);
+  }
+  /** Drops kept settings beyond the newest CONFIG_HISTORY_KEEP or older than CONFIG_HISTORY_DAYS. */
+  async pruneDatasetConfigs(datasetId, now = Date.now()) {
+    const prefix = datasetConfigPrefix(datasetId);
+    const keys = (await this.kv.keys(prefix)).filter((k) => /^\d+$/.test(k.slice(prefix.length)));
+    const ms2 = (k) => Number(k.slice(prefix.length));
+    const sorted = keys.sort((a, b) => ms2(b) - ms2(a));
+    const old = now - CONFIG_HISTORY_DAYS * 864e5;
+    const gone = sorted.filter((k, i) => i >= CONFIG_HISTORY_KEEP || ms2(k) < old);
+    for (const k of gone)
+      await this.kv.delete(k).catch(quiet("store"));
+    return gone.length;
+  }
   /** The latest Diagnose slowness result for a run (shared/app/flow.ts). */
   async diagnosis(runId) {
     return this.kv.get(`diag/${runId}`);
@@ -13563,13 +14236,13 @@ var _RunStore = class {
    * The alert ledger, kept apart from the run so it holds even when the run can't be saved:
    * `alertsent/<runId>/<key>/<ms>` (`:` in the key becomes `_`: KV keys allow only KV_KEY characters), written before an alert is sent. One list and one write.
    */
-  async claimAlert(runId, key, at, max2, windowMs = 36e5, group) {
+  async claimAlert(runId, key, at2, max2, windowMs = 36e5, group) {
     const prefix = `${ALERT_LEDGER_PREFIX}${runId}/`;
     const keys = await this.kv.keys(prefix);
     const safe2 = kvSafe(key);
     if (keys.some((k) => k.slice(prefix.length).replace(/\/\d+$/, "") === safe2))
       return "seen";
-    const recent = keys.filter((k) => at - Number(k.match(/\/(\d+)$/)?.[1] ?? 0) < windowMs).length;
+    const recent = keys.filter((k) => at2 - Number(k.match(/\/(\d+)$/)?.[1] ?? 0) < windowMs).length;
     if (recent >= max2)
       return "cap";
     let gkeys = [];
@@ -13577,13 +14250,13 @@ var _RunStore = class {
     if (group) {
       gkeys = await this.kv.keys(gprefix);
       const times = gkeys.map((k) => Number(k.slice(gprefix.length).split("_")[0]));
-      if (times.filter((t) => at - t < windowMs).length >= max2)
+      if (times.filter((t) => at2 - t < windowMs).length >= max2)
         return "cap";
     }
-    await this.kv.put(`${prefix}${safe2}/${at}`, { at });
+    await this.kv.put(`${prefix}${safe2}/${at2}`, { at: at2 });
     if (group) {
-      await this.kv.put(`${gprefix}${at}_${kvSafe(runId)}`, { at }).catch(quiet("store"));
-      await pruneOld(this.kv, gkeys, gprefix, at, windowMs * 2);
+      await this.kv.put(`${gprefix}${at2}_${kvSafe(runId)}`, { at: at2 }).catch(quiet("store"));
+      await pruneOld(this.kv, gkeys, gprefix, at2, windowMs * 2);
     }
     return "new";
   }
@@ -13594,16 +14267,16 @@ var _RunStore = class {
    * window (`alertflood-notice/<window>`), so the caller posts one "holding back" message, never more.
    * No CAS in the KV store, so two engines at the same instant can overshoot by one each; never by more.
    */
-  async claimFlood(at, max2, windowMs = 36e5) {
+  async claimFlood(at2, max2, windowMs = 36e5) {
     const keys = await this.kv.keys(ALERT_FLOOD_PREFIX);
     const times = keys.map((k) => Number(k.slice(ALERT_FLOOD_PREFIX.length).split("_")[0]));
-    const recent = times.filter((t) => at - t < windowMs).length;
-    await pruneOld(this.kv, keys, ALERT_FLOOD_PREFIX, at, windowMs * 2);
+    const recent = times.filter((t) => at2 - t < windowMs).length;
+    await pruneOld(this.kv, keys, ALERT_FLOOD_PREFIX, at2, windowMs * 2);
     if (recent >= max2) {
-      const nk = `${ALERT_FLOOD_NOTICE_PREFIX}${Math.floor(at / windowMs)}`;
+      const nk = `${ALERT_FLOOD_NOTICE_PREFIX}${Math.floor(at2 / windowMs)}`;
       const seen = await this.kv.get(nk).catch(quiet("store"));
       if (!seen)
-        await this.kv.put(nk, { at, count: recent }).catch(quiet("store"));
+        await this.kv.put(nk, { at: at2, count: recent }).catch(quiet("store"));
       if (!seen) {
         const old = await this.kv.keys(ALERT_FLOOD_NOTICE_PREFIX).catch(quiet("store", []));
         for (const k of old.filter((k2) => k2 !== nk).slice(0, 5))
@@ -13611,7 +14284,7 @@ var _RunStore = class {
       }
       return { ok: false, notice: !seen, count: recent };
     }
-    await this.kv.put(`${ALERT_FLOOD_PREFIX}${at}_${Math.random().toString(36).slice(2, 7)}`, { at });
+    await this.kv.put(`${ALERT_FLOOD_PREFIX}${at2}_${Math.random().toString(36).slice(2, 7)}`, { at: at2 });
     return { ok: true, notice: false, count: recent + 1 };
   }
   async ackCommands(keys) {
@@ -13794,7 +14467,7 @@ async function applyCommand(input, cmd, deps) {
   const now = deps.now();
   if (input.appliedCommands?.includes(cmd.id))
     return input;
-  const run = clone(input);
+  const run = clone2(input);
   if (run.config.delivery === "collect" && run.config.collect)
     deps = { ...deps, api: collectApi(deps.api, run) };
   run.appliedCommands = [...run.appliedCommands ?? [], cmd.id].slice(-50);
@@ -13853,11 +14526,11 @@ async function applyCommand(input, cmd, deps) {
       delete run.pauseWhy;
       run.startNow = true;
       const left = leafChunks(run.chunks).filter((c) => c.status === "pending").length;
-      const at = pickUpPoint(run);
+      const at2 = pickUpPoint(run);
       const mark = run.pauses?.[run.pauses.length - 1];
       if (mark && mark.resumedAt === void 0)
-        Object.assign(mark, { resumedAt: now, nextChunk: at.next?.id, nextEarliest: at.next?.earliest, doneBefore: at.done });
-      log(run, now, "info", `Resumed by ${cmd.by ?? "user"}. ${left} ${left === 1 ? "chunk" : "chunks"} to go${at.next ? `, picking up at ${at.next.id} (from ${new Date(at.next.earliest * 1e3).toISOString()}); the ${at.done} finished ${at.done === 1 ? "chunk is" : "chunks are"} kept and nothing runs twice` : ""}.`);
+        Object.assign(mark, { resumedAt: now, nextChunk: at2.next?.id, nextEarliest: at2.next?.earliest, doneBefore: at2.done });
+      log(run, now, "info", `Resumed by ${cmd.by ?? "user"}. ${left} ${left === 1 ? "chunk" : "chunks"} to go${at2.next ? `, picking up at ${at2.next.id} (from ${new Date(at2.next.earliest * 1e3).toISOString()}); the ${at2.done} finished ${at2.done === 1 ? "chunk is" : "chunks are"} kept and nothing runs twice` : ""}.`);
       break;
     }
     case "resize": {
@@ -14247,60 +14920,60 @@ var HEARTBEAT_MS = 6e4;
 var SAVE_FAIL_LIMIT = 5;
 var SAVE_FAIL_WINDOW_MS = 10 * 6e4;
 var SLIM_LOG = 40;
-async function driveRun(runId, opts) {
-  const now = opts.now ?? Date.now;
-  const loaded = await opts.store.getRun(runId);
+async function driveRun(runId, opts2) {
+  const now = opts2.now ?? Date.now;
+  const loaded = await opts2.store.getRun(runId);
   if (!loaded) {
-    await opts.store.kv.delete(`active/${opts.engine}/${runId}`);
+    await opts2.store.kv.delete(`active/${opts2.engine}/${runId}`);
     return void 0;
   }
-  if (loaded.engine !== opts.engine)
+  if (loaded.engine !== opts2.engine)
     return loaded;
   if (!canDrive(loaded))
     return loaded;
   const wasActive = needsEngine(loaded);
   const deps = {
-    api: opts.api,
+    api: opts2.api,
     now,
-    engine: opts.engine,
-    canSpend: opts.canSpend,
-    memberIds: opts.memberIds,
-    sharing: opts.sharing,
-    otherSearches: opts.otherSearches,
-    peers: opts.peers,
-    checkpoint: (r) => opts.store.putRunDoc(r),
-    markAlertSearches: (ids, at) => markAlertSearches(opts.store.kv, ids, at),
-    noteObjects: (objs, r) => noteObjects(opts.store.kv, objs, r, now()).catch(quiet("driver")),
+    engine: opts2.engine,
+    canSpend: opts2.canSpend,
+    memberIds: opts2.memberIds,
+    sharing: opts2.sharing,
+    otherSearches: opts2.otherSearches,
+    peers: opts2.peers,
+    checkpoint: (r) => opts2.store.putRunDoc(r),
+    markAlertSearches: (ids, at2) => markAlertSearches(opts2.store.kv, ids, at2),
+    noteObjects: (objs, r) => noteObjects(opts2.store.kv, objs, r, now()).catch(quiet("driver")),
     // 1.3.134: the run's (or its copy's or schedule's) limit first, then the workspace's flood gate.
-    claimAlert: async (rid, key, at, limit) => {
-      const c = await opts.store.claimAlert(rid, key, at, limit.max, limit.windowMs, limit.group);
+    claimAlert: async (rid, key, at2, limit) => {
+      const c = await opts2.store.claimAlert(rid, key, at2, limit.max, limit.windowMs, limit.group);
       if (c !== "new")
         return c;
-      return await passFloodGate(opts.store, (m) => opts.api.postSystemMessage(m), at) ? "new" : "flood";
+      return await passFloodGate(opts2.store, (m) => opts2.api.postSystemMessage(m), at2) ? "new" : "flood";
     },
-    floodGate: (at) => passFloodGate(opts.store, (m) => opts.api.postSystemMessage(m), at),
-    routeInUse: (routeId, except) => opts.store.runsUsingRoute(routeId, except),
-    outputInUse: (group, outputId, except) => opts.store.runsUsingOutput(group, outputId, except),
-    objectRecord: (group, kind, id) => opts.store.kv.get(recordKey(group, kind, id)),
+    floodGate: (at2) => passFloodGate(opts2.store, (m) => opts2.api.postSystemMessage(m), at2),
+    routeInUse: (routeId, except) => opts2.store.runsUsingRoute(routeId, except),
+    outputInUse: (group, outputId, except) => opts2.store.runsUsingOutput(group, outputId, except),
+    objectRecord: (group, kind, id) => opts2.store.kv.get(recordKey(group, kind, id)),
     // 1.3.152: shared scale-ups (shared/engine/scale.ts), one record per Worker Group.
     scaleHolds: {
-      get: (group) => opts.store.kv.get(scaleHoldKey(group)),
-      put: (hold2) => opts.store.kv.put(scaleHoldKey(hold2.group), hold2),
-      delete: (group) => opts.store.kv.delete(scaleHoldKey(group))
+      get: (group) => opts2.store.kv.get(scaleHoldKey(group)),
+      put: (hold2) => opts2.store.kv.put(scaleHoldKey(hold2.group), hold2),
+      delete: (group) => opts2.store.kv.delete(scaleHoldKey(group))
     },
     lock: async (name, ttlMs) => {
-      const holder = `${opts.engine}:${runId}:${now()}`;
-      if (!await opts.store.acquireLease(name, holder, ttlMs, now()))
+      const holder = `${opts2.engine}:${runId}:${now()}`;
+      if (!await opts2.store.acquireLease(name, holder, ttlMs, now()))
         return void 0;
-      return () => opts.store.releaseLease(name, holder).catch(quiet("driver"));
+      return () => opts2.store.releaseLease(name, holder).catch(quiet("driver"));
     }
   };
   let run = loaded;
-  const { commands, keys } = await opts.store.peekCommands(runId);
+  const { commands, keys } = await opts2.store.peekCommands(runId);
   if (loaded.after && loaded.status === "running" && !loaded.chunks.some((c) => c.attempts > 0)) {
     let prev;
     try {
-      prev = await opts.store.getRun(loaded.after);
+      prev = await opts2.store.getRun(loaded.after);
     } catch (quietErr) {
       noteQuiet("driver", quietErr);
       return loaded;
@@ -14314,8 +14987,8 @@ async function driveRun(runId, opts) {
         dirty = true;
       }
       if (dirty)
-        await opts.store.saveRun(run, { wasActive });
-      await opts.store.ackCommands(keys);
+        await opts2.store.saveRun(run, { wasActive });
+      await opts2.store.ackCommands(keys);
       return run;
     }
   }
@@ -14324,22 +14997,22 @@ async function driveRun(runId, opts) {
   const { run: next, changed } = await stepRun(run, deps);
   const heartbeatDue = now() - (loaded.heartbeat?.at ?? 0) >= HEARTBEAT_MS;
   if (changed || commands.length) {
-    await saveOrHalt(opts, next, { wasActive, engineChanged: next.engine !== loaded.engine }, commands.some((c) => c.type === "stop"), now());
+    await saveOrHalt(opts2, next, { wasActive, engineChanged: next.engine !== loaded.engine }, commands.some((c) => c.type === "stop"), now());
   } else if (!needsEngine(next)) {
-    await opts.store.kv.delete(`active/${opts.engine}/${next.id}`);
+    await opts2.store.kv.delete(`active/${opts2.engine}/${next.id}`);
   } else if (heartbeatDue) {
-    await opts.store.putRunDoc(next);
+    await opts2.store.putRunDoc(next);
   }
-  await opts.store.ackCommands(keys);
+  await opts2.store.ackCommands(keys);
   return next;
 }
-async function saveOrHalt(opts, run, saveOpts, stopping, now) {
+async function saveOrHalt(opts2, run, saveOpts, stopping, now) {
   try {
-    await opts.store.saveRun(run, saveOpts);
+    await opts2.store.saveRun(run, saveOpts);
     return;
   } catch (e) {
     const message = errMsg(e);
-    const kv = opts.store.kv;
+    const kv = opts2.store.kv;
     const key = `${SAVE_ERROR_PREFIX}${run.id}`;
     const prev = await kv.get(key).catch(quiet("driver"));
     const fresh = prev && now - prev.at < SAVE_FAIL_WINDOW_MS;
@@ -14350,13 +15023,13 @@ async function saveOrHalt(opts, run, saveOpts, stopping, now) {
         log: [...run.log.slice(-SLIM_LOG), { at: now, level: "error", message: `The engine couldn't save this run (${message}), so it saved it with only the last ${SLIM_LOG} log lines.` }]
       };
       try {
-        await opts.store.saveRun(slim, saveOpts);
+        await opts2.store.saveRun(slim, saveOpts);
         await kv.put(key, { ...err2, slimmed: true }).catch(quiet("driver"));
         return;
       } catch (quietErr) {
         noteQuiet("driver", quietErr);
         err2.halted = true;
-        await kv.delete(`active/${opts.engine}/${run.id}`).catch(quiet("driver"));
+        await kv.delete(`active/${opts2.engine}/${run.id}`).catch(quiet("driver"));
         await kv.put(`runs/sum/${run.id}`, summarize(run)).catch(quiet("driver"));
       }
     }
@@ -14493,11 +15166,11 @@ var COPY_POLL_SECONDS = 60;
 var BEHIND_ALERT_EVERY_SECONDS = 6 * 3600;
 var isCopy = (s) => !!s.copy;
 var FINISHED4 = /* @__PURE__ */ new Set(["completed", "completed_with_errors", "failed", "canceled"]);
-function copyTarget(spec, at) {
-  return Math.floor((at - spec.settleSeconds) / spec.windowSeconds) * spec.windowSeconds;
+function copyTarget(spec, at2) {
+  return Math.floor((at2 - spec.settleSeconds) / spec.windowSeconds) * spec.windowSeconds;
 }
-function nextWindowAt(spec, at) {
-  return copyTarget(spec, at) + spec.windowSeconds + spec.settleSeconds;
+function nextWindowAt(spec, at2) {
+  return copyTarget(spec, at2) + spec.windowSeconds + spec.settleSeconds;
 }
 function windowLabel(seconds) {
   return COPY_WINDOWS.find((w) => w.seconds === seconds)?.label ?? chunkLabelOf(seconds);
@@ -14537,14 +15210,14 @@ function runEvents(run) {
   }
   return any ? n4 : void 0;
 }
-function copyStep(s, at, last, nowMs, opts = {}) {
+function copyStep(s, at2, last, nowMs, opts2 = {}) {
   const spec = { ...s.copy, history: [...s.copy.history] };
   const w = spec.windowSeconds;
   let note2;
   if (last && spec.runId === last.id) {
     if (!FINISHED4.has(last.status)) {
-      const behind2 = Math.max(0, Math.round((copyTarget(spec, at) - Math.max(spec.copiedUntil, last.config.latest)) / w));
-      return { spec: { ...spec, behindWindows: behind2 }, nextAt: at + COPY_POLL_SECONDS, behind: behind2, alertBehind: false, prune: [] };
+      const behind2 = Math.max(0, Math.round((copyTarget(spec, at2) - Math.max(spec.copiedUntil, last.config.latest)) / w));
+      return { spec: { ...spec, behindWindows: behind2 }, nextAt: at2 + COPY_POLL_SECONDS, behind: behind2, alertBehind: false, prune: [] };
     }
     const until = lastGoodEnd(last) ?? last.config.earliest;
     const rec = spec.history.find((h) => h.runId === last.id);
@@ -14559,12 +15232,12 @@ function copyStep(s, at, last, nowMs, opts = {}) {
     if (until < last.config.latest)
       note2 = `The last run copied up to ${iso(until)}; the next one copies again from there.`;
   }
-  const target2 = copyTarget(spec, at);
+  const target2 = copyTarget(spec, at2);
   const waiting = Math.max(0, Math.round((target2 - spec.copiedUntil) / w));
   spec.backfill = waiting > backfillAfter(spec);
   let range;
   if (target2 > spec.copiedUntil) {
-    const cap = spec.backfill ? opts.maxBackfillSeconds ?? Infinity : spec.catchUpWindows * w;
+    const cap = spec.backfill ? opts2.maxBackfillSeconds ?? Infinity : spec.catchUpWindows * w;
     const latest = Math.min(target2, spec.copiedUntil + Math.max(w, Math.floor(cap / w) * w));
     range = { earliest: spec.copiedUntil, latest, backfill: spec.backfill };
   }
@@ -14572,22 +15245,22 @@ function copyStep(s, at, last, nowMs, opts = {}) {
   spec.behindWindows = range ? waiting : 0;
   const keptUp = spec.history.some((h) => !h.backfill && h.status === "completed");
   const late = keptUp && spec.behindAlertWindows > 0 && waiting > spec.behindAlertWindows;
-  const alertBehind = late && (!spec.behindAlertedAt || at - spec.behindAlertedAt >= BEHIND_ALERT_EVERY_SECONDS);
+  const alertBehind = late && (!spec.behindAlertedAt || at2 - spec.behindAlertedAt >= BEHIND_ALERT_EVERY_SECONDS);
   if (alertBehind)
-    spec.behindAlertedAt = at;
+    spec.behindAlertedAt = at2;
   if (!late)
     delete spec.behindAlertedAt;
   if (range) {
-    const id = scheduledRunId(s.id, at);
+    const id = scheduledRunId(s.id, at2);
     spec.runId = id;
     spec.history.unshift({ earliest: range.earliest, latest: range.latest, runId: id, status: "running", at: nowMs, ...range.backfill ? { backfill: true } : {} });
     spec.history = spec.history.slice(0, COPY_HISTORY);
   }
   const prune = s.runIds.slice(KEEP_COPY_RUNS - 1).filter((id) => id !== spec.runId).slice(-PRUNE_PER_FIRE);
-  const nextAt = range || behind > 0 ? at + COPY_POLL_SECONDS : nextWindowAt(spec, at);
+  const nextAt = range || behind > 0 ? at2 + COPY_POLL_SECONDS : nextWindowAt(spec, at2);
   return { spec, ...range ? { range } : {}, nextAt, behind, alertBehind, prune, ...note2 ? { note: note2 } : {} };
 }
-function copyRunFor(s, at, range, nowMs) {
+function copyRunFor(s, at2, range, nowMs) {
   const w = s.copy.windowSeconds;
   const config = {
     ...s.config,
@@ -14600,15 +15273,15 @@ function copyRunFor(s, at, range, nowMs) {
     ...range.backfill ? {} : { chunkSeconds: w, chunkLabel: windowLabel(w), adaptive: false, autoSplit: s.config.autoSplit },
     name: `${s.name} \xB7 ${range.backfill ? "backfill " : ""}${iso(range.earliest)} to ${iso(range.latest)} UTC`
   };
-  return createRun(config, "backend", scheduledRunId(s.id, at), nowMs, `copy "${s.name}"`);
+  return createRun(config, "backend", scheduledRunId(s.id, at2), nowMs, `copy "${s.name}"`);
 }
-function behindMessage(s, waiting, at) {
+function behindMessage(s, waiting, at2) {
   return {
-    id: `chunker-copy-${s.id}-behind-${at}`,
+    id: `chunker-copy-${s.id}-behind-${at2}`,
     severity: "warn",
     title: `Chunker copy "${s.name}" is behind`,
     text: `${waiting} windows of ${windowLabel(s.copy.windowSeconds)} are complete but not copied yet (copied up to ${iso(s.copy.copiedUntil)} UTC). It catches up ${s.copy.catchUpWindows} windows per run; open Continuous Copy in Chunker to see why.`,
-    time: at * 1e3
+    time: at2 * 1e3
   };
 }
 function iso(sec) {
@@ -14616,11 +15289,11 @@ function iso(sec) {
 }
 
 // shared/schedule/scheduler.ts
-async function fireDueSchedules(store, opts) {
+async function fireDueSchedules(store, opts2) {
   const out = { started: [], errors: [] };
-  const due = await store.dueSchedules(Math.floor(opts.now / 1e3));
+  const due = await store.dueSchedules(Math.floor(opts2.now / 1e3));
   for (const d of due) {
-    if (!opts.canSpend())
+    if (!opts2.canSpend())
       break;
     if (d.id.startsWith(LATE_WAKE_PREFIX)) {
       try {
@@ -14634,7 +15307,7 @@ async function fireDueSchedules(store, opts) {
       continue;
     }
     const lease = `schedule-${d.id}`;
-    if (!await store.acquireLease(lease, opts.holder, opts.leaseMs, opts.now))
+    if (!await store.acquireLease(lease, opts2.holder, opts2.leaseMs, opts2.now))
       continue;
     try {
       const s = await store.getSchedule(d.id);
@@ -14646,10 +15319,10 @@ async function fireDueSchedules(store, opts) {
       }
       const prev = { nextAt: s.nextAt, enabled: s.enabled };
       if (isCopy(s)) {
-        await fireCopy(store, s, d.at, prev, opts, out);
+        await fireCopy(store, s, d.at, prev, opts2, out);
         continue;
       }
-      const next = { ...s, updatedAt: opts.now };
+      const next = { ...s, updatedAt: opts2.now };
       const problems = validateSchedule({ ...s, mode: s.mode, startAt: d.at }, await store.settings(), -Infinity).filter((e) => !/in the past/.test(e));
       if (problems.length) {
         next.enabled = false;
@@ -14686,12 +15359,12 @@ async function fireDueSchedules(store, opts) {
     } catch (e) {
       out.errors.push(`${d.id}: ${errMsg(e)}`);
     } finally {
-      await store.releaseLease(lease, opts.holder).catch(quiet("scheduler"));
+      await store.releaseLease(lease, opts2.holder).catch(quiet("scheduler"));
     }
   }
   return out;
 }
-async function fireCopy(store, s, at, prev, opts, out) {
+async function fireCopy(store, s, at2, prev, opts2, out) {
   const settings = await store.settings();
   let last;
   if (s.copy.runId) {
@@ -14699,18 +15372,18 @@ async function fireCopy(store, s, at, prev, opts, out) {
       last = await store.getRun(s.copy.runId);
     } catch (e) {
       noteQuiet("scheduler", e);
-      await store.saveSchedule({ ...s, nextAt: at + COPY_POLL_SECONDS, updatedAt: opts.now }, prev);
+      await store.saveSchedule({ ...s, nextAt: at2 + COPY_POLL_SECONDS, updatedAt: opts2.now }, prev);
       return;
     }
   }
-  const step = copyStep(s, at, last, opts.now, { maxBackfillSeconds: maxChunksOf(settings) * s.config.chunkSeconds });
-  const next = { ...s, copy: step.spec, nextAt: step.nextAt, lastError: void 0, updatedAt: opts.now };
+  const step = copyStep(s, at2, last, opts2.now, { maxBackfillSeconds: maxChunksOf(settings) * s.config.chunkSeconds });
+  const next = { ...s, copy: step.spec, nextAt: step.nextAt, lastError: void 0, updatedAt: opts2.now };
   if (step.range) {
-    const run = copyRunFor(s, at, step.range, opts.now);
+    const run = copyRunFor(s, at2, step.range, opts2.now);
     const problems = [...validateCopy(next.copy, s.config), ...validateConfig(run.config, settings).filter((e) => !/end time|in the future|chunks\. The limit/.test(e))];
     if (problems.length) {
       next.enabled = false;
-      next.lastError = `Not started at ${new Date(at * 1e3).toISOString()}: ${problems.join(" ")} The copy was paused.`;
+      next.lastError = `Not started at ${new Date(at2 * 1e3).toISOString()}: ${problems.join(" ")} The copy was paused.`;
       next.copy = { ...s.copy };
       await store.saveSchedule(next, prev);
       out.errors.push(`${s.id}: ${problems.join(" ")}`);
@@ -14718,7 +15391,7 @@ async function fireCopy(store, s, at, prev, opts, out) {
     }
     if (!await store.getRun(run.id))
       await store.saveRun(run);
-    next.lastAt = at;
+    next.lastAt = at2;
     next.lastRunId = run.id;
     next.runIds = [run.id, ...s.runIds.filter((r) => r !== run.id && !step.prune.includes(r))].slice(0, 200);
     out.started.push(run.id);
@@ -14729,8 +15402,8 @@ async function fireCopy(store, s, at, prev, opts, out) {
     if (!r || ["completed", "completed_with_errors", "failed", "canceled"].includes(r.status))
       await store.deleteRun(id, { archive: false }).catch(quiet("scheduler"));
   }
-  if (step.alertBehind && opts.notify)
-    await opts.notify(behindMessage(next, next.copy.behindWindows ?? step.behind, at)).catch(quiet("scheduler"));
+  if (step.alertBehind && opts2.notify)
+    await opts2.notify(behindMessage(next, next.copy.behindWindows ?? step.behind, at2)).catch(quiet("scheduler"));
 }
 
 // shared/bench/benchModel.ts
@@ -14768,21 +15441,21 @@ function builtTargets(b) {
   return base.flatMap((t) => {
     if (t.stored !== "whole")
       return [t];
-    const arr = { ...t, key: arraysKey(t.key), label: `${t.label}, Records as arrays`, arrays: true, variantOf: t.key };
-    return both ? [{ ...t, label: `${t.label}, mv-expand` }, arr] : [{ ...arr, key: t.key, variantOf: void 0 }];
+    const arr2 = { ...t, key: arraysKey(t.key), label: `${t.label}, Records as arrays`, arrays: true, variantOf: t.key };
+    return both ? [{ ...t, label: `${t.label}, mv-expand` }, arr2] : [{ ...arr2, key: t.key, variantOf: void 0 }];
   });
 }
 function baseTargets(b) {
-  const arr = !!b.spec.source.array;
-  const both = arr && new Set(b.copies.map((c) => c.shape)).size > 1;
+  const arr2 = !!b.spec.source.array;
+  const both = arr2 && new Set(b.copies.map((c) => c.shape)).size > 1;
   const many = (b.spec.others ?? []).length > 0;
   return [
-    { key: "source", label: many ? `Baseline: ${b.spec.source.datasetId}` : `Source: ${b.spec.source.datasetId}`, datasetId: b.spec.source.datasetId, stored: arr ? "whole" : "flat", role: "source" },
+    { key: "source", label: many ? `Baseline: ${b.spec.source.datasetId}` : `Source: ${b.spec.source.datasetId}`, datasetId: b.spec.source.datasetId, stored: arr2 ? "whole" : "flat", role: "source" },
     ...(b.spec.others ?? []).map((o) => ({
       key: o.key,
       label: otherLabel(o),
       datasetId: o.datasetId,
-      stored: arr && o.hasArray ? "whole" : "flat",
+      stored: arr2 && o.hasArray ? "whole" : "flat",
       role: "other",
       ...o.earliest !== void 0 && o.latest !== void 0 && (o.earliest !== b.spec.earliest || o.latest !== b.spec.latest) ? { earliest: o.earliest, latest: o.latest } : {},
       ...o.from ? { from: o.from } : {}
@@ -14791,7 +15464,7 @@ function baseTargets(b) {
       key: c.key,
       label: copyLabel(c, both),
       datasetId: c.datasetId,
-      stored: !arr ? "flat" : c.shape,
+      stored: !arr2 ? "flat" : c.shape,
       role: c.dest
     }))
   ];
@@ -15243,9 +15916,9 @@ function copyChunk(seconds) {
   const sizes = [[300, "5m"], [900, "15m"], [1800, "30m"], [3600, "1h"], [7200, "2h"], [21600, "6h"]];
   return (sizes.find(([s]) => seconds / s <= 24) ?? sizes[sizes.length - 1])[1];
 }
-function checkQuery2(t, array, opts = {}) {
+function checkQuery2(t, array, opts2 = {}) {
   const base = `dataset=${kqlString(t.datasetId)}`;
-  if (opts.records && t.stored === "whole" && array) {
+  if (opts2.records && t.stored === "whole" && array) {
     return `${base} | ${arrayLengthStage(array)} | summarize events=count(), records=sum(_bench_n), first=min(_time), last=max(_time)`;
   }
   return `${base} | summarize events=count(), first=min(_time), last=max(_time)`;
@@ -15284,7 +15957,7 @@ function gradeChecks(b, checks) {
   const problems = [];
   if (!src || src.error)
     return { checks, ok: false, problems: [`The source could not be counted${src?.error ? `: ${src.error}` : "."}`] };
-  const arr = !!b.spec.source.array;
+  const arr2 = !!b.spec.source.array;
   const empty2 = [];
   if (!src.events)
     empty2.push(`The baseline, ${b.spec.source.datasetId}, holds no events in the window.`);
@@ -15302,11 +15975,11 @@ function gradeChecks(b, checks) {
     const copy = b.copies.find((x) => x.key === c.key);
     if (!copy)
       return c;
-    const expected2 = copy.shape === "split" && arr ? src.records ?? src.events ?? 0 : src.events ?? 0;
+    const expected2 = copy.shape === "split" && arr2 ? src.records ?? src.events ?? 0 : src.events ?? 0;
     const ok = !c.error && c.events === expected2 && (c.first === void 0 || c.first >= b.spec.earliest - 1) && (c.last === void 0 || c.last < b.spec.latest + 1);
     if (!ok) {
-      const label2 = copyLabel(copy, arr);
-      problems.push(c.error ? `${label2}: ${c.error}` : c.events !== expected2 ? `${label2} holds ${numText(c.events ?? 0)} events; the source has ${numText(expected2)}${copy.shape === "split" && arr ? " records" : ""}.` : `${label2}: some events' time is outside the window (Lakehouse moves events outside a dataset's expected time range to now).`);
+      const label3 = copyLabel(copy, arr2);
+      problems.push(c.error ? `${label3}: ${c.error}` : c.events !== expected2 ? `${label3} holds ${numText(c.events ?? 0)} events; the source has ${numText(expected2)}${copy.shape === "split" && arr2 ? " records" : ""}.` : `${label3}: some events' time is outside the window (Lakehouse moves events outside a dataset's expected time range to now).`);
     }
     return { ...c, expected: expected2, ok };
   });
@@ -15632,10 +16305,10 @@ function parseChunk(chunk) {
   const unit = u === "m" ? "minutes" : u === "h" ? "hours" : "days";
   return { amount: n4, unit, seconds: n4 * { minutes: 60, hours: 3600, days: 86400 }[unit] };
 }
-function configFromSpec(spec, settings, opts) {
+function configFromSpec(spec, settings, opts2) {
   const errors = [];
-  const earliest = parseTime(spec.earliest, opts.nowSec);
-  const latest = parseTime(spec.latest ?? "now", opts.nowSec);
+  const earliest = parseTime(spec.earliest, opts2.nowSec);
+  const latest = parseTime(spec.latest ?? "now", opts2.nowSec);
   if (earliest === void 0)
     errors.push(`Can't read the start time "${spec.earliest}". Use an ISO time such as 2026-11-01T00:00:00Z, or -30d.`);
   if (latest === void 0)
@@ -15649,7 +16322,7 @@ function configFromSpec(spec, settings, opts) {
   const delivery = spec.delivery ?? "search";
   if (!SPEC_DELIVERIES.includes(delivery))
     errors.push(`Delivery must be one of ${SPEC_DELIVERIES.join(", ")}.`);
-  const size2 = spec.chunk ? parseChunk(spec.chunk) : opts.size;
+  const size2 = spec.chunk ? parseChunk(spec.chunk) : opts2.size;
   if (spec.chunk && !size2)
     errors.push(`Can't read the chunk size "${spec.chunk}". Use 15m, 1h, 1d or 1w.`);
   if (!size2)
@@ -15679,7 +16352,7 @@ function configFromSpec(spec, settings, opts) {
     ...spec.alertUrl ? { send: { group: CUSTOM_URL_GROUP, url: spec.alertUrl.trim() } } : spec.alertGroup ? { send: { group: spec.alertGroup } } : {}
   } : void 0;
   const config = {
-    name: spec.name?.trim() || `Run ${new Date(opts.nowSec * 1e3).toISOString().slice(0, 16).replace("T", " ")} UTC`,
+    name: spec.name?.trim() || `Run ${new Date(opts2.nowSec * 1e3).toISOString().slice(0, 16).replace("T", " ")} UTC`,
     query: collecting ? "" : spec.splunk ? splunkRunQuery(spec.splunk) : spec.query ?? "",
     ...collecting ? { collect: spec.collect } : {},
     ...spec.splunk ? { splunk: spec.splunk } : {},
@@ -15704,7 +16377,7 @@ function configFromSpec(spec, settings, opts) {
     } : void 0,
     lake: delivery === "lake" ? {
       lakeId: settings.lakeId,
-      datasetId: cacheDatasetId(opts.runId),
+      datasetId: cacheDatasetId(opts2.runId),
       retentionDays: settings.cacheRetentionDays,
       exportClause: settings.exportClause,
       tee,
@@ -15807,8 +16480,8 @@ function parseObjects(rows, asked) {
 // shared/bench/benchEdits.ts
 var CHECK_TIMEOUT_MS = 15 * 6e4;
 var LOG_MAX = 200;
-function benchLog(b, at, level, message) {
-  b.log.push({ at, level, message });
+function benchLog(b, at2, level, message) {
+  b.log.push({ at: at2, level, message });
   if (b.log.length > LOG_MAX)
     b.log.splice(0, b.log.length - LOG_MAX);
 }
@@ -16433,8 +17106,8 @@ function restart(b, e, now, why) {
     delete e[k];
   e.status = "pending";
 }
-async function driveBenchmarks(d, opts = {}) {
-  const ids = opts.ids ?? await d.bench.activeIds();
+async function driveBenchmarks(d, opts2 = {}) {
+  const ids = opts2.ids ?? await d.bench.activeIds();
   const errors = [];
   const active = [];
   let driven = 0;
@@ -16444,7 +17117,7 @@ async function driveBenchmarks(d, opts = {}) {
       continue;
     }
     try {
-      const cur = opts.cache?.get(id) ?? await d.bench.get(id);
+      const cur = opts2.cache?.get(id) ?? await d.bench.get(id);
       if (!cur) {
         await d.bench.kv.delete(`${BENCH_ACTIVE}${id}`).catch(quiet("engine/benchmark"));
         continue;
@@ -16471,12 +17144,12 @@ async function driveBenchmarks(d, opts = {}) {
         await d.bench.save(b);
       if (keys.length)
         await d.bench.ackCommands(keys);
-      opts.cache?.set(id, b);
+      opts2.cache?.set(id, b);
       if (benchActive(b))
         active.push(id);
       driven++;
     } catch (e) {
-      opts.cache?.delete(id);
+      opts2.cache?.delete(id);
       active.push(id);
       errors.push(`${id}: ${errMsg(e)}`);
     }
