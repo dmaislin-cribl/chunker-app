@@ -1692,9 +1692,6 @@ function suggestKeyField(fields) {
   const have = new Set(fields);
   return KEY_CANDIDATES.find((f) => have.has(f));
 }
-function canResume(config) {
-  return config.delivery === "export" && !!config.export?.tag && !!config.export.keyField && !validateKeyField(config.export.keyField);
-}
 function resumable(config) {
   return config.delivery === "export" && !!config.export?.tag && (!config.export.keyField || !validateKeyField(config.export.keyField));
 }
@@ -3321,6 +3318,7 @@ var CriblCollect = class extends CriblGroups {
   }
   /** Saves a Collector: creates it, or updates the one with the same id. */
   async saveCollector(group, job, exists) {
+    assertAppId(job.id, "Collector");
     const init = { headers: { "content-type": "application/json" }, body: JSON.stringify(job) };
     const res = exists ? await this.call(this.gp(group, `/lib/jobs/${encodeURIComponent(String(job.id))}`), { method: "PATCH", ...init }) : await this.call(this.gp(group, "/lib/jobs"), { method: "POST", ...init });
     if (!res.ok)
@@ -4786,6 +4784,8 @@ function runObjects(run) {
   if (c)
     for (const r of collectorRulesets(c.source))
       out.push({ group: c.group, kind: "ruleset", id: r });
+  if (c?.output && isAppLakeOutput(c.output))
+    out.push({ group: c.group, kind: "lake", id: c.output });
   for (const s of run.streamSetup ?? []) {
     if (s.cleanup === "completed" && !s.shared)
       continue;
@@ -6018,11 +6018,24 @@ function trialNeedsBaseline(run) {
   const land = run.config.collect?.land;
   return !!land?.dataset && !land.create && !!run.trial && !run.trial.baseline;
 }
+function derivedFrom(run, id, root) {
+  let x = run.chunks.find((c) => c.id === id);
+  for (let i = 0; x && i < 32; i++) {
+    if (x.id === root)
+      return true;
+    const from = x.splitFrom;
+    x = from ? run.chunks.find((c) => c.id === from) : void 0;
+  }
+  return false;
+}
+function trialChunks(run, root) {
+  return run.chunks.filter((c) => c.status !== "split" && derivedFrom(run, c.id, root));
+}
 function trialAllows(run, chunkId) {
   const t = run.trial;
   if (!t || t.state === "done")
     return true;
-  return t.state === "sending" && chunkId === t.chunkId && !trialNeedsBaseline(run);
+  return t.state === "sending" && derivedFrom(run, chunkId, t.chunkId) && !trialNeedsBaseline(run);
 }
 async function search(t, deps, query, earliest, latest) {
   if (deps.canSpend && !deps.canSpend(3))
@@ -6083,14 +6096,15 @@ async function stepTrial(run, deps) {
       }
       return;
     }
-    const chunk = run.chunks.find((x) => x.id === t.chunkId);
-    if (!chunk || !isChunkTerminal(chunk))
+    const parts = trialChunks(run, t.chunkId);
+    if (!parts.length || !parts.every(isChunkTerminal))
       return;
     t.sentAt = now;
-    t.sent = chunk.sentCount ?? chunk.eventCount ?? 0;
-    if (chunk.status !== "completed") {
+    t.sent = parts.reduce((a, x) => a + (x.sentCount ?? x.eventCount ?? 0), 0);
+    const bad = parts.find((x) => x.status !== "completed");
+    if (bad) {
       t.verdict = "failed";
-      t.why = `The tried window's Collector run ${chunk.status}${chunk.error ? `: ${chunk.error}` : ""}.`;
+      t.why = `The tried window's Collector run ${bad.status}${parts.length > 1 ? ` (${bad.id}, one of the ${parts.length} parts it was split into)` : ""}${bad.error ? `: ${bad.error}` : ""}.`;
       return pauseForUser(run, t, now);
     }
     if (!query || !land) {
@@ -6601,6 +6615,9 @@ async function pollChunks(run, deps) {
         log(run, now, "error", c.error, c.id);
       } else {
         c.status = "pending";
+        const tagged = run.config.delivery === "lake" || run.config.delivery === "export" && !!run.config.export?.tag;
+        if (tagged && c.splunk?.phase === "page")
+          delete c.splunk;
         log(run, now, "warn", "Launch was interrupted; launching again.", c.id);
       }
       continue;
@@ -6720,7 +6737,7 @@ async function handleStall(run, c, now, deps) {
   c.stalls = (c.stalls ?? 0) + 1;
   const mins = run.config.stallMinutes;
   const why = `Made no progress for ${mins} minutes, so its search was canceled${c.stalls > 1 ? ` (stall ${c.stalls})` : ""}.`;
-  if (canResume(run.config) && c.cacheTag) {
+  if (resumable(run.config) && c.cacheTag) {
     c.lastJobId = jobId;
     failMaybeWrote(run, c, now, why);
     return;
@@ -7151,7 +7168,7 @@ async function launchChunks(run, deps) {
       delete c.throttles;
       delete run.refusals;
     } catch (e) {
-      if (e instanceof ApiError && (e.status === 429 || e.status === 503)) {
+      if (e instanceof ApiError && (e.status === 429 || e.status === 503 && retrySafe(run))) {
         giveBack(i + 1);
         if (continuing.has(c)) {
           c.attempts += 1;
@@ -7198,6 +7215,8 @@ async function launchChunks(run, deps) {
           return giveBack(i + 1);
       } else if (!retrySafe(run) && !(e instanceof ApiError && e.status >= 400 && e.status < 500)) {
         failAttempt(run, c, now, `${msg} The search may have started anyway, so it was not run again automatically. Check the destination and Cribl Search's job list, then use Retry if needed.`, false);
+        if (e instanceof ApiError && e.status === 503)
+          return giveBack(i + 1);
       } else {
         failAttempt(run, c, now, msg, true);
       }
@@ -7240,7 +7259,50 @@ function adaptChunks(run, now) {
   return split;
 }
 
+// shared/engine/countJobs.ts
+var COUNT_POLL_GIVE_UP_MS = 10 * 6e4;
+var COUNT_JOB_MAX_MS = 30 * 6e4;
+async function dropCountJob(run, deps, k, why) {
+  const id = k.jobId;
+  delete k.jobId;
+  delete k.jobSeenAt;
+  delete k.errorSince;
+  k.error = why;
+  if (id && !await deps.api.cancelJob(id).catch(() => false))
+    rememberCancel(run, id, deps.now());
+}
+async function countJobStatus(run, deps, k) {
+  const now = deps.now();
+  k.jobSeenAt ??= now;
+  let status;
+  try {
+    status = await deps.api.jobStatus(k.jobId);
+  } catch (e) {
+    if (e instanceof ApiError && e.status === 404) {
+      delete k.jobId;
+      delete k.jobSeenAt;
+      delete k.errorSince;
+      k.error = "The count search no longer exists.";
+      return void 0;
+    }
+    k.errorSince ??= now;
+    if (now - k.errorSince >= COUNT_POLL_GIVE_UP_MS) {
+      await dropCountJob(run, deps, k, `Could not check the count search for ${COUNT_POLL_GIVE_UP_MS / 6e4} minutes: ${errMessage(e)}`);
+    }
+    return void 0;
+  }
+  delete k.errorSince;
+  if (!isTerminalJobStatus(status) && now - k.jobSeenAt >= COUNT_JOB_MAX_MS) {
+    await dropCountJob(run, deps, k, `The count search was still running after ${COUNT_JOB_MAX_MS / 6e4} minutes, so it was canceled.`);
+    return void 0;
+  }
+  if (isTerminalJobStatus(status))
+    delete k.jobSeenAt;
+  return status;
+}
+
 // shared/engine/arrival.ts
+var ARRIVAL_JOB_GRACE_MS = 5 * 6e4;
 var CHECKED = /* @__PURE__ */ new Set(["completed", "completed_with_errors", "canceled", "failed"]);
 var utc = (ms2) => new Date(ms2).toISOString().replace("T", " ").slice(0, 19);
 function scheduleArrival(run, now) {
@@ -7326,17 +7388,8 @@ async function runArrival(run, deps) {
       continue;
     if (deps.canSpend && !deps.canSpend(3))
       return;
-    let status;
-    try {
-      status = await deps.api.jobStatus(t.jobId);
-    } catch (e) {
-      if (e instanceof ApiError && e.status === 404) {
-        delete t.jobId;
-        t.error = "The count search no longer exists.";
-      }
-      continue;
-    }
-    if (!isTerminalJobStatus(status))
+    const status = await countJobStatus(run, deps, t);
+    if (!status || !isTerminalJobStatus(status))
       continue;
     const jobId = t.jobId;
     delete t.jobId;
@@ -7360,6 +7413,11 @@ async function runArrival(run, deps) {
     }
   }
   const late = now >= (ac.giveUpAt ?? Infinity);
+  if (now >= (ac.giveUpAt ?? Infinity) + ARRIVAL_JOB_GRACE_MS) {
+    for (const t of ac.targets)
+      if (t.jobId)
+        await dropCountJob(run, deps, t, "The count search was still running when the check stopped waiting, so it was canceled.");
+  }
   if (late) {
     for (const t of ac.targets)
       if (!t.jobId && !targetDone(t))
@@ -8106,17 +8164,8 @@ async function checkCounts(run, deps) {
       continue;
     if (deps.canSpend && !deps.canSpend(3))
       return;
-    let status;
-    try {
-      status = await deps.api.jobStatus(k.jobId);
-    } catch (e) {
-      if (e instanceof ApiError && e.status === 404) {
-        delete k.jobId;
-        k.error = "The count search no longer exists.";
-      }
-      continue;
-    }
-    if (!isTerminalJobStatus(status))
+    const status = await countJobStatus(run, deps, k);
+    if (!status || !isTerminalJobStatus(status))
       continue;
     const jobId = k.jobId;
     delete k.jobId;
@@ -8424,6 +8473,19 @@ function giveUp(run, c, now) {
   c.error = clip(`Could not count what the earlier attempts wrote${why ? `: ${why}` : ""}. Retry counts again and then writes only the missing events.`);
   log(run, now, "error", `Failed: ${c.error}`, c.id);
 }
+function uncanceledJob(run, c) {
+  const pending = new Set(run.pendingCancels ?? []);
+  if (!pending.size)
+    return void 0;
+  let x = c;
+  for (let i = 0; x && i < 32; i++) {
+    if (x.lastJobId && pending.has(x.lastJobId))
+      return x.lastJobId;
+    const from = x.splitFrom ?? x.partOf;
+    x = from ? run.chunks.find((y) => y.id === from) : void 0;
+  }
+  return void 0;
+}
 async function countResumes(run, deps) {
   if (!resumable(run.config) || !run.chunks.some((c) => c.resume))
     return;
@@ -8529,6 +8591,20 @@ async function countResumes(run, deps) {
     }
     if ((c.notBefore ?? 0) > now)
       continue;
+    const waiting = uncanceledJob(run, c);
+    if (waiting) {
+      if (deps.canSpend && !deps.canSpend(3))
+        return;
+      const ended = await deps.api.jobStatus(waiting).then(isTerminalJobStatus, (e) => e instanceof ApiError && e.status === 404);
+      if (!ended) {
+        if (r.waitJob !== waiting)
+          log(run, now, "info", `Waiting for the failed attempt's search ${waiting} to stop before counting what it wrote: its cancel hasn't gone through yet.`, c.id);
+        r.waitJob = waiting;
+        c.notBefore = now + 15e3;
+        continue;
+      }
+    }
+    delete r.waitJob;
     if ((r.tries ?? 0) >= RESUME_COUNT_TRIES) {
       giveUp(run, c, now);
       continue;
@@ -8649,8 +8725,14 @@ async function sendAndCleanup(run, deps) {
       const tags = leafChunks(run.chunks).map((c) => c.cacheTag).filter((t) => !!t);
       cache.send = "running";
       delete cache.sendJobId;
-      if (deps.checkpoint)
-        await deps.checkpoint(run);
+      if (deps.checkpoint) {
+        try {
+          await deps.checkpoint(run);
+        } catch (e) {
+          cache.send = "pending";
+          throw e;
+        }
+      }
       try {
         cache.sendJobId = await deps.api.createJob(finalSendQuery(lake.datasetId, tags, target2, run.config.maxResults, run.id), run.config.earliest, run.config.latest);
         cache.sendJobStatus = "new";
@@ -8777,12 +8859,24 @@ async function prepareDestination(run, d, deps, now) {
       created = await createLakeDatasetLogged(run, deps, x.lakeId ?? "default", x.datasetId, x.create, `Created by Chunker for run "${run.config.name}".`);
     }
     cache.destReady = [...cache.destReady ?? [], d.id];
+    if (cache.destErrorSince) {
+      delete cache.destErrorSince[d.id];
+      if (!Object.keys(cache.destErrorSince).length)
+        delete cache.destErrorSince;
+    }
     log(run, now, "info", created ? `Created ${describeDestination(d)}.` : `${describeDestination(d)} already exists; delivering into it.`);
     return true;
   } catch (e) {
-    if (isTransient(e))
+    const since = (cache.destErrorSince ??= {})[d.id] ??= now;
+    if (isTransient(e) && now - since <= CREATE_RETRY_MS) {
+      if (since === now)
+        log(run, now, "warn", `Could not create ${describeDestination(d)} yet (${errMessage(e)}). Trying again for up to ${CREATE_RETRY_MS / 6e4} minutes.`);
       return false;
-    const reason = `Could not create ${describeDestination(d)}: ${permissionHint(errMessage(e)) ?? errMessage(e)}`;
+    }
+    delete cache.destErrorSince[d.id];
+    if (!Object.keys(cache.destErrorSince).length)
+      delete cache.destErrorSince;
+    const reason = `Could not create ${describeDestination(d)}${isTransient(e) ? ` after trying for ${CREATE_RETRY_MS / 6e4} minutes` : ""}: ${permissionHint(errMessage(e)) ?? errMessage(e)}`;
     for (const b of cache.deliveries ?? [])
       if (b.dest === d.id && b.status === "pending")
         failBatch(b, now, reason);
@@ -8878,8 +8972,17 @@ async function deliverAll(run, deps) {
     delete b.events;
     delete b.dropped;
     b.tryTag = d.kind !== "stream" && d.export?.tag ? deliveryTag(run.id, b, b.tries) : void 0;
-    if (deps.checkpoint)
-      await deps.checkpoint(run);
+    if (deps.checkpoint) {
+      try {
+        await deps.checkpoint(run);
+      } catch (e) {
+        b.status = "pending";
+        b.tries--;
+        delete b.startedAt;
+        delete b.tryTag;
+        throw e;
+      }
+    }
     try {
       b.jobId = await deps.api.createJob(deliveryQuery(lake.datasetId, run.id, b, d, run.config.maxResults, b.tryTag), b.earliest, b.latest);
       b.jobStatus = "new";
@@ -8956,17 +9059,8 @@ async function runLateRecount(run, deps) {
       continue;
     if (deps.canSpend && !deps.canSpend(3))
       return;
-    let status;
-    try {
-      status = await deps.api.jobStatus(k.jobId);
-    } catch (e) {
-      if (e instanceof ApiError && e.status === 404) {
-        delete k.jobId;
-        k.error = "The count search no longer exists.";
-      }
-      continue;
-    }
-    if (!isTerminalJobStatus(status))
+    const status = await countJobStatus(run, deps, k);
+    if (!status || !isTerminalJobStatus(status))
       continue;
     const jobId = k.jobId;
     delete k.jobId;
@@ -9264,6 +9358,13 @@ async function setupCollect(run, deps) {
       throw new Refused("This Stream Replay run has no Collector set.");
     const g = cfg.group;
     if (s.commit && !s.deployedAt) {
+      const live = await deps.api.groupConfigVersion(g);
+      if (live && !sameVersion(live, s.commit) && (!s.baseVersion || !sameVersion(live, s.baseVersion))) {
+        log(run, deps.now(), "info", `Worker Group ${g} was deployed since the app committed ${s.commit.slice(0, 7)} (it now runs ${live.slice(0, 7)}), so the app didn't deploy its older commit over it.`);
+        s.commit = live;
+        s.deployedAt = deps.now();
+        return false;
+      }
       await deps.api.deployGroup(g, s.commit);
       s.deployedAt = deps.now();
       log(run, deps.now(), "info", `Deployed Worker Group ${g} (${s.commit.slice(0, 7)}), the commit with Collector ${s.jobId}.`);
@@ -9339,6 +9440,12 @@ async function setupCollect(run, deps) {
     }
     const want = cfg.source.kind === "saved" ? void 0 : buildCollector(cfg.source, `Saved by the Chunker app for Stream Replay (first used by run ${run.config.name}).`);
     const jobsSame = !want || !!have && sameCollector(have, want);
+    if (want && have && !jobsSame && !s.saved) {
+      const rec = await deps.objectRecord?.(g, "collector", id).catch(quiet("engine/collect"));
+      if (rec?.keep || /^Made in Chunker/.test(String(have.description ?? ""))) {
+        return hold(run, s, now, `Worker Group ${g} already has a Collector ${id} that is kept (made with Create Collector, or marked Keep on the Stream map), and it reads something else, so the app won't change it. Rename or remove it in Stream, or pick it as A saved Collector, and the run carries on by itself.`, "commit");
+      }
+    }
     const resumeCommit = (!!s.saved || !!s.rulesetSaved || !!s.outputSaved) && jobsSame && rsSame && outSame;
     const note2 = (savedJobs, savedRules) => deps.noteObjects?.([
       ...isSaved ? [] : [{ group: g, kind: "collector", id, saved: savedJobs }],
@@ -9368,6 +9475,12 @@ async function setupCollect(run, deps) {
     const others = undeployedChanges(g, changed, before);
     if (others.length)
       return hold(run, s, now, `Worker Group ${g} has changes committed but not deployed (${shortFiles(others, g)}). A deploy makes every commit up to it live, so deploying ${what} would make those live too. Deploy or revert them in Stream and the run carries on by itself.`, "deploy");
+    if (resumeCommit && s.wroteDiffs) {
+      const now2 = await diffPrints(deps.api, g, Object.keys(s.wroteDiffs));
+      const edited = Object.keys(s.wroteDiffs).filter((f) => now2[f] !== s.wroteDiffs[f]);
+      if (edited.length)
+        return hold(run, s, now, `${shortFiles(edited, g)} in Worker Group ${g} changed since the app wrote ${what} there, perhaps by someone else. Cribl commits whole files, so committing now would take that change along. Commit or undo it in Stream and the run carries on by itself.`, "commit");
+    }
     if (s.hold)
       endHold(run, s, now);
     if (!resumeCommit) {
@@ -9397,6 +9510,13 @@ async function setupCollect(run, deps) {
       await note2(jobsNow, rulesNow);
     }
     const after = await deps.api.versionStatus(g);
+    if (!resumeCommit) {
+      const files = (after ? statusPaths(after) : []).filter((p) => p.startsWith(`groups/${g}/`) && mine(p) && !theirs.includes(p));
+      if (files.length) {
+        s.wroteDiffs = await diffPrints(deps.api, g, files);
+        await deps.checkpoint?.(run);
+      }
+    }
     const ours = (after ? statusPaths(after) : []).filter((p) => p.startsWith(`groups/${g}/`) && mine(p) && (wroteBefore(p) || !theirs.includes(p)));
     const leftAlone = (after ? statusPaths(after) : []).filter((p) => p.startsWith(`groups/${g}/`) && !ours.includes(p));
     if (!resumeCommit && !jobsSame && cfg.source.kind !== "saved")
@@ -9405,6 +9525,10 @@ async function setupCollect(run, deps) {
       ready(run, deps.now(), `Collector ${id} has nothing to commit in Worker Group ${g}; starting now.`);
       return true;
     }
+    const since = s.baseVersion ? await deps.api.filesChangedSince(g, s.baseVersion).catch(quiet("engine/collect")) : void 0;
+    const lateOthers = undeployedChanges(g, since, after);
+    if (lateOthers.length)
+      return hold(run, s, deps.now(), `Worker Group ${g} got changes committed but not deployed (${shortFiles(lateOthers, g)}) while the app saved ${what}. A deploy makes every commit up to it live, so the app waits. Deploy or revert them in Stream and the run carries on by itself.`, "deploy");
     const named2 = [writesJobs ? `Collector ${id}` : "", wantRs && writesRules ? `Event Breaker ruleset ${String(wantRs.id)}` : "", writesOuts && wantOut ? `Lake Destination ${String(wantOut.id)}` : ""].filter(Boolean).join(" and ");
     const commit = await deps.api.commitFiles(g, ours, `Chunker: ${named2} for Stream Replay run ${run.config.name}`);
     if (!commit) {
@@ -9438,6 +9562,12 @@ async function setupCollect(run, deps) {
     log(run, now, "error", s.error);
     return false;
   }
+}
+async function diffPrints(api, group, files) {
+  const out = {};
+  for (const f of files)
+    out[f] = confHash(await api.versionDiff(group, f).catch(quiet("engine/collect")) ?? null);
+  return out;
 }
 function target(cfg) {
   if (cfg.land)
@@ -9630,6 +9760,28 @@ function approvedCollectors(run) {
 
 // shared/engine/scale.ts
 var size = (rate) => `${mbpsOf(rate)} MB/s (${numText(rate)} GB a day)`;
+var SCALE_LOCK_MS = 6e4;
+function liveHolders(h, now, except) {
+  return Object.entries(h?.holders ?? {}).filter(([id, by]) => id !== except && by > now).map(([id]) => id);
+}
+function liveHoldersMap(h, now) {
+  return Object.fromEntries(Object.entries(h?.holders ?? {}).filter(([, by]) => by > now));
+}
+async function dropHolder(deps, group, runId, now) {
+  const h = await deps.scaleHolds?.get(group).catch(quiet("engine/scale"));
+  if (!h?.holders[runId])
+    return;
+  const holders = liveHoldersMap(h, now);
+  delete holders[runId];
+  await (Object.keys(holders).length ? deps.scaleHolds.put({ ...h, holders, at: now }) : deps.scaleHolds.delete(group)).catch(quiet("engine/scale"));
+}
+var runsText = (ids) => `${ids.slice(0, 3).join(", ")}${ids.length > 3 ? ` and ${ids.length - 3} more` : ""}`;
+async function lockScale(deps, group) {
+  if (!deps.scaleHolds || !deps.lock)
+    return void 0;
+  const release = await deps.lock(`scale/${group}`, SCALE_LOCK_MS);
+  return release ?? false;
+}
 function scalePending(run) {
   const want = run.config.delivery === "collect" ? run.config.collect?.scale : void 0;
   if (!want)
@@ -9651,16 +9803,47 @@ async function stepScale(run, deps) {
     return false;
   try {
     if (!run.scale || run.scale.state === "pending") {
+      const release = await lockScale(deps, group);
+      if (release === false)
+        return false;
+      try {
+        return await scaleUp(run, deps, group, want, now);
+      } finally {
+        await release?.();
+      }
+    }
+    return await waitReady(run, deps, group, now);
+  } catch (e) {
+    return scaleFailed(run, deps, group, want, now, e);
+  }
+}
+async function scaleUp(run, deps, group, want, now) {
+  {
+    {
       const sz = await deps.api.groupSize(group);
       if (!sz?.managed || !sz.estimatedIngestRate) {
         run.scale = { group, from: sz?.estimatedIngestRate ?? 0, to: want.to, state: "skipped", note: `${group} is not a Cribl-managed group, so its size can't be changed from here.` };
         log(run, now, "warn", `Scale up skipped: ${run.scale.note} The run goes on at the size it has.`);
         return true;
       }
+      const hours = Math.min(48, Math.max(1, want.maxHours ?? SCALE_MAX_HOURS));
+      const restoreBy = run.scale?.restoreBy ?? now + hours * 36e5;
+      const hold2 = await deps.scaleHolds?.get(group);
+      const current = hold2 && hold2.to === sz.estimatedIngestRate ? hold2 : void 0;
+      const others = liveHolders(current, now, run.id);
+      const original = others.length || current?.holders[run.id] ? current.from : sz.estimatedIngestRate;
       if (run.scale?.requestedAt && run.scale.from && sz.estimatedIngestRate === want.to) {
         run.scale.applied = true;
         run.scale.state = "waiting";
         run.scale.checkedAt = now;
+        await deps.scaleHolds?.put({ group, from: current?.from ?? run.scale.from, to: sz.estimatedIngestRate, holders: { ...liveHoldersMap(current, now), [run.id]: restoreBy }, at: now });
+        return false;
+      }
+      if (sz.estimatedIngestRate >= want.to && (others.length || current && current.from < sz.estimatedIngestRate)) {
+        run.scale = { group, from: original, to: sz.estimatedIngestRate, state: "waiting", joined: true, applied: true, before: sz.processes, target: processesFor(sz.estimatedIngestRate) ?? 0, requestedAt: now, checkedAt: now, restoreBy };
+        await deps.checkpoint?.(run);
+        await deps.scaleHolds.put({ group, from: original, to: sz.estimatedIngestRate, holders: { ...liveHoldersMap(current, now), [run.id]: restoreBy }, at: now });
+        log(run, now, "info", `Worker Group ${group} is already scaled up to ${size(sz.estimatedIngestRate)}${others.length ? ` for ${runsText(others)}` : ""}; this run shares it. The group goes back to ${size(original)} when the last run using it ends. The first chunk starts once the Workers are healthy.`);
         return false;
       }
       if (sz.estimatedIngestRate >= want.to) {
@@ -9669,16 +9852,20 @@ async function stepScale(run, deps) {
         await fill(run, deps, sz.processes, now);
         return true;
       }
-      const hours = Math.min(48, Math.max(1, want.maxHours ?? SCALE_MAX_HOURS));
-      run.scale = { group, from: sz.estimatedIngestRate, to: want.to, state: "pending", ...run.scale?.tries ? { tries: run.scale.tries } : {}, before: sz.processes, target: processesFor(want.to) ?? 0, requestedAt: now, restoreBy: now + hours * 36e5 };
+      run.scale = { group, from: original, to: want.to, state: "pending", ...run.scale?.tries ? { tries: run.scale.tries } : {}, ...others.length ? { joined: true } : {}, before: sz.processes, target: processesFor(want.to) ?? 0, requestedAt: now, restoreBy };
       run.scale.applied = true;
       await deps.checkpoint?.(run);
+      await deps.scaleHolds?.put({ group, from: original, to: want.to, holders: { ...liveHoldersMap(current, now), [run.id]: restoreBy }, at: now });
       await deps.api.resizeGroup(group, want.to);
       run.scale.state = "waiting";
       run.scale.checkedAt = now;
-      log(run, now, "info", `Scaling Worker Group ${group} up from ${size(run.scale.from)} to ${size(want.to)} for this run. The first chunk starts once the new Workers are healthy (usually a few minutes). The original size is put back when the run ends, or by ${new Date(run.scale.restoreBy).toISOString().slice(0, 16).replace("T", " ")} UTC at the latest.`);
+      log(run, now, "info", others.length ? `Scaling Worker Group ${group} further up from ${size(sz.estimatedIngestRate)} (set for ${runsText(others)}) to ${size(want.to)} for this run. The group goes back to ${size(original)} when the last run using it ends, or by ${new Date(restoreBy).toISOString().slice(0, 16).replace("T", " ")} UTC at the latest.` : `Scaling Worker Group ${group} up from ${size(run.scale.from)} to ${size(want.to)} for this run. The first chunk starts once the new Workers are healthy (usually a few minutes). The original size is put back when the run ends, or by ${new Date(restoreBy).toISOString().slice(0, 16).replace("T", " ")} UTC at the latest.`);
       return false;
     }
+  }
+}
+async function waitReady(run, deps, group, now) {
+  {
     const s = run.scale;
     s.checkedAt = now;
     const [ws, version] = await Promise.all([deps.api.groupWorkers(group), deps.api.groupConfigVersion(group).catch(quiet("engine/scale"))]);
@@ -9707,10 +9894,21 @@ async function stepScale(run, deps) {
     log(run, now, "info", `Worker Group ${group} is ready at ${size(s.to)}: ${r.healthy} healthy Workers, ${r.processes} Worker Processes, after ${Math.round((now - (s.requestedAt ?? now)) / 1e3)} seconds.`);
     await fill(run, deps, r.processes, now);
     return true;
-  } catch (e) {
+  }
+}
+async function scaleFailed(run, deps, group, want, now, e) {
+  {
     const msg = errMessage(e);
     const s = run.scale;
     if (s && s.state === "pending" && s.applied) {
+      const sz = await deps.api.groupSize(group).catch(quiet("engine/scale"));
+      if (sz?.estimatedIngestRate === want.to) {
+        s.state = "waiting";
+        s.checkedAt = now;
+        delete s.retryAt;
+        log(run, now, "info", `The resize of ${group} answered with an error (${msg}), but the group now has ${size(want.to)}: waiting for the new Workers.`);
+        return false;
+      }
       s.applied = false;
       s.tries = (s.tries ?? 0) + 1;
       if (s.tries < 2) {
@@ -9721,6 +9919,7 @@ async function stepScale(run, deps) {
       s.state = "failed";
       s.error = msg;
       log(run, now, "warn", `Could not scale ${group} up (${msg}). The run goes on at ${size(s.from)}.`);
+      await dropHolder(deps, group, run.id, now);
       return true;
     }
     if (!s) {
@@ -9758,19 +9957,51 @@ async function restoreScale(run, deps) {
     return;
   const now = deps.now();
   const early = s.restoreBy !== void 0 && now >= s.restoreBy && run.status !== "completed" && run.status !== "completed_with_errors" && run.status !== "failed" && run.status !== "canceled";
+  const release = await lockScale(deps, s.group);
+  if (release === false) {
+    s.retryAt = now + SCALE_POLL_MS;
+    return;
+  }
   s.state = "restoring";
   try {
     const sz = await deps.api.groupSize(s.group);
-    const plan = restorePlan(s, sz?.estimatedIngestRate);
+    let target2 = s;
+    const hold2 = deps.scaleHolds ? await deps.scaleHolds.get(s.group) : void 0;
+    if (hold2?.holders[run.id] !== void 0) {
+      const holders = liveHoldersMap(hold2, now);
+      delete holders[run.id];
+      const others = Object.keys(holders);
+      if (others.length && hold2.to === sz?.estimatedIngestRate) {
+        await deps.scaleHolds.put({ ...hold2, holders, at: now });
+        s.state = "kept";
+        s.applied = false;
+        s.handedTo = others;
+        delete s.error;
+        delete s.retryAt;
+        s.note = `${runsText(others)} still ${others.length === 1 ? "uses" : "use"} the bigger size, so the last of them puts ${s.group} back to ${size(hold2.from)}.`;
+        log(run, now, "info", `Scale up: ${s.note}`);
+        return;
+      }
+      target2 = { from: hold2.from, to: hold2.to };
+      s.from = hold2.from;
+      s.to = hold2.to;
+    }
+    const plan = restorePlan(target2, sz?.estimatedIngestRate);
+    const done = async () => {
+      if (hold2?.holders[run.id] !== void 0)
+        await deps.scaleHolds.delete(s.group).catch(quiet("engine/scale"));
+    };
     if (plan === "changed") {
       s.state = "kept";
       s.applied = false;
       s.note = `Someone changed ${s.group}'s size to ${sz?.estimatedIngestRate ? size(sz.estimatedIngestRate) : "another size"} while the run ran, so the app left it as it is.`;
       log(run, now, "warn", `Scale up: ${s.note}`);
+      await done();
       return;
     }
     if (plan === "restore")
       await deps.api.resizeGroup(s.group, s.from);
+    await done();
     s.state = "restored";
     s.applied = false;
     s.restoredAt = now;
@@ -9785,12 +10016,15 @@ async function restoreScale(run, deps) {
     s.error = msg;
     if (s.restoreTries >= SCALE_RESTORE_TRIES) {
       s.state = "failed";
+      await dropHolder(deps, s.group, run.id, now);
       log(run, now, "error", `Could not put Worker Group ${s.group} back to ${size(s.from)} after ${s.restoreTries} tries (${msg}). Set it in Stream: Worker Group Settings, or use Put size back on the run page.`);
       return;
     }
     s.state = "ready";
     s.retryAt = now + Math.min(10 * 6e4, SCALE_POLL_MS * 2 ** s.restoreTries);
     log(run, now, "warn", `Could not put Worker Group ${s.group} back to ${size(s.from)} yet (${msg}). Trying again.`);
+  } finally {
+    await release?.();
   }
 }
 
@@ -9845,6 +10079,29 @@ async function stopRun(run, deps, now, message) {
       await cancel(c.check.jobId);
       delete c.check.jobId;
     }
+  await cancelSideSearches(run.chunks, cancel);
+  if (run.trial?.jobId) {
+    await cancel(run.trial.jobId);
+    delete run.trial.jobId;
+  }
+  if (run.restore) {
+    if (run.restore.countJob) {
+      await cancel(run.restore.countJob);
+      delete run.restore.countJob;
+    }
+    for (const id of Object.values(run.restore.statusJobs ?? {}))
+      await cancel(id);
+    delete run.restore.statusJobs;
+  }
+  for (const t of run.arrivalCheck?.targets ?? [])
+    if (t.jobId) {
+      await cancel(t.jobId);
+      delete t.jobId;
+    }
+  if (run.dataProbe?.jobId) {
+    await cancel(run.dataProbe.jobId);
+    run.dataProbe = { at: run.dataProbe.at, before: run.dataProbe.before, found: true };
+  }
   if (run.countCheck && (run.countCheck.state === "pending" || run.countCheck.state === "running")) {
     run.countCheck.state = "skipped";
     run.countCheck.finishedAt = now;
@@ -9854,19 +10111,44 @@ async function stopRun(run, deps, now, message) {
   const left = run.pendingCancels?.length ?? 0;
   log(run, now, "info", `${message}${left ? ` ${left} ${left === 1 ? "search" : "searches"} could not be canceled yet; the engine keeps trying.` : ""}`);
 }
+async function cancelSideSearches(chunks, cancel) {
+  for (const c of chunks) {
+    if (c.resume?.jobId) {
+      await cancel(c.resume.jobId);
+      delete c.resume.jobId;
+    }
+    if (c.resume?.keyJobId) {
+      await cancel(c.resume.keyJobId);
+      delete c.resume.keyJobId;
+    }
+    if (c.late?.jobId) {
+      await cancel(c.late.jobId);
+      delete c.late.jobId;
+    }
+  }
+}
 async function skipChunks(run, deps, now, ids, by) {
   const want = new Set(ids);
   const picked = leafChunks(run.chunks).filter((c) => want.has(c.id) && !isChunkTerminal(c));
   if (!picked.length)
     return;
   let stopped = 0;
+  const cancel = async (id) => {
+    if (deps.canSpend && !deps.canSpend(1))
+      rememberCancel(run, id, now);
+    else if (!await deps.api.cancelJob(id))
+      rememberCancel(run, id, now);
+  };
+  await cancelSideSearches(picked, cancel);
+  for (const c of picked)
+    if (c.check?.jobId) {
+      await cancel(c.check.jobId);
+      delete c.check.jobId;
+    }
   for (const c of picked) {
     if (c.status === "running" || c.status === "launching") {
       if (c.jobId) {
-        if (deps.canSpend && !deps.canSpend(1))
-          rememberCancel(run, c.jobId, now);
-        else if (!await deps.api.cancelJob(c.jobId))
-          rememberCancel(run, c.jobId, now);
+        await cancel(c.jobId);
         c.lastJobId = c.jobId;
         delete c.jobId;
       }
@@ -9908,6 +10190,7 @@ async function stopCanceledOutside(run, deps, now, o) {
 
 // shared/engine/dataStart.ts
 var EMPTY_STREAK = 3;
+var PROBE_TIMEOUT_MS = 5 * 6e4;
 function probeable(cfg) {
   return !cfg.source && cfg.delivery !== "collect" && !cfg.splunk && /\bdataset\s*=/.test(firstStage(cfg.query));
 }
@@ -9970,21 +10253,42 @@ async function skipBeforeData(run, deps) {
     if (n4)
       log(run, now, "info", `Marked ${n4} chunk${n4 === 1 ? "" : "s"} before the data's first event (${utc2(first)}) as done with no data, without searching them.`);
   }
+  const p = run.dataProbe;
+  if (p?.jobId && p.found === void 0) {
+    if (deps.canSpend && !deps.canSpend(2))
+      return;
+    try {
+      const status = await deps.api.jobStatus(p.jobId);
+      if (!isTerminalJobStatus(status)) {
+        if (now - p.at < PROBE_TIMEOUT_MS)
+          return;
+        await deps.api.cancelJob(p.jobId).catch(quiet("engine/dataStart"));
+        throw new Error(`no answer in ${PROBE_TIMEOUT_MS / 6e4} minutes`);
+      }
+      if (status !== "completed")
+        throw new Error(`the search ${status}`);
+      const found = (await deps.api.results(p.jobId, 1)).rows.length > 0;
+      run.dataProbe = { at: p.at, before: p.before, found };
+      if (found) {
+        log(run, now, "info", `The last ${EMPTY_STREAK} chunks found nothing, but there is older data before ${utc2(p.before)}, so the run carries on.`);
+        return;
+      }
+      const n4 = markNoData(run, p.before, now);
+      log(run, now, "info", `The last ${EMPTY_STREAK} chunks found nothing and one search found no data at all before ${utc2(p.before)}, so ${n4} older chunk${n4 === 1 ? " was" : "s were"} marked done with no data instead of searched.`);
+    } catch (e) {
+      run.dataProbe = { at: p.at, before: p.before, found: true };
+      log(run, now, "warn", `Couldn't check for older data (${errMessage(e)}); searching every chunk.`);
+    }
+    return;
+  }
   const before = probeDue(run);
   if (before === void 0)
     return;
-  if (deps.canSpend && !deps.canSpend(4))
+  if (deps.canSpend && !deps.canSpend(1))
     return;
   try {
-    const r = await deps.api.runAndWait(`${firstStage(run.config.query)} | limit 1`, run.config.earliest, before, 1, 12e4);
-    const found = r.rows.length > 0;
-    run.dataProbe = { at: now, before, found };
-    if (found) {
-      log(run, now, "info", `The last ${EMPTY_STREAK} chunks found nothing, but there is older data before ${utc2(before)}, so the run carries on.`);
-      return;
-    }
-    const n4 = markNoData(run, before, now);
-    log(run, now, "info", `The last ${EMPTY_STREAK} chunks found nothing and one search found no data at all before ${utc2(before)}, so ${n4} older chunk${n4 === 1 ? " was" : "s were"} marked done with no data instead of searched.`);
+    const jobId = await deps.api.createJob(`${firstStage(run.config.query)} | limit 1`, run.config.earliest, before);
+    run.dataProbe = { at: now, before, jobId };
   } catch (e) {
     run.dataProbe = { at: now, before, found: true };
     log(run, now, "warn", `Couldn't check for older data (${errMessage(e)}); searching every chunk.`);
@@ -10344,13 +10648,24 @@ async function setupStreamRouting(run, deps) {
           if (!await deps.api.streamPipelineExists(s.group, pipeline)) {
             throw new SetupRefused(pipeline === PASSTHRU ? `Worker Group ${s.group} has no ${PASSTHRU} Pipeline. Restore Stream's default passthru Pipeline, or set up Stream yourself.` : `Worker Group ${s.group} has no Pipeline ${pipeline}. Pick one the group has, or passthru.`);
           }
-          const files = configFiles(s.group, { router: touchesOutputs(s), input: enable || s.enabledSource });
+          const files = configFiles(s.group, { router: !!s.routerId || lakeMissing.length > 0, input: enable || s.enabledSource });
           if (s.shared && !enable && !s.written) {
             const table = await deps.api.routesTable(s.group);
             const inPlace = !lakeMissing.length && routeInPlace(table, buildRoute(s, run.config.name)) && (!s.routerId || routerInPlace(rawOutputs, buildRouter(s)));
             if (inPlace) {
               const pending = pendingConflicts(await deps.api.versionStatus(s.group), files);
               if (!pending.length) {
+                const live2 = await deps.api.groupConfigVersion(s.group).catch(quiet("engine/stream"));
+                const undeployed = live2 ? await deps.api.filesChangedSince(s.group, live2).catch(quiet("engine/stream")) : void 0;
+                const waiting = undeployed?.filter((f) => files.includes(f)) ?? [];
+                if (live2 && waiting.length) {
+                  s.baseVersion = live2;
+                  s.awaiting = "deploy";
+                  s.commitFiles = waiting;
+                  s.retryAt = now + AWAIT_POLL_MS;
+                  log(run, now, "warn", `On hold: the reusable Route ${s.routeId} is committed in Worker Group ${s.group} but not deployed yet (${shortFiles(waiting)}). Deploy ${s.group} in Stream; the run starts sending by itself once ${s.group} runs that version.`);
+                  continue;
+                }
                 s.state = "ready";
                 delete s.broken;
                 delete s.error;
@@ -10362,6 +10677,7 @@ async function setupStreamRouting(run, deps) {
               }
               s.baseVersion = await deps.api.groupConfigVersion(s.group);
               s.awaiting = "commit";
+              s.commitFiles = pending;
               s.retryAt = now + AWAIT_POLL_MS;
               log(run, now, "warn", `On hold: the reusable Route ${s.routeId} is in Worker Group ${s.group}, but ${shortFiles(pending)} ${pending.length === 1 ? "is" : "are"} not committed yet. Commit and deploy ${s.group} in Stream; the run starts sending by itself once ${s.group} runs that version.`);
               continue;
@@ -10456,7 +10772,7 @@ async function setupStreamRouting(run, deps) {
 async function checkAwaiting(run, s, deps) {
   const now = deps.now();
   s.retryAt = now + AWAIT_POLL_MS;
-  const files = configFiles(s.group, { router: touchesOutputs(s), input: !!s.enabledSource });
+  const files = s.commitFiles?.length ? s.commitFiles : configFiles(s.group, { router: touchesOutputs(s), input: !!s.enabledSource });
   let pending;
   let live;
   try {
@@ -10539,6 +10855,12 @@ async function cleanupStreamRouting(run, deps) {
       const want = s.cleanupMode ?? routingOf(run, s)?.reuseCleanup ?? "keep";
       const users = want !== "keep" && deps.routeInUse ? await deps.routeInUse(s.routeId, run.id).catch(quiet("engine/stream")) : void 0;
       const ours = s.state === "ready" || !!s.written && !s.reused;
+      const kept = want !== "keep" && s.reused && deps.objectRecord ? (await deps.objectRecord(s.group, "route", s.routeId).catch(quiet("engine/stream")))?.keep === true : false;
+      if (kept) {
+        s.cleanup = "skipped";
+        log(run, now, "info", `Kept the reusable Route ${s.routeId} in Worker Group ${s.group}: it is marked Keep on the Stream map, and this run only reused it.`);
+        continue;
+      }
       if (want === "keep" || !deps.routeInUse || !users || users.length || !ours) {
         s.cleanup = "skipped";
         if (s.state === "ready") {
@@ -10577,8 +10899,13 @@ async function cleanupStreamRouting(run, deps) {
           s.othersInFiles = theirs.length ? theirs : void 0;
         }
         const table = await deps.api.routesTable(s.group);
+        let wrote = false;
         if (hasRoute(table, s.routeId, false)) {
-          await changeRoutingTable(deps, s.group, (t) => withoutRoute(t, s.routeId, mode), (t) => mode === "remove" ? !hasRoute(t, s.routeId, false) : hasRoute(t, s.routeId, false) && !hasRoute(t, s.routeId));
+          const already = mode === "remove" ? false : !hasRoute(table, s.routeId);
+          if (!already) {
+            await changeRoutingTable(deps, s.group, (t) => withoutRoute(t, s.routeId, mode), (t) => mode === "remove" ? !hasRoute(t, s.routeId, false) : hasRoute(t, s.routeId, false) && !hasRoute(t, s.routeId));
+            wrote = true;
+          }
         }
         const removed = [];
         const keptLake = [];
@@ -10590,8 +10917,9 @@ async function cleanupStreamRouting(run, deps) {
           const lake = (s.createdOutputs ?? []).filter((id) => !s.removedOutputs?.includes(id));
           if (lake.length) {
             const [after, outputs] = await Promise.all([deps.api.routesTable(s.group), deps.api.streamOutputs(s.group)]);
+            const senders = await senderConfs(deps.api, s.group);
             for (const id of lake) {
-              if (outputUsed(id, after, outputs, s.routerId)) {
+              if (!senders || outputUsed(id, after, outputs, s.routerId, senders) || (await deps.outputInUse?.(s.group, id, run.id))?.length) {
                 keptLake.push(id);
                 continue;
               }
@@ -10602,6 +10930,16 @@ async function cleanupStreamRouting(run, deps) {
           }
         }
         const files = configFiles(s.group, { router: mode === "remove" && (!!s.routerId || removed.length > 0) });
+        if (!wrote && !removed.length && st && !pendingConflicts(st, files).length) {
+          s.cleanup = "completed";
+          s.written = mode === "disable";
+          delete s.cleanupUncommitted;
+          delete s.commitFiles;
+          delete s.error;
+          routingRetryDone(s);
+          log(run, deps.now(), "info", `Route ${s.routeId} was already ${mode === "remove" ? "gone from" : "turned off in"} Worker Group ${s.group}, so there was nothing to clean up or commit.`);
+          continue;
+        }
         const verb = mode === "remove" ? "Removed" : "Disabled";
         const what = `Route ${s.routeId}${removed.length ? `, ${removed.join(", ")}` : s.routerId && mode !== "remove" ? ` (Output Router ${s.routerId} kept, unused)` : ""} in Worker Group ${s.group}`;
         s.cleanupUncommitted = true;
@@ -10629,10 +10967,23 @@ async function cleanupStreamRouting(run, deps) {
     }
   }
 }
-function outputUsed(id, table, outputs, ownRouter) {
+function outputUsed(id, table, outputs, ownRouter, more) {
   if ((table.routes ?? []).some((r) => r.output === id))
     return true;
-  return outputs.some((o) => o.id !== ownRouter && o.id !== id && JSON.stringify(o.rules ?? o.conf ?? "").includes(`"${id}"`));
+  if (outputs.some((o) => o.id !== ownRouter && o.id !== id && (o.defaultId === id || JSON.stringify(o.rules ?? o.conf ?? "").includes(`"${id}"`))))
+    return true;
+  if ((more?.inputs ?? []).some((i) => Array.isArray(i.connections) && i.connections.some((c) => c?.output === id)))
+    return true;
+  return (more?.jobs ?? []).some((j) => j.input?.output === id);
+}
+async function senderConfs(api, group) {
+  try {
+    const [inputs, jobs] = await Promise.all([api.streamInputs(group), api.streamJobs(group)]);
+    return { inputs, jobs };
+  } catch (e) {
+    noteQuiet("engine/stream", e);
+    return void 0;
+  }
 }
 function reactivateRouting(run) {
   for (const s of run.streamSetup ?? []) {
@@ -10856,7 +11207,15 @@ async function commitOwn(api, group, kinds, before, message, deploy) {
   const leftAlone = paths.filter((p) => !files.includes(p));
   if (!files.length)
     return { files, leftAlone };
+  let late = [];
+  if (deploy) {
+    const live = await api.groupConfigVersion(group).catch(quiet("streamObjects"));
+    const changed = live ? await api.filesChangedSince(group, live).catch(quiet("streamObjects")) : void 0;
+    late = undeployedChanges(group, changed, after);
+  }
   const commit = await api.commitFiles(group, files, message.slice(0, 200));
+  if (late.length)
+    return { commit, files, leftAlone, deployed: false, undeployedOthers: late };
   if (!commit || !deploy)
     return { commit, files, leftAlone, deployed: false };
   await api.deployGroup(group, commit);
@@ -13048,6 +13407,23 @@ var _RunStore = class {
     }
     return names;
   }
+  /** 1.3.152: active runs (other than `exceptRunId`) that send to Destination `outputId` in `group`: a Stream Replay
+   * landing (`collect.output`) or a routed setup. Routes alone don't show the landing, which goes through the Collector. */
+  async runsUsingOutput(group, outputId, exceptRunId) {
+    const ids = [.../* @__PURE__ */ new Set([...await this.activeRunIds("browser"), ...await this.activeRunIds("backend")])].filter((id) => id !== exceptRunId);
+    const names = [];
+    for (const id of ids) {
+      const r = await this.getRun(id);
+      if (!r || !needsEngine(r))
+        continue;
+      const c = r.config.collect;
+      const landing = c?.group === group && c.output === outputId;
+      const routed = (r.streamSetup ?? []).some((s) => s.group === group && s.cleanup !== "completed" && (s.outputs.includes(outputId) || s.createdOutputs?.includes(outputId)));
+      if (landing || routed)
+        names.push(r.config.name);
+    }
+    return names;
+  }
   async summaries() {
     const scanned = await this.kv.scan("runs/sum/").catch(quiet("store"));
     if (scanned)
@@ -13430,6 +13806,10 @@ async function applyCommand(input, cmd, deps) {
   const wasActive = needsEngine(run);
   switch (cmd.type) {
     case "stop": {
+      if (TERMINAL.has(run.status)) {
+        log(run, now, "info", `Ignored a stop by ${cmd.by ?? "user"}: the run had already finished (${run.status.replace(/_/g, " ")}).`);
+        break;
+      }
       await stopRun(run, deps, now, `Stopped by ${cmd.by ?? "user"}.`);
       break;
     }
@@ -13614,6 +13994,13 @@ async function applyCommand(input, cmd, deps) {
       if (run.config.delivery === "lake" && run.cache?.send === "completed") {
         log(run, now, "warn", `Re-run of ${pick.map((c) => c.id).join(", ")} refused: this run's cache was already sent, and sending again would send every chunk twice. Start a new run for the window instead.`);
         break;
+      }
+      if (run.config.delivery === "lake" && run.cache?.deliveries?.length) {
+        if (run.cache.deliveries.some((b) => b.status === "completed" || b.status === "running")) {
+          log(run, now, "warn", `Re-run of ${pick.map((c) => c.id).join(", ")} refused: part of this run's cache was already delivered, and delivering again would deliver those events twice. Start a new run for the window instead.`);
+          break;
+        }
+        delete run.cache.deliveries;
       }
       const unfinished = [];
       for (const c of pick) {
@@ -13855,6 +14242,7 @@ function halveAll(run, chunks, now) {
 }
 
 // shared/app/driver.ts
+var scaleHoldKey = (group) => `scalehold/${group.replace(/[^A-Za-z0-9_.-]/g, "_")}`;
 var HEARTBEAT_MS = 6e4;
 var SAVE_FAIL_LIMIT = 5;
 var SAVE_FAIL_WINDOW_MS = 10 * 6e4;
@@ -13892,6 +14280,14 @@ async function driveRun(runId, opts) {
     },
     floodGate: (at) => passFloodGate(opts.store, (m) => opts.api.postSystemMessage(m), at),
     routeInUse: (routeId, except) => opts.store.runsUsingRoute(routeId, except),
+    outputInUse: (group, outputId, except) => opts.store.runsUsingOutput(group, outputId, except),
+    objectRecord: (group, kind, id) => opts.store.kv.get(recordKey(group, kind, id)),
+    // 1.3.152: shared scale-ups (shared/engine/scale.ts), one record per Worker Group.
+    scaleHolds: {
+      get: (group) => opts.store.kv.get(scaleHoldKey(group)),
+      put: (hold2) => opts.store.kv.put(scaleHoldKey(hold2.group), hold2),
+      delete: (group) => opts.store.kv.delete(scaleHoldKey(group))
+    },
     lock: async (name, ttlMs) => {
       const holder = `${opts.engine}:${runId}:${now()}`;
       if (!await opts.store.acquireLease(name, holder, ttlMs, now()))
@@ -14297,7 +14693,16 @@ async function fireDueSchedules(store, opts) {
 }
 async function fireCopy(store, s, at, prev, opts, out) {
   const settings = await store.settings();
-  const last = s.copy.runId ? await store.getRun(s.copy.runId).catch(quiet("scheduler")) : void 0;
+  let last;
+  if (s.copy.runId) {
+    try {
+      last = await store.getRun(s.copy.runId);
+    } catch (e) {
+      noteQuiet("scheduler", e);
+      await store.saveSchedule({ ...s, nextAt: at + COPY_POLL_SECONDS, updatedAt: opts.now }, prev);
+      return;
+    }
+  }
   const step = copyStep(s, at, last, opts.now, { maxBackfillSeconds: maxChunksOf(settings) * s.config.chunkSeconds });
   const next = { ...s, copy: step.spec, nextAt: step.nextAt, lastError: void 0, updatedAt: opts.now };
   if (step.range) {
@@ -14400,16 +14805,49 @@ var sameWindow = (b) => benchTargets(b).every((t) => t.earliest === void 0);
 var IDENT = /^[A-Za-z_][A-Za-z0-9_]*$/;
 
 // shared/bench/benchTests.ts
-var ref = (name) => IDENT.test(name) ? name : `['${name.replace(/'/g, "\\'")}']`;
+var ref = (name) => IDENT.test(name) ? name : `['${name.replace(/\\/g, "\\\\").replace(/'/g, "\\'")}']`;
 var ds3 = (c) => `dataset=${kqlString(c.dataset)}`;
 var needleOf = (c) => c.fields.needle;
 function kqlValue(v) {
   const t = v.value.trim();
   if (v.type === "boolean" && /^(true|false)$/i.test(t))
     return t.toLowerCase();
-  if (v.type === "number" && /^-?\d+(\.\d+)?(e-?\d+)?$/i.test(t))
-    return t;
+  if (v.type === "number") {
+    const n4 = plainNumber(t);
+    if (n4 !== void 0)
+      return n4;
+  }
   return kqlString(v.value);
+}
+function plainNumber(text2) {
+  const t = text2.trim();
+  if (/^-?\d+(\.\d+)?$/.test(t))
+    return t;
+  if (!/^-?(\d+(\.\d*)?|\.\d+)e[+-]?\d+$/i.test(t))
+    return void 0;
+  const m = /^(-?)(\d*)\.?(\d*)e([+-]?\d+)$/i.exec(t);
+  const [, sign, int, frac, expText] = m;
+  const exp = Number(expText);
+  let digits = `${int}${frac}`.replace(/^0+(?=\d)/, "");
+  let point = int.replace(/^0+/, "").length + exp;
+  if (int.replace(/^0+/, "") === "") {
+    const lead = frac.match(/^0*/)[0].length;
+    digits = frac.slice(lead);
+    point = exp - lead;
+  }
+  if (!digits || /^0+$/.test(digits))
+    return "0";
+  if (point > 40 || -point > 20)
+    return void 0;
+  let out;
+  if (point <= 0)
+    out = `0.${"0".repeat(-point)}${digits}`;
+  else if (point >= digits.length)
+    out = digits + "0".repeat(point - digits.length);
+  else
+    out = `${digits.slice(0, point)}.${digits.slice(point)}`;
+  out = out.includes(".") ? out.replace(/0+$/, "").replace(/\.$/, "") : out;
+  return `${sign}${out}`;
 }
 function fieldsUsed(id, f) {
   switch (id) {
@@ -14906,7 +15344,9 @@ function answerOf(test, rows, spec) {
   }
   if (test === "groupBy" || test === "top10") {
     const key = (r2) => Object.entries(r2).find(([k]) => k !== "Count" && !k.startsWith("_"))?.[1];
-    return rows.slice(0, 5).map((r2) => `${String(key(r2))}=${num2(r2.Count) ?? "?"}`).join(", ");
+    const pairs = rows.map((r2) => ({ k: String(key(r2)), n: num2(r2.Count) }));
+    pairs.sort((a, b) => (b.n ?? -1) - (a.n ?? -1) || (a.k < b.k ? -1 : a.k > b.k ? 1 : 0));
+    return pairs.slice(0, 5).map((p) => `${p.k}=${p.n ?? "?"}`).join(", ");
   }
   if (test === "timechart")
     return `${rows.length} points`;
@@ -14961,13 +15401,16 @@ function testRows(b) {
   });
 }
 function targetResults(b, rows = testRows(b)) {
-  return benchTargets(b).map((target2) => {
+  const targets = benchTargets(b);
+  const shared = rows.filter((r) => targets.every((t) => r.cells.find((c) => c.target === t.key)?.runMs !== void 0));
+  return targets.map((target2) => {
     const cells = rows.map((r) => r.cells.find((c) => c.target === target2.key)).filter(Boolean);
     const ok = cells.filter((c) => c.runMs !== void 0);
     return {
       target: target2,
       speedup: target2.key === "source" ? 1 : geoMean(ok.map((c) => c.speedup ?? NaN)),
       totalMs: ok.length ? ok.reduce((a, c) => a + c.runMs, 0) : void 0,
+      ...shared.length ? { sharedMs: shared.reduce((a, r) => a + r.cells.find((c) => c.target === target2.key).runMs, 0), sharedTests: shared.length } : {},
       wins: rows.filter((r) => r.fastest === target2.key).length,
       tests: ok.length,
       failed: cells.filter((c) => c.failed > 0 && c.runMs === void 0).length,
@@ -15284,7 +15727,9 @@ function configFromSpec(spec, settings, opts) {
     targetEvents: spec.chunk ? void 0 : spec.targetEvents,
     adaptive: spec.adaptive ?? true,
     stallMinutes: collecting ? void 0 : (spec.stallMinutes ?? DEFAULT_STALL_MINUTES) || void 0,
-    tuneConcurrency: (spec.tuneConcurrency ?? true) || void 0,
+    // 1.3.152: as New run: the default follows Settings' Auto/Manual, and `control` is always set.
+    tuneConcurrency: (spec.tuneConcurrency ?? settings.runControl !== "manual") || void 0,
+    control: spec.tuneConcurrency ?? settings.runControl !== "manual" ? "auto" : "manual",
     streamPressure: spec.streamPressure === false ? false : void 0,
     launchGapSeconds: (spec.launchGapSeconds ?? DEFAULT_LAUNCH_GAP_SECONDS) || void 0,
     ...spec.waitForEach ?? (!!exportKind && settings.exportWaitForEach !== false) ? { waitForEach: true, pauseSeconds: Math.max(0, Math.min(3600, Math.round(spec.pauseSeconds ?? settings.exportPauseSeconds ?? DEFAULT_SETTINGS.exportPauseSeconds))) } : exportKind ? { waitForEach: false } : {},
@@ -15776,7 +16221,7 @@ async function verify(b, d, now) {
       return false;
     for (const t of uncounted) {
       const w = targetWindow(s, t);
-      b.checks.push({ key: t.key, jobId: await startJob(b, d, now, { kind: "count", target: t.key, query: checkQuery2(t, s.source.array, { records: countsRecords(b, t.key) }), ...w }) });
+      b.checks.push({ key: t.key, jobId: await startJob(b, d, now, { kind: "count", target: t.key, query: checkQuery2(t, s.source.array, { records: countsRecords(b, t.key) }), ...w }), startedAt: now });
     }
     return true;
   }
@@ -15787,12 +16232,12 @@ async function verify(b, d, now) {
     for (const t of targets.filter((x) => !x.variantOf)) {
       const w = targetWindow(s, t);
       const jobId = await startJob(b, d, now, { kind: "count", target: t.key, query: checkQuery2(t, s.source.array, { records: countsRecords(b, t.key) }), ...w });
-      checks.push({ key: t.key, jobId });
+      checks.push({ key: t.key, jobId, startedAt: now });
     }
     const listable = [s.source.datasetId, ...b.copies.filter((c) => c.dest === "lake" && !c.skipped).map((c) => c.datasetId)];
     const objects = await startJob(b, d, now, { kind: "objects", query: objectsQuery(listable), earliest: s.earliest, latest: s.latest }).catch(quiet("engine/benchmark"));
     if (objects)
-      checks.push({ key: OBJECTS_KEY, jobId: objects });
+      checks.push({ key: OBJECTS_KEY, jobId: objects, startedAt: now });
     b.checks = checks;
     return true;
   }
@@ -15805,7 +16250,8 @@ async function verify(b, d, now) {
     for (const c of pending) {
       const st = states.get(c.jobId)?.status ?? await d.api.jobStatus(c.jobId).catch(quiet("engine/benchmark", "unknown"));
       if (!isTerminalJobStatus(st)) {
-        if (now - (b.verifyStartedAt ?? now) > checkTimeoutMs(b) + VERIFY_SETTLE_MS) {
+        const late = c.startedAt !== void 0 ? now - c.startedAt > checkTimeoutMs(b) : now - (b.verifyStartedAt ?? now) > checkTimeoutMs(b) + VERIFY_SETTLE_MS;
+        if (late) {
           c.error = COUNT_UNFINISHED;
           changed = true;
           await d.api.cancelJob(c.jobId).catch(quiet("engine/benchmark", false));
