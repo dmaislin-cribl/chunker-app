@@ -6352,14 +6352,16 @@ async function searchCapacity(api, user) {
   return readCapacity(api, user ? [user] : [], { running: false }).catch(quiet("stagger"));
 }
 
-// shared/run/stats.ts
-var median = (xs) => {
+// shared/math.ts
+function median(xs) {
   if (!xs.length)
     return void 0;
   const s = [...xs].sort((a, b) => a - b);
   const m = Math.floor(s.length / 2);
   return s.length % 2 ? s[m] : (s[m - 1] + s[m]) / 2;
-};
+}
+
+// shared/run/stats.ts
 function chunkEvents(c) {
   return c.sentCount ?? c.eventCount;
 }
@@ -10294,6 +10296,9 @@ function partitionAdvice(ds4) {
   };
 }
 
+// shared/report/escape.ts
+var mdCell = (v) => String(v ?? "").replace(/\|/g, "\\|").replace(/\r?\n/g, " ");
+
 // shared/run/report.ts
 var TAG_PLACEHOLDER = "<attempt tag>";
 function chunkQueries(config, runId, chunks, limit = 500) {
@@ -10308,7 +10313,7 @@ function chunkQueries(config, runId, chunks, limit = 500) {
 var iso2 = (sec) => new Date(sec * 1e3).toISOString().replace(".000Z", "Z");
 var isoMs = (ms3) => ms3 ? new Date(ms3).toISOString().replace(/\.\d{3}Z$/, "Z") : "\u2014";
 var dur = (ms3) => durationText(ms3, "units");
-var cell = (v) => String(v ?? "").replace(/\|/g, "\\|").replace(/\n/g, " ");
+var cell = mdCell;
 function runReport(run, now = Date.now()) {
   const c = run.config;
   const st = runStats(run, now);
@@ -14141,13 +14146,15 @@ var WRITE_TOOLS = [
   }
 ];
 
-// shared/bench/benchmark.ts
+// shared/bench/benchModel.ts
 var BENCH_PREFIX = "chunker_bench_";
 var BENCH_MAX_DATASETS = 8;
 var otherKey = (i) => `o${i + 1}`;
 var MAX_TIMEOUT_MINUTES = 240;
 var COUNT_UNFINISHED = "The count search did not finish.";
 var arraysKey = (key) => `${key}_arr`;
+
+// shared/bench/benchNames.ts
 function newBenchId(now = Date.now()) {
   return `b${now.toString(36)}${Math.random().toString(36).slice(2, 5)}`;
 }
@@ -14220,6 +14227,8 @@ function targetWindow(s, t2) {
   return t2?.earliest !== void 0 && t2.latest !== void 0 ? { earliest: t2.earliest, latest: t2.latest } : { earliest: s.earliest, latest: s.latest };
 }
 var sameWindow = (b) => benchTargets(b).every((t2) => t2.earliest === void 0);
+
+// shared/bench/benchSource.ts
 var RECORD_KEYS_MAX = 40;
 var TIME_FIELDS = ["eventTime", "timestamp", "@timestamp", "time", "Time", "TimeGenerated", "date", "ts"];
 var IDENT = /^[A-Za-z_][A-Za-z0-9_]*$/;
@@ -14319,6 +14328,8 @@ function pickFields(profiles) {
   const project = [groupBy, needle?.field, ...ok2.map((p) => p.name)].filter((x, i, a) => !!x && a.indexOf(x) === i).slice(0, 3);
   return { ...groupBy ? { groupBy } : {}, ...needle ? { needle } : {}, ...timeBy ? { timeBy } : {}, ...filter ? { filter } : {}, ...project.length ? { project } : {} };
 }
+
+// shared/bench/benchTests.ts
 var ref = (name) => IDENT.test(name) ? name : `['${name.replace(/'/g, "\\'")}']`;
 var ds3 = (c) => `dataset=${kqlString(c.dataset)}`;
 var needleOf = (c) => c.fields.needle;
@@ -14732,6 +14743,8 @@ function missingCount(b) {
   return missingExecs(b).length + (b.phase === "stopped" ? b.execs.filter((e) => e.status === "pending" || e.status === "running").length : 0);
 }
 var failedCount = (b) => b.execs.filter((e) => e.status === "failed" || e.status === "timeout").length;
+
+// shared/bench/benchCopy.ts
 function checkQuery2(t2, array, opts = {}) {
   const base = `dataset=${kqlString(t2.datasetId)}`;
   if (opts.records && t2.stored === "whole" && array) {
@@ -14765,6 +14778,8 @@ function readCheck(key, rows) {
     out.last = last;
   return out;
 }
+
+// shared/bench/benchScore.ts
 function schedule(b, fromRound = 0) {
   const targets = benchTargets(b);
   const s = b.spec;
@@ -14820,13 +14835,6 @@ function answersAgree(b) {
     return [{ test, agree, answers, ...note ? { note } : {} }];
   });
 }
-function median2(xs) {
-  if (!xs.length)
-    return void 0;
-  const s = [...xs].sort((a, b) => a - b);
-  const m = Math.floor(s.length / 2);
-  return s.length % 2 ? s[m] : (s[m - 1] + s[m]) / 2;
-}
 function geoMean(xs) {
   const ok2 = xs.filter((x) => x > 0 && Number.isFinite(x));
   if (!ok2.length)
@@ -14849,17 +14857,17 @@ function testRows(b) {
       const failed = xs.filter((e) => e.status === "failed" || e.status === "timeout");
       return {
         target: t2.key,
-        runMs: median2(runs),
-        totalMs: median2(done.map((e) => e.totalMs ?? e.runMs)),
-        waitMs: median2(done.map((e) => e.waitMs ?? 0)),
+        runMs: median(runs),
+        totalMs: median(done.map((e) => e.totalMs ?? e.runMs)),
+        waitMs: median(done.map((e) => e.waitMs ?? 0)),
         ...first ? { coldMs: first.runMs } : {},
-        ...warm.length ? { warmMs: median2(warm) } : {},
-        bytes: median2(done.filter((e) => e.bytes !== void 0).map((e) => e.bytes)),
-        events: median2(done.filter((e) => e.events !== void 0).map((e) => e.events)),
+        ...warm.length ? { warmMs: median(warm) } : {},
+        bytes: median(done.filter((e) => e.bytes !== void 0).map((e) => e.bytes)),
+        events: median(done.filter((e) => e.events !== void 0).map((e) => e.events)),
         done: done.length,
         failed: failed.length,
         ...same ? { sameAs: same } : {},
-        ...spun.length ? { spinupMs: median2(spun.map((e) => e.spinupMs)), restarts: spun.reduce((a, e) => a + (e.restarts ?? 0), 0) } : {},
+        ...spun.length ? { spinupMs: median(spun.map((e) => e.spinupMs)), restarts: spun.reduce((a, e) => a + (e.restarts ?? 0), 0) } : {},
         ...failed[0]?.error ? { error: failed[0].error } : failed[0] ? { error: failed[0].status === "timeout" ? "Timed out" : "Failed" } : {}
       };
     });
@@ -14886,6 +14894,8 @@ function targetResults(b, rows = testRows(b)) {
     };
   });
 }
+
+// shared/bench/benchWords.ts
 var fmtMs = (ms3) => durationText(ms3, "precise");
 function fmtTimes(x) {
   if (x === void 0)
@@ -15016,6 +15026,8 @@ function specWarnings(s, nowSec2 = Date.now() / 1e3) {
     out.push("Unrolling whole events at search time can run out of memory over long windows (it did on CloudTrail live). A failed search is recorded as failed, never as a time.");
   return out;
 }
+
+// shared/bench/benchReport.ts
 var SAMPLE_CAVEAT = "Sample report: the numbers are illustrative, modelled on a typical run of these searches, not measured in your workspace. Start a benchmark to measure your own data.";
 function datasetFacts(b) {
   const s = b.spec;
@@ -15397,18 +15409,31 @@ var BenchStore = class {
   async queueCommand(id, cmd) {
     await this.kv.put(`${BENCH_CMD}${id}/${cmd.at}${Math.random().toString(36).slice(2, 5)}`, cmd);
   }
-  /** Commands waiting for the benchmark, oldest first, with their keys (deleted once applied and saved). */
+  /**
+   * Commands waiting for the benchmark, oldest first, with their keys (deleted once applied and saved).
+   * 1.3.145: a command that could not be read stays queued for the next pass (its key isn't returned,
+   * so it is never acknowledged unread); a key that reads as nothing is returned so it is removed.
+   */
   async peekCommands(id) {
     const keys = (await this.kv.keys(`${BENCH_CMD}${id}/`)).sort();
     const commands = [];
     const kept = [];
+    const byKey = /* @__PURE__ */ new Map();
     for (const k of keys) {
-      const c = await this.kv.get(k).catch(quiet("benchStore"));
+      let c;
+      try {
+        c = await this.kv.get(k);
+      } catch (e) {
+        noteQuiet("benchStore", e);
+        continue;
+      }
       kept.push(k);
-      if (c)
+      if (c) {
         commands.push(c);
+        byKey.set(k, c);
+      }
     }
-    return { commands, keys: kept };
+    return { commands, keys: kept, byKey };
   }
   async ackCommands(keys) {
     for (const k of keys)

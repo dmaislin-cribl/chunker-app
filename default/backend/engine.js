@@ -44,25 +44,25 @@ function text(e) {
   })();
   return (m ?? String(e)).slice(0, MESSAGE_CHARS);
 }
-function noteQuiet(label, e, now = Date.now()) {
+function noteQuiet(label2, e, now = Date.now()) {
   if (expected(e))
     return;
-  const f = failures.get(label);
+  const f = failures.get(label2);
   if (f) {
     f.count += 1;
     f.lastAt = now;
     f.last = text(e);
-    failures.delete(label);
-    failures.set(label, f);
+    failures.delete(label2);
+    failures.set(label2, f);
     return;
   }
-  failures.set(label, { label, count: 1, firstAt: now, lastAt: now, last: text(e) });
+  failures.set(label2, { label: label2, count: 1, firstAt: now, lastAt: now, last: text(e) });
   while (failures.size > QUIET_MAX_LABELS)
     failures.delete(failures.keys().next().value);
 }
-function quiet(label, fallback) {
+function quiet(label2, fallback) {
   return (e) => {
-    noteQuiet(label, e);
+    noteQuiet(label2, e);
     return fallback;
   };
 }
@@ -693,10 +693,10 @@ function normalizeUrl(input, opts) {
 }
 var required = (what) => (v) => v.trim() ? void 0 : `Enter ${what}.`;
 var ident = (what) => (v) => /^[A-Za-z_][\w.`]*$/.test(v.trim()) ? void 0 : `${what} must be a column name (letters, digits, _ and dots).`;
-var bearer = (label, help) => ({
+var bearer = (label2, help) => ({
   id: "bearer",
-  label,
-  fields: [{ key: "token", label, secret: true, help, check: required("the token") }],
+  label: label2,
+  fields: [{ key: "token", label: label2, secret: true, help, check: required("the token") }],
   headers: (v) => [{ name: "Authorization", value: `Bearer ${v.token.trim()}` }]
 });
 function base64(s) {
@@ -713,10 +713,10 @@ var basic = (userLabel = "User", passLabel = "Password", help) => ({
 });
 var NONE = { id: "none", label: "No sign-in", fields: [] };
 var EXABEAM_REGIONS = ["us-west", "us-east", "ca", "eu", "ch", "uk", "sg", "jp", "au"].map((r) => ({ id: r, label: `api.${r}.exabeam.cloud` }));
-var exabeamSearch = (id, signal, label, path, timeField, note2, example) => ({
+var exabeamSearch = (id, signal, label2, path, timeField, note2, example) => ({
   id,
   signal,
-  label,
+  label: label2,
   method: "POST_BODY",
   path,
   body: 'JSON.stringify({filter: `${query}`, fields: ["*"], startTime: `${startTime}`, endTime: `${endTime}`, limit: 3000})',
@@ -760,12 +760,12 @@ var EXABEAM = {
   }]
 };
 var DD_SITES = ["datadoghq.com", "us3.datadoghq.com", "us5.datadoghq.com", "datadoghq.eu", "ap1.datadoghq.com", "ap2.datadoghq.com", "ddog-gov.com"].map((s) => ({ id: s, label: s }));
-var ddSearch = (id, signal, label, path, limit, wrapData, timeField, example) => {
+var ddSearch = (id, signal, label2, path, limit, wrapData, timeField, example) => {
   const inner = `filter: {query: \`\${query}\`, from: \`\${startTime}\`, to: \`\${endTime}\`}, page: {limit: ${limit}}, sort: "timestamp"`;
   return {
     id,
     signal,
-    label,
+    label: label2,
     method: "POST_BODY",
     path,
     body: wrapData ? `JSON.stringify({data: {type: "search_request", attributes: {${inner}}}})` : `JSON.stringify({${inner}})`,
@@ -968,10 +968,10 @@ var DATABRICKS = {
   }]
 };
 var xsiamFilter = (field) => `filters: [{field: "${field}", operator: "gte", value: Number(\`\${startTime}\`)}, {field: "${field}", operator: "lte", value: Number(\`\${endTime}\`)}]`;
-var xsiamList = (id, signal, label, path, field, dataField, timeField) => ({
+var xsiamList = (id, signal, label2, path, field, dataField, timeField) => ({
   id,
   signal,
-  label,
+  label: label2,
   method: "POST_BODY",
   path,
   body: `JSON.stringify({request_data: {${xsiamFilter(field)}, search_from: 0, search_to: 100, sort: {field: "${field}", keyword: "asc"}}})`,
@@ -5074,39 +5074,39 @@ function validateDestinations(dests) {
   const keys = /* @__PURE__ */ new Set();
   const ids = /* @__PURE__ */ new Set();
   dests.forEach((d, i) => {
-    const label = `Destination ${i + 1}`;
+    const label2 = `Destination ${i + 1}`;
     if (!/^[a-z0-9]+$/.test(d.id) || ids.has(d.id))
-      out.push(`${label}: internal id ${d.id} is missing or repeated.`);
+      out.push(`${label2}: internal id ${d.id} is missing or repeated.`);
     ids.add(d.id);
     if (d.kind === "stream") {
       if (!d.send)
-        out.push(`${label}: choose the Worker Group or URL.`);
+        out.push(`${label2}: choose the Worker Group or URL.`);
       else {
         const e = validateSendTarget(d.send);
         if (e)
-          out.push(`${label}: ${e}`);
+          out.push(`${label2}: ${e}`);
       }
     } else if (d.kind === "lake" || d.kind === "search") {
       const x = d.export;
       if (!x || x.kind !== d.kind)
-        out.push(`${label}: choose the dataset.`);
+        out.push(`${label2}: choose the dataset.`);
       else {
         const e = validateExportTarget(x);
         if (e)
-          out.push(`${label}: ${e}`);
+          out.push(`${label2}: ${e}`);
         if (x.datasetId.startsWith(CACHE_DATASET_PREFIX))
-          out.push(`${label}: that is a temporary cache dataset. Choose a dataset you keep.`);
+          out.push(`${label2}: that is a temporary cache dataset. Choose a dataset you keep.`);
         if (x.create?.suffix)
-          out.push(`${label}: destinations do not add the date suffix.`);
+          out.push(`${label2}: destinations do not add the date suffix.`);
       }
     } else
-      out.push(`${label}: unknown type.`);
+      out.push(`${label2}: unknown type.`);
     const eng = d.export?.create?.newEngine ? d.export.create.engineId : void 0;
     if (eng && dests.some((o, j) => j < i && o.export?.create?.newEngine && o.export.create.engineId === eng))
-      out.push(`${label}: engine ${eng} is already created by another destination. Pick it as an existing engine there, or use one new engine.`);
+      out.push(`${label2}: engine ${eng} is already created by another destination. Pick it as an existing engine there, or use one new engine.`);
     const k = destinationKey(d);
     if (k && keys.has(k))
-      out.push(`${label}: ${describeDestination(d)} is listed twice.`);
+      out.push(`${label2}: ${describeDestination(d)} is listed twice.`);
     if (k)
       keys.add(k);
   });
@@ -7490,14 +7490,16 @@ async function resendAlert(run, deps) {
   }
 }
 
-// shared/run/stats.ts
-var median = (xs) => {
+// shared/math.ts
+function median(xs) {
   if (!xs.length)
     return void 0;
   const s = [...xs].sort((a, b) => a - b);
   const m = Math.floor(s.length / 2);
   return s.length % 2 ? s[m] : (s[m - 1] + s[m]) / 2;
-};
+}
+
+// shared/run/stats.ts
 function chunkEvents(c) {
   return c.sentCount ?? c.eventCount;
 }
@@ -14278,50 +14280,16 @@ async function fireCopy(store, s, at, prev, opts, out) {
     await opts.notify(behindMessage(next, next.copy.behindWindows ?? step.behind, at)).catch(quiet("scheduler"));
 }
 
-// shared/bench/benchmark.ts
+// shared/bench/benchModel.ts
 var MAX_TIMEOUT_MINUTES = 240;
 var COUNT_UNFINISHED = "The count search did not finish.";
 var arraysKey = (key) => `${key}_arr`;
+var MAX_APPLIED_COMMANDS = 50;
 var MAX_BENCH_NOTE = 5e3;
 var MAX_TEST_NOTE = 2e3;
 var MAX_BENCH_JOBS = 1e3;
-function recordJob(b, j) {
-  const list2 = [...b.jobs ?? [], j];
-  b.jobs = list2.length > MAX_BENCH_JOBS ? list2.slice(-MAX_BENCH_JOBS) : list2;
-}
-function benchJobs(b) {
-  if (b.jobs?.length)
-    return [...b.jobs].reverse();
-  const out = [];
-  const targets = benchTargets(b);
-  for (const c of b.checks) {
-    if (!c.jobId)
-      continue;
-    const t = targets.find((x) => x.key === c.key);
-    const w = targetWindow(b.spec, t);
-    out.push({ jobId: c.jobId, kind: c.key === "__objects" ? "objects" : "count", ...t ? { target: c.key } : {}, ...w, query: t ? checkQuery2(t, b.spec.source.array, { records: countsRecords(b, c.key) }) : "", at: b.createdAt });
-  }
-  for (const e of b.execs) {
-    if (!e.jobId)
-      continue;
-    let query = "";
-    try {
-      query = benchQuery(b, e.test, e.target);
-    } catch {
-    }
-    out.push({ jobId: e.jobId, kind: "search", target: e.target, test: e.test, round: e.round, earliest: e.earliest, latest: e.latest, query, at: e.submittedAt ?? e.createdAt ?? b.createdAt });
-  }
-  return out.sort((a, z) => z.at - a.at);
-}
-function canceledJobIds(b) {
-  return benchJobs(b).filter((j) => {
-    if (j.kind === "search") {
-      const e = b.execs.find((x) => x.jobId === j.jobId);
-      return !e || isCanceled(e, b);
-    }
-    return b.checks.some((c) => c.jobId === j.jobId && c.error === COUNT_UNFINISHED);
-  }).map((j) => j.jobId);
-}
+
+// shared/bench/benchNames.ts
 var DEST_LABEL = { lake: "Cribl Lake", lakehouse: "Lakehouse" };
 var SHAPE_LABEL = { whole: "whole events", split: "one event per record" };
 function copyLabel(c, withShape) {
@@ -14379,7 +14347,11 @@ function targetWindow(s, t) {
   return t?.earliest !== void 0 && t.latest !== void 0 ? { earliest: t.earliest, latest: t.latest } : { earliest: s.earliest, latest: s.latest };
 }
 var sameWindow = (b) => benchTargets(b).every((t) => t.earliest === void 0);
+
+// shared/bench/benchSource.ts
 var IDENT = /^[A-Za-z_][A-Za-z0-9_]*$/;
+
+// shared/bench/benchTests.ts
 var ref = (name) => IDENT.test(name) ? name : `['${name.replace(/'/g, "\\'")}']`;
 var ds3 = (c) => `dataset=${kqlString(c.dataset)}`;
 var needleOf = (c) => c.fields.needle;
@@ -14763,6 +14735,8 @@ function isCanceled(e, b) {
     return /\bcancel(?:l?ed)?\b/i.test(e.error ?? "");
   return e.status === "running" && b?.phase === "stopped";
 }
+
+// shared/bench/benchCopy.ts
 function copyQuery(source, shape) {
   const base = `dataset=${kqlString(source.datasetId)}`;
   const a = source.array;
@@ -14845,13 +14819,15 @@ function gradeChecks(b, checks) {
     const expected2 = copy.shape === "split" && arr ? src.records ?? src.events ?? 0 : src.events ?? 0;
     const ok = !c.error && c.events === expected2 && (c.first === void 0 || c.first >= b.spec.earliest - 1) && (c.last === void 0 || c.last < b.spec.latest + 1);
     if (!ok) {
-      const label = copyLabel(copy, arr);
-      problems.push(c.error ? `${label}: ${c.error}` : c.events !== expected2 ? `${label} holds ${numText(c.events ?? 0)} events; the source has ${numText(expected2)}${copy.shape === "split" && arr ? " records" : ""}.` : `${label}: some events' time is outside the window (Lakehouse moves events outside a dataset's expected time range to now).`);
+      const label2 = copyLabel(copy, arr);
+      problems.push(c.error ? `${label2}: ${c.error}` : c.events !== expected2 ? `${label2} holds ${numText(c.events ?? 0)} events; the source has ${numText(expected2)}${copy.shape === "split" && arr ? " records" : ""}.` : `${label2}: some events' time is outside the window (Lakehouse moves events outside a dataset's expected time range to now).`);
     }
     return { ...c, expected: expected2, ok };
   });
   return { checks: out, ok: problems.length === 0 && empty2.length === 0, problems: [...problems, ...empty2], ...empty2.length ? { empty: empty2 } : {} };
 }
+
+// shared/bench/benchScore.ts
 function schedule(b, fromRound = 0) {
   const targets = benchTargets(b);
   const s = b.spec;
@@ -14892,13 +14868,6 @@ function answerOf(test, rows, spec) {
   const v = num2(r.Count ?? r.Records ?? r.Distinct);
   return v === void 0 ? void 0 : String(v);
 }
-function median2(xs) {
-  if (!xs.length)
-    return void 0;
-  const s = [...xs].sort((a, b) => a - b);
-  const m = Math.floor(s.length / 2);
-  return s.length % 2 ? s[m] : (s[m - 1] + s[m]) / 2;
-}
 function geoMean(xs) {
   const ok = xs.filter((x) => x > 0 && Number.isFinite(x));
   if (!ok.length)
@@ -14921,17 +14890,17 @@ function testRows(b) {
       const failed = xs.filter((e) => e.status === "failed" || e.status === "timeout");
       return {
         target: t.key,
-        runMs: median2(runs),
-        totalMs: median2(done.map((e) => e.totalMs ?? e.runMs)),
-        waitMs: median2(done.map((e) => e.waitMs ?? 0)),
+        runMs: median(runs),
+        totalMs: median(done.map((e) => e.totalMs ?? e.runMs)),
+        waitMs: median(done.map((e) => e.waitMs ?? 0)),
         ...first ? { coldMs: first.runMs } : {},
-        ...warm.length ? { warmMs: median2(warm) } : {},
-        bytes: median2(done.filter((e) => e.bytes !== void 0).map((e) => e.bytes)),
-        events: median2(done.filter((e) => e.events !== void 0).map((e) => e.events)),
+        ...warm.length ? { warmMs: median(warm) } : {},
+        bytes: median(done.filter((e) => e.bytes !== void 0).map((e) => e.bytes)),
+        events: median(done.filter((e) => e.events !== void 0).map((e) => e.events)),
         done: done.length,
         failed: failed.length,
         ...same ? { sameAs: same } : {},
-        ...spun.length ? { spinupMs: median2(spun.map((e) => e.spinupMs)), restarts: spun.reduce((a, e) => a + (e.restarts ?? 0), 0) } : {},
+        ...spun.length ? { spinupMs: median(spun.map((e) => e.spinupMs)), restarts: spun.reduce((a, e) => a + (e.restarts ?? 0), 0) } : {},
         ...failed[0]?.error ? { error: failed[0].error } : failed[0] ? { error: failed[0].status === "timeout" ? "Timed out" : "Failed" } : {}
       };
     });
@@ -14958,6 +14927,47 @@ function targetResults(b, rows = testRows(b)) {
     };
   });
 }
+
+// shared/bench/benchJobs.ts
+function recordJob(b, j) {
+  const list2 = [...b.jobs ?? [], j];
+  b.jobs = list2.length > MAX_BENCH_JOBS ? list2.slice(-MAX_BENCH_JOBS) : list2;
+}
+function benchJobs(b) {
+  if (b.jobs?.length)
+    return [...b.jobs].reverse();
+  const out = [];
+  const targets = benchTargets(b);
+  for (const c of b.checks) {
+    if (!c.jobId)
+      continue;
+    const t = targets.find((x) => x.key === c.key);
+    const w = targetWindow(b.spec, t);
+    out.push({ jobId: c.jobId, kind: c.key === "__objects" ? "objects" : "count", ...t ? { target: c.key } : {}, ...w, query: t ? checkQuery2(t, b.spec.source.array, { records: countsRecords(b, c.key) }) : "", at: b.createdAt });
+  }
+  for (const e of b.execs) {
+    if (!e.jobId)
+      continue;
+    let query = "";
+    try {
+      query = benchQuery(b, e.test, e.target);
+    } catch {
+    }
+    out.push({ jobId: e.jobId, kind: "search", target: e.target, test: e.test, round: e.round, earliest: e.earliest, latest: e.latest, query, at: e.submittedAt ?? e.createdAt ?? b.createdAt });
+  }
+  return out.sort((a, z) => z.at - a.at);
+}
+function canceledJobIds(b) {
+  return benchJobs(b).filter((j) => {
+    if (j.kind === "search") {
+      const e = b.execs.find((x) => x.jobId === j.jobId);
+      return !e || isCanceled(e, b);
+    }
+    return b.checks.some((c) => c.jobId === j.jobId && c.error === COUNT_UNFINISHED);
+  }).map((j) => j.jobId);
+}
+
+// shared/bench/benchWords.ts
 function fmtTimes(x) {
   if (x === void 0)
     return "\u2014";
@@ -15069,18 +15079,31 @@ var BenchStore = class {
   async queueCommand(id, cmd) {
     await this.kv.put(`${BENCH_CMD}${id}/${cmd.at}${Math.random().toString(36).slice(2, 5)}`, cmd);
   }
-  /** Commands waiting for the benchmark, oldest first, with their keys (deleted once applied and saved). */
+  /**
+   * Commands waiting for the benchmark, oldest first, with their keys (deleted once applied and saved).
+   * 1.3.145: a command that could not be read stays queued for the next pass (its key isn't returned,
+   * so it is never acknowledged unread); a key that reads as nothing is returned so it is removed.
+   */
   async peekCommands(id) {
     const keys = (await this.kv.keys(`${BENCH_CMD}${id}/`)).sort();
     const commands = [];
     const kept = [];
+    const byKey = /* @__PURE__ */ new Map();
     for (const k of keys) {
-      const c = await this.kv.get(k).catch(quiet("benchStore"));
+      let c;
+      try {
+        c = await this.kv.get(k);
+      } catch (e) {
+        noteQuiet("benchStore", e);
+        continue;
+      }
       kept.push(k);
-      if (c)
+      if (c) {
         commands.push(c);
+        byKey.set(k, c);
+      }
     }
-    return { commands, keys: kept };
+    return { commands, keys: kept, byKey };
   }
   async ackCommands(keys) {
     for (const k of keys)
@@ -15970,16 +15993,19 @@ async function driveBenchmarks(d, opts = {}) {
     try {
       const cur = opts.cache?.get(id) ?? await d.bench.get(id);
       if (!cur) {
-        await d.bench.kv.delete(`bench/active/${id}`).catch(quiet("engine/benchmark"));
+        await d.bench.kv.delete(`${BENCH_ACTIVE}${id}`).catch(quiet("engine/benchmark"));
         continue;
       }
-      const { commands, keys } = await d.bench.peekCommands(id);
+      const { keys, byKey } = await d.bench.peekCommands(id);
       let b = cur;
       let changed = false;
-      if (commands.length) {
+      const done = new Set(cur.appliedCommands ?? []);
+      const fresh = [...byKey].filter(([k]) => !done.has(k));
+      if (fresh.length) {
         b = structuredClone(cur);
-        for (const c of commands)
+        for (const [, c] of fresh)
           applyCommand2(b, c, d.now());
+        b.appliedCommands = [...cur.appliedCommands ?? [], ...fresh.map(([k]) => k)].slice(-MAX_APPLIED_COMMANDS);
         b.updatedAt = d.now();
         changed = true;
       }
