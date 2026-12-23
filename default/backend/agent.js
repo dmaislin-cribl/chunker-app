@@ -15262,7 +15262,8 @@ function reportModel(b, fmtTime = (s) => new Date(s * 1e3).toISOString().slice(0
     targets: res,
     tests: rows.map((row) => {
       const t2 = testOf(row.test, s);
-      return { test: t2, row, sentence: testSentence(row, targets), agree: agree.find((a) => a.test === row.test) };
+      const comment = b.testNotes?.[row.test];
+      return { test: t2, row, sentence: testSentence(row, targets), agree: agree.find((a) => a.test === row.test), ...comment?.text.trim() ? { comment } : {} };
     }),
     copies: copyRows,
     method,
@@ -15565,7 +15566,7 @@ function rerun(b, now, repeats, by) {
   if (b.phase !== "done" && b.phase !== "stopped")
     return;
   const from = b.execs.reduce((m, e) => Math.max(m, e.round + 1), 0);
-  const spec = { ...b.spec, repeats: Math.max(1, Math.min(10, repeats ?? b.spec.repeats)) };
+  const spec = { ...b.spec, repeats: Math.max(1, Math.min(10, repeats ?? 1)) };
   b.execs.push(...schedule({ ...b, spec }, from));
   b.phase = "search";
   b.finishedAt = void 0;

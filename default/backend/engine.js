@@ -14283,6 +14283,7 @@ var MAX_TIMEOUT_MINUTES = 240;
 var COUNT_UNFINISHED = "The count search did not finish.";
 var arraysKey = (key) => `${key}_arr`;
 var MAX_BENCH_NOTE = 5e3;
+var MAX_TEST_NOTE = 2e3;
 var MAX_BENCH_JOBS = 1e3;
 function recordJob(b, j) {
   const list2 = [...b.jobs ?? [], j];
@@ -14721,6 +14722,13 @@ function missingExecs(b) {
     }
   }
   return out;
+}
+function isCanceled(e, b) {
+  if (e.canceled || e.status === "timeout")
+    return true;
+  if (e.status === "failed")
+    return /\bcancel(?:l?ed)?\b/i.test(e.error ?? "");
+  return e.status === "running" && b?.phase === "stopped";
 }
 function copyQuery(source, shape) {
   const base = `dataset=${kqlString(source.datasetId)}`;
@@ -15363,6 +15371,10 @@ function applyCommand2(b, cmd, now) {
     addTests(b, now, cmd.tests, cmd.searches ?? [], cmd.by);
   } else if (cmd.kind === "note") {
     setNote(b, now, cmd.text, cmd.by);
+  } else if (cmd.kind === "testNote") {
+    setTestNote(b, now, cmd.test, cmd.text, cmd.by);
+  } else if (cmd.kind === "removeCanceled") {
+    removeCanceled(b, now, cmd.by);
   }
 }
 function setNote(b, now, text2, by) {
@@ -15374,6 +15386,23 @@ function setNote(b, now, text2, by) {
   else
     b.note = { text: t, at: now, ...by ? { by } : {} };
   log2(b, now, "info", `${t ? "Executive summary written" : "Executive summary removed"}${by ? ` by ${by}` : ""}.`);
+  b.updatedAt = now;
+  return true;
+}
+function setTestNote(b, now, test, text2, by) {
+  const t = text2.trim().slice(0, MAX_TEST_NOTE);
+  if ((b.testNotes?.[test]?.text ?? "") === t)
+    return false;
+  const notes = { ...b.testNotes };
+  if (!t)
+    delete notes[test];
+  else
+    notes[test] = { text: t, at: now, ...by ? { by } : {} };
+  if (Object.keys(notes).length)
+    b.testNotes = notes;
+  else
+    delete b.testNotes;
+  log2(b, now, "info", `${t ? "Comment written" : "Comment removed"} on ${testOf(test, b.spec).title}${by ? ` by ${by}` : ""}.`);
   b.updatedAt = now;
   return true;
 }
@@ -15449,6 +15478,16 @@ function runMissing(b, now, by, only) {
   log2(b, now, "info", `Running what wasn't run${by ? ` (${by})` : ""}: ${add.length} ${add.length === 1 ? "search" : "searches"} for empty cells${waiting ? `, and ${waiting} still waiting` : ""}.`);
   return add.length + waiting;
 }
+function removeCanceled(b, now, by) {
+  const before = b.execs.length;
+  b.execs = b.execs.filter((e) => !isCanceled(e, b));
+  const n4 = before - b.execs.length;
+  if (!n4)
+    return 0;
+  log2(b, now, "info", `Removed ${n4} canceled ${n4 === 1 ? "search" : "searches"} from the results${by ? ` (${by})` : ""}.`);
+  b.updatedAt = now;
+  return n4;
+}
 function retryFailed(b, now, by) {
   if (!canAddSearches(b))
     return 0;
@@ -15522,7 +15561,7 @@ function rerun(b, now, repeats, by) {
   if (b.phase !== "done" && b.phase !== "stopped")
     return;
   const from = b.execs.reduce((m, e) => Math.max(m, e.round + 1), 0);
-  const spec = { ...b.spec, repeats: Math.max(1, Math.min(10, repeats ?? b.spec.repeats)) };
+  const spec = { ...b.spec, repeats: Math.max(1, Math.min(10, repeats ?? 1)) };
   b.execs.push(...schedule({ ...b, spec }, from));
   b.phase = "search";
   b.finishedAt = void 0;
@@ -15786,6 +15825,7 @@ async function search2(b, d, now) {
         return false;
       await d.api.cancelJob(cur.jobId).catch(quiet("engine/benchmark", false));
       cur.status = "timeout";
+      cur.canceled = true;
       cur.error = `Did not finish in ${b.spec.timeoutMinutes} minutes (canceled).`;
       log2(b, now, "warn", `${cur.test} on ${cur.target}: timed out.`);
       return true;
@@ -15811,6 +15851,8 @@ async function search2(b, d, now) {
     }
     if (status !== "completed") {
       cur.status = "failed";
+      if (status === "canceled")
+        cur.canceled = true;
       cur.error = await d.api.jobFailureReason(cur.jobId).catch(quiet("engine/benchmark")) ?? `The search ${status}.`;
       cur.runMs = void 0;
       log2(b, now, "warn", `${cur.test} on ${cur.target}: ${cur.error}`);
