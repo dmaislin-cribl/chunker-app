@@ -16038,6 +16038,45 @@ async function driveBenchmarks(d, opts = {}) {
   return { driven, active, errors };
 }
 
+// shared/app/accessCheck.ts
+var ACCESS_PROBES = [
+  { id: "datasets", title: "Cribl Search datasets", path: "/m/default_search/search/datasets", stops: "Runs and benchmarks can't list or read datasets.", required: true },
+  { id: "jobs", title: "Cribl Search jobs", path: "/m/default_search/search/jobs?output=short&sortExp=timeCreated&sortDir=desc&limit=1&offset=0", stops: "Runs and benchmarks can't start or follow searches.", required: true },
+  { id: "lake", title: "Cribl Lake datasets", path: "/products/lake/lakes/default/datasets", stops: "Copies and caches in Cribl Lake won't work." },
+  { id: "lakehouse", title: "Lakehouse engines", path: "/m/default_search/search/local_search/engines", stops: "Copies into Lakehouse datasets won't work." },
+  { id: "stream", title: "Stream Worker Groups", path: "/products/stream/groups", stops: "Sends to Stream and Stream Replay won't work." },
+  { id: "targets", title: "Notification targets", path: "/notification-targets", stops: "Alerts when a run finishes won't be sent." }
+];
+var ACCESS_AREAS = ACCESS_PROBES.map((p) => p.id);
+function accessState(status) {
+  if (status >= 200 && status < 300)
+    return "ok";
+  if (status === 401 || status === 403)
+    return "refused";
+  if (status === 404)
+    return "absent";
+  return "error";
+}
+async function runAccessCheck(fetchFn, base, ids) {
+  const probes = ACCESS_PROBES.filter((p) => ids.includes(p.id));
+  return Promise.all(probes.map(async (p) => {
+    try {
+      const res = await fetchFn(`${base}${p.path}`, { method: "GET" });
+      const state = accessState(res.status);
+      await res.body?.cancel().catch(() => void 0);
+      return state === "ok" ? { id: p.id, state } : { id: p.id, state, status: res.status };
+    } catch (e) {
+      return { id: p.id, state: "error", message: e instanceof Error ? e.message : String(e) };
+    }
+  }));
+}
+function accessAreasOf(param) {
+  if (!param)
+    return [];
+  const want = new Set(param.split(","));
+  return ACCESS_AREAS.filter((a) => want.has(a));
+}
+
 // backend/env.ts
 var API_BASE = "/api/v1";
 var CALL_BUDGET_PER_TICK = 25;
@@ -16076,7 +16115,9 @@ async function applyWorkspaceLimit(api, budget, now) {
 }
 async function onRequest(request, context) {
   if (request.method === "GET") {
-    return json({ ok: true, app: APP_ID, engineVersion: ENGINE_VERSION, now: Date.now() });
+    const areas = accessAreasOf(new URL(request.url, "https://leader.local").searchParams.get("access"));
+    const access = areas.length ? await runAccessCheck((u, i) => fetch(u, i), API_BASE, areas) : void 0;
+    return json({ ok: true, app: APP_ID, engineVersion: ENGINE_VERSION, now: Date.now(), ...access ? { access } : {} });
   }
   const action = await request.clone().json().catch(quiet("backend/engine"));
   if (action?.jobAction === "cancel" || action?.jobAction === "delete") {
